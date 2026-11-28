@@ -62,6 +62,47 @@ integral than Wang's worst-case bound. Wang's keeps growing as the square root
 of the scale where the flattener saturates, which is why the ratio climbs with
 the zoom.
 
+## Glyphs
+
+A glyph run carries no geometry — the ids, their positions and the face's bytes
+— so the pass cannot measure its ink from the list the way it measures a path.
+It used to charge a fabricated bound instead: every glyph stood for 40 curves at
+the floor of eight lines, 320 lines a glyph whatever the glyph and whatever its
+size, and a six-letter label of a treemap 1,920 lines.
+
+The count now reads what each glyph's outline is made of — its curves and its
+straight segments — from the face itself, which is the outline `vello` resolves,
+and measures the curves with the same Wang's formula and the same floor (see
+`Faces` in `crates/vv-gpu/src/display.rs`). A straight segment needs no
+flattening and is charged the one line it draws, at any zoom: half the capitals
+of a monospace face are drawn entirely of them, and folding those into the floor
+under-reported a glyph the flattener writes eleven lines of by a third, which is
+the one direction a budget must never miss in.
+
+The face the devshell resolves carries 9.67 curves a glyph for six uppercase
+letters and digits, and the renderer writes this for that run:
+
+| size (px) | curves | estimate | real | ratio |
+| --- | ---: | ---: | ---: | ---: |
+| 4 | 58 | 464 | 100 | 4.64 |
+| 6.5 | 58 | 464 | 100 | 4.64 |
+| 11 | 58 | 464 | 108 | 4.30 |
+| 18 | 58 | 477 | 122 | 3.91 |
+| 24 | 58 | 550 | 131 | 4.20 |
+
+The over-count sits inside the band the path sweep found, and the old bound was
+nineteen times the truth. `cargo run --release --bin glyphs -- <font path>` in
+the bench crate beside this tree prints it again
+(`report-2026-11-29-glyphs.txt` there, run on DejaVu Sans).
+
+What it buys is a treemap that labels every tile wide enough for its run at the
+zoom it is read at. The sample map of a 1600 by 1000 window carries 681 runs and
+asks 339,755 lines, where the fabricated bound charged 1,920 lines a run and so
+1,307,520 for those runs alone: with a slightly older label sizing the same
+window measured 1,574,375 against the 1,572,864 budget, and the band was refused
+and fell back to the plane raster. A window of 1900 by 2000 carries 980 runs and
+asks 479,632 lines, against 1,881,600 by the bound.
+
 ## What the numbers set
 
 - `LINES_PER_CURVE` is 8, not `vello_encoding`'s 5, so the count never answers
@@ -71,6 +112,11 @@ the zoom.
   measured over-count of 1.16, an estimate that large is at most 65% of the
   buffer the renderer holds, so a third of it stays clear, and a document of
   straight segments, which the count measures exactly, sits at 75%.
+- A glyph run is counted from the face's outlines and not from a bound, so the
+  floor above is the only assumption it rests on: the sweep measured path
+  curves, and a glyph curve flattens like one. A glyph's straight segments are
+  counted as the lines they are, the way a path's are, because they are the one
+  case where a fixed floor would answer less than the renderer writes.
 - `PRIMITIVE_BUDGET` is `LINE_BUDGET` itself: a primitive past a whole band
   alone is one no band holding it can paint, so clipping it is the only way that
   frame paints at all, and a primitive under the budget costs no 20 to 45 ms walk

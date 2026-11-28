@@ -1216,12 +1216,131 @@ const CUBIC_DEGREE: f64 = 0.866_025_403_78;
 /// least one line.
 const LINES_PER_CURVE: f64 = 8.0;
 
-/// How many curves a glyph's outline stands for.
+/// How many curves a glyph's outline stands for, when the face cannot say.
 ///
-/// A run carries no outline, so the pass counts one em-sized curve per glyph
-/// several times over: a bound rather than a measurement, and one that grows
-/// with the zoom the way an outline does.
+/// The pass reads the curve count of a glyph from its own outline (see
+/// [`Faces`]), so this is only the answer for a glyph the face does not carry:
+/// `vello` draws `.notdef` there, and a count that must never under-report
+/// charges one em-sized glyph several times over.
 const CURVES_PER_GLYPH: f64 = 40.0;
+
+/// The outlines of every glyph a list's runs name, read from the face itself.
+///
+/// A run carries glyph ids and its face's bytes and never geometry, so the pass
+/// cannot measure its ink without resolving the outlines `vello` will resolve.
+/// It resolves one outline per glyph id and keeps what it found, so a map of
+/// fifteen hundred labels walks the few dozen letters it names once, and a
+/// document's page of text walks the glyphs of that page alone.
+/// The face is re-read out of the run's bytes for each glyph id it has not
+/// answered for yet, which is a table read rather than a parse of the font.
+#[derive(Default)]
+struct Faces {
+    /// One entry per face a run has named, keyed by the address of its bytes and
+    /// its index.
+    faces: HashMap<(usize, u32), Face>,
+}
+
+/// What the outline of each glyph one face has been asked for is made of.
+struct Face {
+    /// The bytes the outlines were read from, kept so the address they are keyed
+    /// on cannot be handed to another face while the entry lives.
+    bytes: Arc<[u8]>,
+    /// The face index the run named.
+    index: u32,
+    /// The outline of each glyph id this face has answered for.
+    glyphs: HashMap<u32, Outline>,
+}
+
+/// What flattening one glyph outline costs.
+///
+/// The two halves are counted apart because they behave apart: a straight
+/// segment is one line at any zoom, and a curve is the lines Wang's formula
+/// gives it at the frame's scale.
+#[derive(Clone, Copy, Debug, Default)]
+struct Outline {
+    /// The quadratics and cubics the outline draws.
+    curves: f64,
+    /// The straight segments, a close included, which carry one line each.
+    lines: f64,
+}
+
+impl Faces {
+    /// What the outline of glyph `id` in the face of `run` asks a flattener for.
+    ///
+    /// A bound rather than nothing when the face does not resolve or carries no
+    /// such glyph, because a count that over-reports is a frame kept back and a
+    /// count that under-reports is a frame `vello` paints nothing of.
+    fn outline(&mut self, run: &GlyphRun, id: u32) -> Outline {
+        let entry = self
+            .faces
+            .entry((run.font.as_ptr() as usize, run.face))
+            .or_insert_with(|| Face {
+                bytes: Arc::clone(&run.font),
+                index: run.face,
+                glyphs: HashMap::new(),
+            });
+        if let Some(outline) = entry.glyphs.get(&id) {
+            return *outline;
+        }
+        let outline = read_outline(&entry.bytes, entry.index, id).unwrap_or(Outline {
+            curves: CURVES_PER_GLYPH,
+            lines: 0.0,
+        });
+        entry.glyphs.insert(id, outline);
+        outline
+    }
+}
+
+/// What the outline of glyph `id` in the face of `bytes` is made of, or `None`
+/// when the face or the glyph does not resolve.
+fn read_outline(bytes: &[u8], index: u32, id: u32) -> Option<Outline> {
+    use skrifa::{
+        FontRef, GlyphId, MetadataProvider as _,
+        instance::{LocationRef, Size},
+        outline::DrawSettings,
+    };
+    let font = FontRef::from_index(bytes, index).ok()?;
+    let glyph = font.outline_glyphs().get(GlyphId::new(id))?;
+    let mut pen = CurvePen::default();
+    glyph
+        .draw(
+            DrawSettings::unhinted(Size::new(1.0), LocationRef::default()),
+            &mut pen,
+        )
+        .ok()?;
+    Some(pen.outline)
+}
+
+/// Counts what one glyph outline is made of.
+///
+/// The coordinates do not matter here: a curve flattens by the length it spans,
+/// which the run's own size states (see [`count`]), and a straight segment
+/// flattens to one line whatever it spans.
+#[derive(Default)]
+struct CurvePen {
+    /// What the outline asked for so far.
+    outline: Outline,
+}
+
+impl skrifa::outline::OutlinePen for CurvePen {
+    fn move_to(&mut self, _x: f32, _y: f32) {}
+
+    fn line_to(&mut self, _x: f32, _y: f32) {
+        self.outline.lines += 1.0;
+    }
+
+    fn quad_to(&mut self, _cx: f32, _cy: f32, _x: f32, _y: f32) {
+        self.outline.curves += 1.0;
+    }
+
+    fn curve_to(&mut self, _a: f32, _b: f32, _c: f32, _d: f32, _x: f32, _y: f32) {
+        self.outline.curves += 1.0;
+    }
+
+    fn close(&mut self) {
+        self.outline.lines += 1.0;
+    }
+}
 
 /// What one band asks `vello` to flatten.
 ///
@@ -1257,6 +1376,21 @@ impl Work {
     #[must_use]
     fn too_heavy(&self, scale: f64) -> bool {
         self.lines_at(scale) > LINE_BUDGET
+    }
+
+    /// Add `curves` glyph curves, each spanning at most `span` units at one to
+    /// one.
+    ///
+    /// A run whose em cannot be stated still occupies the flatten pass, so it
+    /// falls to one line a curve rather than to a count of nothing.
+    fn glyphs(&mut self, curves: f64, span: f64) {
+        let bound = curves * span;
+        if bound.is_finite() {
+            self.curves += bound;
+            self.curve_count += curves;
+        } else {
+            self.lines += curves.max(1.0);
+        }
     }
 
     /// Add one curve, whose Wang bound at one to one is `lines` lines.
@@ -1322,6 +1456,9 @@ struct Counts {
     list: Arc<[Primitive]>,
     /// One per primitive of `list`, in its order.
     per: Vec<Counted>,
+    /// The outlines the list's glyph runs were counted from, which outlive the
+    /// band that first reached them.
+    faces: Faces,
 }
 
 impl Counts {
@@ -1331,6 +1468,7 @@ impl Counts {
         Self {
             list: Arc::clone(list),
             per: vec![Counted::default(); list.len()],
+            faces: Faces::default(),
         }
     }
 
@@ -1342,7 +1480,7 @@ impl Counts {
     /// The primitives whose ink reaches `band`, in list order, each with what it
     /// asks `vello` to flatten, and the sum of those asks.
     fn survey(&mut self, band: kurbo::Rect) -> (Vec<(usize, Work)>, Work) {
-        let Counts { list, per } = self;
+        let Counts { list, per, faces } = self;
         let mut kept = Vec::new();
         let mut work = Work::default();
         for (index, (primitive, counted)) in list.iter().zip(per).enumerate() {
@@ -1359,7 +1497,7 @@ impl Counts {
             }
             let asks = *counted.work.get_or_insert_with(|| {
                 let mut asks = Work::default();
-                count(&mut asks, primitive);
+                count(&mut asks, primitive, faces);
                 asks
             });
             kept.push((index, asks));
@@ -1393,7 +1531,9 @@ impl Counts {
 ///
 /// The counts land in surface units — a primitive's own transform is applied
 /// here — so a frame scales them without a second walk of the paths.
-fn count(work: &mut Work, primitive: &Primitive) {
+/// `faces` answers the curve count of a glyph run, and holds what it resolved so
+/// one band of a list never reads an outline twice.
+fn count(work: &mut Work, primitive: &Primitive, faces: &mut Faces) {
     match primitive {
         // A rect carries no transform, so its four sides are surface units
         // already, plus the close a fill adds.
@@ -1414,15 +1554,19 @@ fn count(work: &mut Work, primitive: &Primitive) {
             count_path(work, path, Some(transform), 0.0);
         }
         Primitive::Glyphs { run, transform, .. } => {
-            // A run carries no outline, so each glyph stands for
-            // [`CURVES_PER_GLYPH`] curves across its em box: a bound rather than
-            // a measurement, and one that grows with the zoom the way an
-            // outline does.
+            // A run carries no outline, so its ink is the outlines of the face it
+            // names, read once per glyph id (see [`Faces`]). `vello` flattens a
+            // curve of them at the em the run lands at, which grows with the zoom
+            // and with the run's own size the way a path's does, and draws a
+            // straight segment of them as the one line it is.
             let em = f64::from(run.size) * longest_axis(transform);
-            let glyphs = run.glyphs.len() as f64;
-            let curves = glyphs * CURVES_PER_GLYPH;
-            work.curves += curves * CUBIC_DEGREE * em.sqrt();
-            work.curve_count += curves;
+            let mut curves = 0.0;
+            for glyph in run.glyphs.iter() {
+                let outline = faces.outline(run, glyph.id);
+                work.lines += outline.lines;
+                curves += outline.curves;
+            }
+            work.glyphs(curves, CUBIC_DEGREE * em.sqrt());
         }
         // A picture is a brush: it uploads and samples, and flattens nothing.
         Primitive::Image { .. }
@@ -2168,6 +2312,142 @@ mod tests {
         }
     }
 
+    /// A run of six glyphs, `size` units an em, in the face of `bytes`.
+    fn run_of(bytes: &[u8], glyphs: usize, size: f32) -> Primitive {
+        Primitive::Glyphs {
+            run: GlyphRun {
+                font: Arc::from(bytes.to_vec()),
+                face: 0,
+                size,
+                glyphs: Arc::from(
+                    (0..glyphs)
+                        .map(|step| crate::scene::PlacedGlyph {
+                            id: 36 + step as u32,
+                            x: step as f32 * size,
+                            y: size,
+                        })
+                        .collect::<Vec<_>>(),
+                ),
+            },
+            transform: Affine::IDENTITY,
+            paint: solid(),
+        }
+    }
+
+    /// A glyph run is counted from the outlines of the face it names, and a face
+    /// that does not resolve is charged the bound rather than nothing.
+    ///
+    /// The count must never under-report: a band past the budget is a frame
+    /// `vello` paints nothing of and reports nothing about, so an unreadable face
+    /// is charged [`CURVES_PER_GLYPH`] curves a glyph, which is what the run
+    /// would cost if `vello` drew `.notdef` for every one of them.
+    #[test]
+    fn a_glyph_run_counts_its_face_or_the_bound() {
+        let mut unknown = Work::default();
+        count(
+            &mut unknown,
+            &run_of(b"not a font", 6, 18.0),
+            &mut Faces::default(),
+        );
+        assert_eq!(
+            unknown.curve_count,
+            6.0 * CURVES_PER_GLYPH,
+            "a face the pass cannot read is counted at the bound"
+        );
+        assert!(
+            unknown.lines_at(1.0) >= LINES_PER_CURVE * 6.0 * CURVES_PER_GLYPH,
+            "and never below the lines a curve the flattener writes"
+        );
+
+        // A one-glyph run of the same face costs a sixth, so the count follows
+        // the run and not the primitive.
+        let mut one = Work::default();
+        count(
+            &mut one,
+            &run_of(b"not a font", 1, 18.0),
+            &mut Faces::default(),
+        );
+        assert!(
+            (one.curve_count - CURVES_PER_GLYPH).abs() < 1e-9,
+            "one glyph is one bound: {}",
+            one.curve_count
+        );
+    }
+
+    /// A glyph of straight segments is counted as the lines it draws, because a
+    /// straight segment is one line at any zoom and never a curve.
+    ///
+    /// Many faces draw half their capitals this way, and a count that folded them
+    /// into the per-curve floor answered eight lines for a glyph the flattener
+    /// writes eleven of: a band that sizes itself by that count can pass the
+    /// budget and still starve the buffer the budget protects.
+    #[test]
+    fn a_straight_glyph_is_counted_as_its_lines() {
+        use skrifa::outline::OutlinePen as _;
+
+        let mut pen = CurvePen::default();
+        pen.move_to(0.0, 0.0);
+        for step in 0..11 {
+            pen.line_to(step as f32, 1.0);
+        }
+        pen.close();
+        assert_eq!(pen.outline.curves, 0.0, "a straight glyph carries no curve");
+        assert_eq!(pen.outline.lines, 12.0, "eleven segments and their close");
+
+        let mut work = Work::default();
+        work.lines += pen.outline.lines;
+        work.glyphs(pen.outline.curves, CUBIC_DEGREE * 4.0_f64.sqrt());
+        assert_eq!(work.lines_at(1.0), 12.0, "and they cost their twelve lines");
+        assert_eq!(
+            work.lines_at(64.0),
+            12.0,
+            "the same twelve at any zoom, because a line needs no flattening"
+        );
+    }
+
+    /// A run whose em the pass cannot state still costs its curves.
+    ///
+    /// [`Work::glyphs`] is the guard [`Work::curve`] is for a path: a non-finite
+    /// bound would otherwise add nothing and leave the band believing it paints
+    /// no ink.
+    #[test]
+    fn a_glyph_run_of_no_stated_em_still_costs_its_curves() {
+        let mut work = Work::default();
+        work.glyphs(9.0, f64::NAN);
+        assert_eq!(work.curves, 0.0);
+        assert_eq!(work.curve_count, 0.0);
+        assert_eq!(work.lines, 9.0, "one line a curve");
+        assert!(work.lines_at(1.0) > 0.0);
+    }
+
+    /// A glyph costs more as its em grows, and a shrunk one costs no less than
+    /// the floor a curve is counted at: the count is the flattener's, not a
+    /// constant per glyph.
+    #[test]
+    fn a_glyph_run_grows_with_its_em() {
+        let at = |size: f32| {
+            let mut work = Work::default();
+            count(
+                &mut work,
+                &run_of(b"not a font", 6, size),
+                &mut Faces::default(),
+            );
+            work.lines_at(1.0)
+        };
+
+        assert!(
+            at(64.0) > at(18.0) * 1.5,
+            "a big run flattens to more lines: {} against {}",
+            at(64.0),
+            at(18.0)
+        );
+        assert!(
+            at(2.0) >= LINES_PER_CURVE * 6.0 * CURVES_PER_GLYPH,
+            "a tiny run still pays the six hundred lines its curves carry: {}",
+            at(2.0)
+        );
+    }
+
     /// The estimate grows with the zoom for a curve and stays put for a
     /// straight line, because a flatten pass divides a curve by the device
     /// tolerance and a line needs no division at all.
@@ -2183,9 +2463,10 @@ mod tests {
                 fill_rule: FillRule::NonZero,
                 stroke: None,
             },
+            &mut Faces::default(),
         );
         let mut curved = Work::default();
-        count(&mut curved, &wave(100, 400.0));
+        count(&mut curved, &wave(100, 400.0), &mut Faces::default());
 
         assert_eq!(
             straight.lines_at(1.0),
@@ -2208,11 +2489,11 @@ mod tests {
     #[test]
     fn a_heavy_band_is_refused() {
         let mut light = Work::default();
-        count(&mut light, &wave(4, 10.0));
+        count(&mut light, &wave(4, 10.0), &mut Faces::default());
         let mut heavy = Work::default();
         // Two thousand curves across a page, the shape a flattened export hands
         // over: a band keeps it whole, and the flatten pass divides it whole.
-        count(&mut heavy, &wave(2000, 400.0));
+        count(&mut heavy, &wave(2000, 400.0), &mut Faces::default());
 
         for scale in [1.0, 4.0, 16.0] {
             assert!(
@@ -2242,7 +2523,7 @@ mod tests {
         let mut page = Work::default();
         // The waves of the display pass's heavy page: a sixty-unit swing over a
         // fifteen-unit step, twenty thousand of them across the plane.
-        count(&mut page, &wave(20_000, 60.0));
+        count(&mut page, &wave(20_000, 60.0), &mut Faces::default());
 
         assert!(
             page.lines_at(8.0) < PRIMITIVE_BUDGET,
@@ -2268,7 +2549,7 @@ mod tests {
     #[test]
     fn a_small_curve_is_counted_at_the_floor() {
         let mut small = Work::default();
-        count(&mut small, &wave(20_000, 8.0));
+        count(&mut small, &wave(20_000, 8.0), &mut Faces::default());
 
         assert!(
             small.lines_at(0.25) >= 6.0 * 20_000.0,
@@ -2288,8 +2569,9 @@ mod tests {
     /// [`Counts::survey`] takes, with nothing carried between calls.
     fn walked(list: &[Primitive], band: kurbo::Rect) -> Work {
         let mut work = Work::default();
+        let mut faces = Faces::default();
         for primitive in list.iter().filter(|p| reaches(bounds_of(p), band)) {
-            count(&mut work, primitive);
+            count(&mut work, primitive, &mut faces);
         }
         work
     }
