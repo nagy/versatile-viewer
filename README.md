@@ -48,6 +48,9 @@ The plane takes the shape of the window, so the map covers every edge and no
 background shows between two rectangles. The rectangles paint as an SVG
 document through the same parsing and painting path a `.svg` file takes, so a
 label uses the host fonts and a zoom repaints the window at its own scale.
+A label takes the largest size its own rectangle leaves room for, so a wide
+group carries a big header and a small tile a small caption that a zoom makes
+readable.
 
 A source of another format converts through an external program. The answer
 shows as one vector picture when it is an SVG document, and as the same book

@@ -15,6 +15,10 @@
 //! [`svg`] writes one layout as an SVG document, and [`crate::svg`] parses and
 //! paints it, so a label rides the host fonts through the path a `.svg` file
 //! takes, and a region paint pays only for the pixels the window shows.
+//! A label takes the largest size its own rect leaves room for, under the caps
+//! of [`cap_for`] and over the floor of `FONT_MIN`, so a wide sector carries a
+//! header that a narrow group could not hold, and a small tile carries a word a
+//! zoom makes readable.
 //!
 //! A future zoomable treemap keeps [`layout`] as it stands: the frame is an
 //! argument, so a zoom re-lays-out the sub-frame under the viewport with the
@@ -50,16 +54,43 @@ const GUTTER_MID: f32 = 3.0;
 /// The gutter between two leaves, in frame pixels.
 const GUTTER_LEAF: f32 = 1.4;
 
-/// The label size of a top-level group, in frame pixels.
-const FONT_TOP: f32 = 13.0;
-/// The label size of an inner group, in frame pixels.
-const FONT_MID: f32 = 10.5;
-/// The label size inside one leaf.
-const FONT_LEAF: f32 = 11.0;
+/// The largest label size of a top-level group, in frame pixels.
+const FONT_TOP: f32 = 22.0;
+/// The largest label size of an inner group, in frame pixels.
+const FONT_MID: f32 = 15.0;
+/// The largest label size inside one leaf.
+const FONT_LEAF: f32 = 18.0;
+/// The smallest label size a rect carries, in frame pixels.
+///
+/// A label under this size is a smear at the fit, and the list is stated in frame
+/// units, so a rect that holds one at this size keeps it and a zoom makes the
+/// word appear.
+const FONT_MIN: f32 = 4.0;
 /// The height of a group band per unit of label size.
-const BAND: f32 = 1.5;
+const BAND: f32 = 1.35;
+/// The most a group band takes of its rect, as a divisor of the rect's height.
+const BAND_SHARE: f32 = 3.0;
+/// The height of one line of a label, per unit of label size.
+const LINE: f32 = 1.3;
 /// The slack a band leaves around its label, in frame pixels.
 const BAND_PAD: f32 = 5.0;
+/// The slack a leaf label leaves on either side of its rect, in frame pixels.
+const LEAF_PAD: f32 = 2.5;
+/// The advance of an uppercase letter or a digit, per unit of label size.
+///
+/// The fit is an estimate: the size a rect takes is decided when the tree is laid
+/// out, before any face is known, and `usvg` measures the real run only when it
+/// parses the document. This is the mean advance of `A-Z` and `0-9` in the face
+/// the devshell resolves (0.642, and 0.937 at its widest, the `W`), with a margin
+/// that keeps all but a couple of a map's labels inside their rect.
+const ADVANCE_UPPER: f32 = 0.68;
+/// The advance of a lowercase letter, per unit of label size.
+///
+/// The same face's `a-z` averages 0.483, so a title of mixed case takes a larger
+/// size than one advance would give it and a ticker of capitals a smaller one.
+const ADVANCE_LOWER: f32 = 0.50;
+/// The ink a run keeps beyond its advances, per unit of label size.
+const TRACKING: f32 = 0.4;
 
 /// The background, which shows through every gutter.
 const PAPER: Color = Color::new(16, 16, 18, 255);
@@ -238,6 +269,8 @@ pub enum Ink {
     Group {
         /// The strip at the top of the rect that carries the label.
         band: Crop,
+        /// The size the band's label takes, in frame pixels.
+        font: f32,
     },
     /// A group too small for a band: it draws nothing, because its children
     /// fill the rect.
@@ -302,10 +335,9 @@ fn place<'a>(node: &'a Node, rect: Crop, depth: u8, hue: f32, out: &mut Vec<Plac
         });
         return;
     }
-    let font = font_for(depth);
-    let band = band_for(rect, font, label_width(&node.label, font));
+    let band = band_for(rect, depth, &node.label);
     let inner = match band {
-        Some(band) => region::crop(
+        Some((band, _)) => region::crop(
             rect.min_x(),
             band.max_y(),
             rect.width(),
@@ -318,7 +350,7 @@ fn place<'a>(node: &'a Node, rect: Crop, depth: u8, hue: f32, out: &mut Vec<Plac
         node,
         depth,
         fill,
-        ink: band.map_or(Ink::Bare, |band| Ink::Group { band }),
+        ink: band.map_or(Ink::Bare, |(band, font)| Ink::Group { band, font }),
     });
     let mut kids: Vec<&Node> = node.children.iter().collect();
     kids.sort_by(|a, b| b.weight.total_cmp(&a.weight));
@@ -479,8 +511,11 @@ fn deflate(rect: Crop, pad: f32) -> Crop {
     region::crop(rect.min_x() + pad, rect.min_y() + pad, width, height)
 }
 
-/// The label size of a rect at `depth`.
-fn font_for(depth: u8) -> f32 {
+/// The largest label size a rect at `depth` takes.
+///
+/// The size itself comes from the room a rect leaves (see [`band_for`] and
+/// [`leaf_label`]); this is the ceiling that keeps one huge tile from shouting.
+fn cap_for(depth: u8) -> f32 {
     match depth {
         0 => FONT_TOP,
         1 => FONT_MID,
@@ -497,22 +532,32 @@ fn gutter_for(depth: u8) -> f32 {
     }
 }
 
-/// The label band at the top of `rect`, when the rect leaves the room for a
-/// label of `font` size that `text` pixels wide.
+/// The label band at the top of `rect`, with the size of the label it carries,
+/// when the rect leaves the room for a readable one.
 ///
-/// A band takes a sixth of the rect at the most, so a small group keeps its
-/// area for its children, and a group whose label would not fit vertically
-/// keeps no band at all.
-fn band_for(rect: Crop, font: f32, text: f32) -> Option<Crop> {
-    let height = font * BAND;
-    if text + BAND_PAD * 2.0 > rect.width() || rect.height() < height * 3.0 {
+/// The label takes the largest size its width allows, up to the cap of `depth`,
+/// and the band answers [`BAND`] times that size, so a header in a wide sector
+/// reads from across the window and one in a narrow group still fits its strip.
+/// A band takes a [`BAND_SHARE`]th of the rect at the most, so a small group
+/// keeps its area for its children.
+/// A rect too narrow for the run at [`FONT_MIN`] carries no band, and then its
+/// group carries no label either: the band is what makes a header read against
+/// the tiles below it.
+fn band_for(rect: Crop, depth: u8, text: &str) -> Option<(Crop, f32)> {
+    let by_width = fit_width(text, rect.width() - BAND_PAD * 2.0);
+    if by_width.is_nan() || by_width < FONT_MIN {
         return None;
     }
-    Some(region::crop(
-        rect.min_x(),
-        rect.min_y(),
-        rect.width(),
-        height,
+    let font = by_width
+        .min(rect.height() / (BAND_SHARE * BAND))
+        .clamp(FONT_MIN, cap_for(depth));
+    let height = font * BAND;
+    if height * BAND_SHARE > rect.height() {
+        return None;
+    }
+    Some((
+        region::crop(rect.min_x(), rect.min_y(), rect.width(), height),
+        font,
     ))
 }
 
@@ -521,7 +566,33 @@ fn band_for(rect: Crop, font: f32, text: f32) -> Option<Crop> {
 /// usvg measures the real run at parse time, and a band that clips its label
 /// reads worse than no band, so the estimate stays a little generous.
 fn label_width(text: &str, font: f32) -> f32 {
-    text.chars().count() as f32 * font * 0.58 + font * 0.4
+    font * width_units(text)
+}
+
+/// The largest label size whose run of `text` fits `width` frame pixels.
+///
+/// The inverse of [`label_width`], so the size a rect takes and the fit test of
+/// that size never disagree.
+fn fit_width(text: &str, width: f32) -> f32 {
+    width / width_units(text)
+}
+
+/// The width of `text` at one unit of label size.
+///
+/// A capital and a lowercase letter are counted apart because they differ by a
+/// third of an em: a map labels a tile with a ticker of capitals and a group with
+/// a title, and one mean for both would clip the first and shrink the second.
+fn width_units(text: &str) -> f32 {
+    text.chars()
+        .map(|character| {
+            if character.is_lowercase() {
+                ADVANCE_LOWER
+            } else {
+                ADVANCE_UPPER
+            }
+        })
+        .sum::<f32>()
+        + TRACKING
 }
 
 /// The fill of a node of the group hue `hue`, shaded by its own label.
@@ -672,7 +743,7 @@ pub fn svg(layout: &[Placed], frame: Size) -> String {
                     );
                 }
             }
-            Ink::Group { band } => {
+            Ink::Group { band, font } => {
                 let dark = dim(placed.fill);
                 let (x, y, rw, rh) = (band.min_x(), band.min_y(), band.width(), band.height());
                 let _ = write!(
@@ -682,7 +753,6 @@ pub fn svg(layout: &[Placed], frame: Size) -> String {
                     g = dark.g,
                     b = dark.b
                 );
-                let font = font_for(placed.depth);
                 let label = escape(&placed.node.label);
                 let baseline = band.min_y() + band.height() / 2.0 + font * 0.35;
                 let _ = write!(
@@ -702,22 +772,26 @@ pub fn svg(layout: &[Placed], frame: Size) -> String {
 }
 
 /// Where the label of a leaf sits, and at what size, or `None` when the rect
-/// leaves no room for it.
+/// cannot hold its run.
 ///
-/// The label centers in the rect, which reads as one caption per tile, and a
-/// rect too small for its own text carries none: a clipped ticker reads worse
-/// than a plain tile.
+/// The label centers in the rect, which reads as one caption per tile, and takes
+/// the largest size that fits the rect's width and one line of its height, up to
+/// [`FONT_LEAF`].
+/// A label reads as a smear at [`FONT_MIN`], and the list is stated in frame
+/// units, so a tile that holds one at that size keeps it for a zoom to reveal.
+/// A tile that would need a size below it carries none: the letters would run
+/// over the gutter into the tile beside it, and one no taller than a line would
+/// draw its label outside itself.
 fn leaf_label(placed: &Placed) -> Option<(f32, f32, f32)> {
-    let font = FONT_LEAF.min(placed.rect.height() / 2.4);
-    if font < 7.0 {
+    let rect = placed.rect;
+    let by_width = fit_width(&placed.node.label, rect.width() - LEAF_PAD * 2.0);
+    let by_height = rect.height() / LINE;
+    if by_width.is_nan() || by_width < FONT_MIN || by_height < FONT_MIN {
         return None;
     }
-    let room = placed.rect.width() - BAND_PAD;
-    if label_width(&placed.node.label, font) > room {
-        return None;
-    }
-    let baseline = placed.rect.min_y() + placed.rect.height() / 2.0 + font * 0.35;
-    let x = placed.rect.min_x() + placed.rect.width() / 2.0;
+    let font = by_width.min(by_height).min(FONT_LEAF);
+    let baseline = rect.min_y() + rect.height() / 2.0 + font * 0.35;
+    let x = rect.min_x() + rect.width() / 2.0;
     Some((x, baseline, font))
 }
 
@@ -870,12 +944,11 @@ fn primitives(layout: &[Placed], frame: Size) -> Vec<Primitive> {
                     out.push(run);
                 }
             }
-            Ink::Group { band } => {
+            Ink::Group { band, font } => {
                 out.push(Primitive::Rect {
                     rect: scene::rect_of(band),
                     paint: Paint::Solid(dim(placed.fill)),
                 });
-                let font = font_for(placed.depth);
                 let baseline = band.min_y() + band.height() / 2.0 + font * 0.35;
                 let center = band.min_x() + BAND_PAD + label_width(&placed.node.label, font) / 2.0;
                 if let Some(run) = label_run(&placed.node.label, center, baseline, font) {
@@ -1120,6 +1193,10 @@ mod tests {
         }
     }
 
+    /// The bands take a share a map of fixed headers did not: a header now
+    /// follows its own rect, so the floor here is a little lower than the one the
+    /// 13 and 10.5 pixel headers held (0.607), and the leaves still cover most of
+    /// the frame.
     #[test]
     fn the_leaves_cover_most_of_the_frame_and_leave_the_gutters_to_the_paper() {
         let outer = frame();
@@ -1128,7 +1205,113 @@ mod tests {
             .map(|rect| rect.width() * rect.height())
             .sum();
         let share = covered / (outer.width() * outer.height());
-        assert!((0.6..0.95).contains(&share), "the leaves cover {share}");
+        assert!((0.55..0.95).contains(&share), "the leaves cover {share}");
+    }
+
+    /// A placed leaf of `label` over `rect`, which is what a paint reads a
+    /// label's size from.
+    fn leaf_at(label: &'static str, rect: Crop) -> Placed<'static> {
+        let node: &'static Node = Box::leak(Box::new(Node::leaf(label, 1.0)));
+        Placed {
+            rect,
+            node,
+            depth: 2,
+            fill: shade(120.0, label),
+            ink: Ink::Leaf,
+        }
+    }
+
+    /// A label takes the largest size its own rect holds: up to the cap of the
+    /// map, and never so small that the run leaves the tile.
+    #[test]
+    fn a_leaf_label_takes_the_room_its_rect_leaves() {
+        let big = leaf_at("ABCD12", region::crop(0.0, 0.0, 200.0, 120.0));
+        let (_, _, big_font) = leaf_label(&big).expect("a wide tile carries its label");
+        assert!(
+            (big_font - FONT_LEAF).abs() < 1e-6,
+            "a tile with room takes the cap of {FONT_LEAF}: {big_font}"
+        );
+
+        let small = leaf_at("ABCD12", region::crop(0.0, 0.0, 40.0, 14.0));
+        let (_, _, small_font) = leaf_label(&small).expect("a small tile still carries it");
+        assert!(
+            small_font < big_font && small_font > FONT_MIN,
+            "a smaller tile takes a smaller label: {small_font} against {big_font}"
+        );
+        assert!(
+            label_width(&small.node.label, small_font) <= small.rect.width(),
+            "the label the small tile takes still fits it"
+        );
+    }
+
+    /// A tile whose room runs out keeps its label at the floor and lets a zoom
+    /// read it, and one that cannot hold even those letters carries none: the
+    /// run would cross the gutter into the tile beside it.
+    #[test]
+    fn a_tile_too_small_for_a_readable_label_still_keeps_one_it_can_hold() {
+        // A tile that only holds a label below the size a reader could make out:
+        // it keeps the word the list states, and a zoom is what reads it.
+        let tiny = leaf_at("ABCD12", region::crop(0.0, 0.0, 24.0, 40.0));
+        let (_, baseline, font) = leaf_label(&tiny).expect("a small tile keeps its label");
+        assert!(
+            (FONT_MIN..7.0).contains(&font),
+            "a small tile takes a size the map used to drop: {font}"
+        );
+        // The ink of one line, which the size has to stay inside: a descender
+        // reaches a third of an em below the baseline and a capital about seven
+        // tenths above it.
+        assert!(
+            baseline + font * 0.35 <= tiny.rect.max_y() + 1e-3
+                && baseline - font * 0.7 >= tiny.rect.min_y() - 1e-3,
+            "and the line it draws sits inside its tile"
+        );
+
+        let narrow = leaf_at("ABCD12", region::crop(0.0, 0.0, 12.0, 40.0));
+        assert!(
+            leaf_label(&narrow).is_none(),
+            "a tile narrower than its run at the floor carries no label"
+        );
+        let squat = leaf_at("ABCD12", region::crop(0.0, 0.0, 60.0, 4.0));
+        assert!(
+            leaf_label(&squat).is_none(),
+            "a tile no taller than the floor's line carries no label"
+        );
+    }
+
+    /// A group's header follows its own width, and its band never takes more
+    /// than a third of the rect: a header in a wide sector reads from across the
+    /// window and one in a narrow group still fits its strip.
+    #[test]
+    fn a_group_band_grows_with_its_rect() {
+        let wide = band_for(region::crop(0.0, 0.0, 600.0, 300.0), 0, "Technology")
+            .expect("a wide group carries a band");
+        let narrow = band_for(region::crop(0.0, 0.0, 80.0, 300.0), 0, "Technology")
+            .expect("a narrow group carries a band");
+        assert!(
+            wide.1 > narrow.1,
+            "the wide band's header is larger: {} against {}",
+            wide.1,
+            narrow.1
+        );
+        assert!(
+            (wide.1 - FONT_TOP).abs() < 1e-6,
+            "a sector with room takes the cap of {FONT_TOP}: {}",
+            wide.1
+        );
+        for (band, font) in [wide, narrow] {
+            assert!(
+                (band.height() - font * BAND).abs() < 1e-6,
+                "the band measures its own header"
+            );
+            assert!(
+                band.height() * BAND_SHARE <= 300.0 + 1e-3,
+                "no band takes more than a third of the rect"
+            );
+        }
+        assert!(
+            band_for(region::crop(0.0, 0.0, 30.0, 300.0), 0, "Technology").is_none(),
+            "a group too narrow for its run carries no band"
+        );
     }
 
     #[test]
@@ -1141,7 +1324,7 @@ mod tests {
             .collect();
         assert!(!banded.is_empty(), "no group carries a label");
         for group in banded {
-            let Ink::Group { band } = group.ink else {
+            let Ink::Group { band, .. } = group.ink else {
                 unreachable!("the filter holds a band")
             };
             assert!(group.rect.contains_rect(&band));

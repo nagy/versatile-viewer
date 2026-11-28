@@ -1223,6 +1223,88 @@ fn a_treemap_leaves_no_background_pixel() {
     assert_eq!(strays, 0, "the window color shows nowhere in the frame");
 }
 
+/// A treemap's labels follow their own rects, and a map of them still paints
+/// through the display pass.
+///
+/// A label is one glyph run, and the pass used to charge every glyph a
+/// fabricated bound of 40 curves at eight lines each: 1,920 lines a six-letter
+/// ticker, whatever its size. This window's map asked 1,574,375 of the 1,572,864
+/// line budget and the fit frame was refused, so the vector path stayed off the
+/// map at the zoom it is read at. The count now comes from the face's own
+/// outlines (`docs/measurements/display-budget.md`), the same frame asks 339,755,
+/// and every tile wide enough for its run at the floor carries a label sized
+/// between that floor and the cap of the map.
+///
+/// A host that resolves no sans-serif face carries no label at all, which is the
+/// picture the raster path paints there too, so the test reports it and passes.
+#[test]
+#[ignore = "needs a Vulkan device"]
+fn a_treemap_labels_every_tile_wide_enough_for_its_run() {
+    use vv_source::{
+        scene::Primitive,
+        surface::{Size, Surface},
+        treemap::{TreemapSurface, sample_tree},
+    };
+
+    let mut canvas = canvas!(1600, 1000);
+    let surface = TreemapSurface::from_tree(sample_tree());
+    surface.frame_window(Size {
+        w: canvas.size.0 as f32,
+        h: canvas.size.1 as f32,
+    });
+    let list = surface
+        .display(0)
+        .expect("a list")
+        .expect("a treemap lists");
+    let sizes: Vec<f32> = list
+        .iter()
+        .filter_map(|primitive| match primitive {
+            Primitive::Glyphs { run, .. } => Some(run.size),
+            Primitive::Rect { .. }
+            | Primitive::Path { .. }
+            | Primitive::Image { .. }
+            | Primitive::PushClip { .. }
+            | Primitive::PopClip
+            | Primitive::PushLayer { .. }
+            | Primitive::PopLayer => None,
+        })
+        .collect();
+    if sizes.is_empty() {
+        eprintln!("no sans-serif face resolves, so the map carries no label");
+        return;
+    }
+
+    // The sizes the map used to paint: 11 in a tile, at most 13 in a group band,
+    // and nothing under 7. A label below the old floor, and one above the old cap,
+    // are what a size that follows its own rect gives.
+    assert!(
+        sizes.len() > 500,
+        "the map labels {} tiles of its window",
+        sizes.len()
+    );
+    assert!(
+        sizes.iter().any(|&size| size < 7.0),
+        "a small tile carries a label under the size the map used to draw"
+    );
+    assert!(
+        sizes.iter().any(|&size| size > 13.0),
+        "a big tile carries one above it"
+    );
+
+    // The pass answers the whole list at the fit, which is the frame that asked
+    // more than a band holds before the count was measured.
+    let pixels = paint_list_flat(&mut canvas, &list);
+    let inked = (0..canvas.size.1 as usize)
+        .flat_map(|y| (0..canvas.size.0 as usize).map(move |x| (x, y)))
+        .filter(|&(x, y)| pixels.at(x, y)[..3].iter().all(|channel| *channel > 200))
+        .count();
+    assert!(
+        inked > 1000,
+        "the labels paint their ink: {inked} light pixels of {}",
+        canvas.size.0 * canvas.size.1
+    );
+}
+
 /// A treemap that lays itself out again draws the layout of the window it names.
 ///
 /// The launch frames the default window, and a window of another shape makes the
