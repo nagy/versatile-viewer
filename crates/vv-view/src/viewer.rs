@@ -30,6 +30,13 @@
 //! nothing: a producer outside this process wrote the display list, so the
 //! launch reads a plane and a list and the first frame draws it.
 //!
+//! The window the host creates is not always the one the launch asked for: a
+//! tiling window manager gives the freshly mapped window its own shape, so the
+//! first frame measures a window the launch never saw, and drawing the plane of
+//! the guessed one there would squash it. The session's first frames therefore
+//! draw the clear until the picture of the window a frame measures lands (see
+//! [`OPENING_WAIT`]), and the window opens on that picture.
+//!
 //! The input vocabulary is [`Event`], one level above `input::Input`, so a host
 //! maps its own toolkit into it and [`Viewer::handle_event`] keeps the held
 //! state. Three window actions stay with the host (name the window, grab the
@@ -82,11 +89,23 @@ use crate::{
         ROTATE_DRAG_SPAN, ROTATE_DRAG_SPEED, Ramps, SPREAD_EASE_TIME, ViewState, ZOOM_ANCHOR_DRIFT,
         ZOOM_DRAG_SPAN, ZOOM_DRAG_SPEED, ZOOM_IN, ZOOM_OUT, ZoomMode, aim_fill_pan, attach_blur_bg,
         draw_cell, draw_list, draw_patch, draw_selection, draw_turned, keep_pivot, pan_drag_speed,
-        patch_covers, put_back_view, read_nav_mouse, same_plane, selection_rect, show_entry,
-        view_filter,
+        patch_covers, plane_drawn_at, put_back_view, read_nav_mouse, same_plane, selection_rect,
+        show_entry, view_filter,
     },
     zoomkeys::TypedKeys,
 };
+
+/// How long a session's first frame waits for the picture its window frames, in
+/// seconds.
+///
+/// A source that lays itself out for the window (a treemap) paints that window
+/// on a worker, and one paint is the whole number here: a map of a window a few
+/// hundred pixels wide lands in tens of milliseconds, which is a frame or two
+/// of a display and a wait no one sees.
+/// A decode that takes longer than that — a large JPEG, a streamed JPEG XL — is
+/// not worth a blank window, so the wait ends and the picture lands on a later
+/// frame as it always did.
+pub const OPENING_WAIT: f64 = 0.5;
 
 /// What the viewer asks of the window its host owns.
 ///
@@ -678,6 +697,20 @@ pub struct Viewer {
     spread_armed: bool,
     /// The previous frame's window size, for the resize detection.
     last_win: Option<(f32, f32)>,
+    /// Set while the session's first picture is still landing.
+    ///
+    /// The first frame of a session is the one a window manager has already
+    /// moved (a tiling manager gives the freshly mapped window its own shape),
+    /// and the plane on screen then measures the window the launch guessed.
+    /// A frame drawn before the picture of the real window lands shows that one
+    /// squashed, or the thumbnail of the picture that is still decoding, and a
+    /// launch should show neither: the frame clears and the real picture is the
+    /// first thing the window shows.
+    /// The latch clears on the first frame that holds a picture of the plane it
+    /// frames — a list it drew or a raster paint of it (see
+    /// [`ViewState::holds_plane_paint`]) — on a launch that draws its grid, and
+    /// at [`OPENING_WAIT`].
+    opening: bool,
     /// How far one unit of raw device travel moves the picture in a drag.
     ///
     /// `VV_PAN_DRAG_SPEED` sets it once at launch (see [`pan_drag_speed`]).
@@ -799,6 +832,7 @@ impl Viewer {
             quit: false,
             spread_armed: true,
             last_win: None,
+            opening: true,
             pan_drag_speed: pan_drag_speed(),
             capture: Capture::default(),
             region_drag: None,
@@ -1358,8 +1392,12 @@ impl Viewer {
         // window color never shows between two rectangles.
         // The call runs every frame, because a source reaches the view after the
         // open that asked for it, and it answers `false` until its frame moves.
+        // The plane answers whether it moved, because the scale on screen was
+        // measured for the plane before it: this frame measures the fit again
+        // rather than easing from that one.
+        let mut plane_moved = false;
         if self.st.mode == Mode::Image {
-            self.st.frame_window(Vec2::new(win_w, win_h));
+            plane_moved = self.st.frame_window(Vec2::new(win_w, win_h));
             // The base picture follows the plane once the window holds still, so
             // a drag spawns one worker and not one per frame.
             if !resized {
@@ -1637,6 +1675,15 @@ impl Viewer {
                 self.st.view_tex = None;
                 self.st.view_loading = false;
             }
+            // A cell that landed above plants the plane it was decoded for, and
+            // a source that lays itself out for the window (a treemap) answers
+            // the window's own: the view measures the window again before the
+            // frame reads the plane.
+            // It runs before the fit, so a launch whose cell measures another
+            // plane snaps the fit instead of gliding from it: a 1280 by 800 cell
+            // in a 1200 by 800 tile eased 0.94 into 1.0 over twenty-five frames,
+            // which reads as the map growing into the window.
+            plane_moved |= self.st.frame_window(Vec2::new(win_w, win_h));
         }
 
         // True while a Shift key is down.
@@ -2461,7 +2508,10 @@ impl Viewer {
                 let alpha = 1.0 - (-dt / EASE_TIME).exp();
                 self.st.view_scale = Some(match self.st.view_scale {
                     None => target_scale,
-                    Some(_) if resized => target_scale,
+                    // A plane that moved, like a window that did, leaves the
+                    // scale measured for the frame before it: a launch eases no
+                    // picture into the pane, it shows it there.
+                    Some(_) if resized || plane_moved => target_scale,
                     Some(_) if zoom_step.is_some() => target_scale,
                     Some(s) => s.eased(target_scale, alpha),
                 });
@@ -2770,6 +2820,21 @@ impl Viewer {
             None
         };
 
+        // The session's first picture has landed, or the wait for it ends here:
+        // the list the last frame drew, a raster paint of the plane this window
+        // frames, or the clock.
+        // A launch that draws its grid has shown its first picture already, so
+        // the wait belongs to the image view alone, and so does a document: its
+        // cell's page is a picture placed in that page's slot and sized by the
+        // page, never stretched over the plane (`ViewState::cell_box`), so it is
+        // the picture the window shows until the spread lands.
+        self.opening = self.opening
+            && self.st.mode == Mode::Image
+            && self.st.cell_box.is_none()
+            && !self.st.list_drawn
+            && !self.st.holds_plane_paint()
+            && self.elapsed < OPENING_WAIT;
+
         if self.st.mode == Mode::Grid {
             // VV_BLUR_BG gimmick: the blurred background follows the
             // selection (crossfading, and a no-op when the gimmick is off).
@@ -2786,7 +2851,12 @@ impl Viewer {
             // VV_BLUR_BG gimmick: blurred copy of the image, scaled to
             // cover the whole window (fit on the narrower side, with the other
             // axis overflowing and cropped) behind the sharp image.
-            if let Some(bg) = &mut self.st.blur_bg {
+            // A launch that still waits for its picture draws no background
+            // either: it is the picture of the window before this one, and the
+            // clear is the whole frame until the real one lands.
+            if !self.opening
+                && let Some(bg) = &mut self.st.blur_bg
+            {
                 bg.draw(r, WinW::new(win_w), WinH::new(win_h));
             }
             // A source that answers primitives draws them at any zoom: the
@@ -2798,6 +2868,9 @@ impl Viewer {
             // document that arrived as a list alone has no such raster, so it
             // keeps the paint it already had instead of the window background
             // (see `vv_gpu::display::Fallback`).
+            // A launch that still waits for its picture draws the list alone,
+            // because the first list a session holds is what asks a worker for
+            // the pass that draws it.
             let fallback = if self.st.source.is_none() {
                 Fallback::LastPaint
             } else {
@@ -2831,17 +2904,35 @@ impl Viewer {
             // that outran the repaint.
             // Both over the same pixels would double the alpha of an
             // antialiased edge.
-            if !listed && !patch_covers(&self.st, win_w, win_h) {
+            // A launch that still waits for its picture draws no raster paint
+            // and no patch (see [`OPENING_WAIT`]): what it would draw before
+            // that is the plane of a window the launch guessed, squashed into
+            // the window the manager gave it, and a thumbnail of the picture
+            // that is still decoding.
+            // Both are pictures the next frames replace, so the window opens on
+            // the picture itself.
+            if !self.opening && !listed && !patch_covers(&self.st, win_w, win_h) {
                 if let Some(texture) = &self.st.view_tex {
                     // The image turns around its own center on screen, which
                     // is the pan offset on top of the window middle.
                     let center =
                         Vec2::new(win_w / 2.0 + self.st.pan.x, win_h / 2.0 + self.st.pan.y);
+                    let scale = self.st.view_scale.unwrap().coarsest();
+                    // A texture of another shape holds the paint of the plane
+                    // the window left, and drawing it over this plane squashes
+                    // it: it draws at its own shape instead, shrunk to the
+                    // window when the window cannot hold it in one piece (see
+                    // [`plane_drawn_at`]).
                     draw_turned(
                         r,
                         texture,
-                        self.st.img,
-                        self.st.view_scale.unwrap().coarsest(),
+                        plane_drawn_at(
+                            self.st.img,
+                            (texture.width(), texture.height()),
+                            Vec2::new(win_w, win_h),
+                            scale,
+                        ),
+                        scale,
                         center,
                         self.st.angle,
                         view_filter(self.st.pixelated),
@@ -2876,7 +2967,10 @@ impl Viewer {
             // image loses its blur where the patch already reached.
             // A patch that still matches the view scale lands on whole
             // window pixels (see `draw_patch`), so its text stays sharp.
-            if !listed && let Some(frame) = self.st.frame(Vec2::new(win_w, win_h)) {
+            if !self.opening
+                && !listed
+                && let Some(frame) = self.st.frame(Vec2::new(win_w, win_h))
+            {
                 for patch in self
                     .st
                     .crop

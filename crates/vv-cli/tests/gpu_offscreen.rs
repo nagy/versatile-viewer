@@ -1305,6 +1305,211 @@ fn a_treemap_labels_every_tile_wide_enough_for_its_run() {
     );
 }
 
+/// A launch draws the clear until it holds the picture of the window it frames.
+///
+/// The launch renders a plane before the window exists, and a window manager
+/// gives the freshly mapped window another shape (a tiling one does), so the
+/// frame that measures the real window holds the paint of the plane before it.
+/// Mapping that paint onto the new plane squashes the map, and a frame that
+/// draws nothing waits for the plane this window names instead.
+#[test]
+#[ignore = "needs a Vulkan device"]
+fn a_launch_draws_the_clear_until_it_holds_the_picture_of_its_window() {
+    let canvas = canvas!(1600, 1600);
+    let dir = tempfile::tempdir().expect("a temp dir");
+    let path = dir.path().join("map.treemap");
+    std::fs::write(&path, "the tree lives in the code, not here\n").expect("write the file");
+    let launch = vv_view::viewer::Launch::open(&path, false).expect("the launch opens");
+    assert_eq!(
+        launch.window_size(),
+        (1280, 800),
+        "the launch frames the default window"
+    );
+    let mut viewer = vv_view::viewer::Viewer::new(
+        canvas.device.clone(),
+        canvas.queue.clone(),
+        FORMAT,
+        canvas.device.limits().max_texture_dimension_2d,
+        launch,
+        canvas.size,
+    );
+    let mut host = NullHost;
+    let _ = first_picture(&canvas, &mut viewer, &mut host);
+}
+
+/// A directory launch opens its one image and shows it, and never a thumbnail of
+/// it on the way.
+///
+/// A one-image directory skips the grid and opens that entry (see
+/// `open_initial`), and the cell's own decode is still on its way: without the
+/// wait the window opens on the cell's thumbnail, an upscaled preview of the
+/// picture that lands a few frames later. The map's cell holds the tree as well,
+/// and a cell answers the plane it was decoded for, so the launch shows the map
+/// this window names and not the one of that cell.
+#[test]
+#[ignore = "needs a Vulkan device"]
+fn a_directory_launch_shows_no_thumbnail_before_its_picture() {
+    let canvas = canvas!(1600, 1600);
+    let dir = tempfile::tempdir().expect("a temp dir");
+    std::fs::write(dir.path().join("map.treemap"), "the tree is in the code\n")
+        .expect("write the file");
+    let launch = vv_view::viewer::Launch::open(dir.path(), true).expect("the launch opens");
+    assert_eq!(
+        launch.window_size(),
+        (1024, 768),
+        "a directory keeps the default window"
+    );
+    let mut viewer = vv_view::viewer::Viewer::new(
+        canvas.device.clone(),
+        canvas.queue.clone(),
+        FORMAT,
+        canvas.device.limits().max_texture_dimension_2d,
+        launch,
+        canvas.size,
+    );
+    let mut host = NullHost;
+    let _ = first_picture(&canvas, &mut viewer, &mut host);
+}
+
+/// A launch does not grow its picture into the pane.
+///
+/// The cell an open lands on measures the cell's window, and the frame that
+/// re-measures the pane has to recompute the fit rather than ease from the cell's
+/// scale. Easing from it grew the map by a tenth of the window over twenty-five
+/// frames, which reads as the picture fading in: `ViewState::frame_window`
+/// answers whether the plane moved and the fit snaps when it did.
+/// The clock runs here, because the ease is what this pins: a frame of zero
+/// seconds holds it still.
+#[test]
+#[ignore = "needs a Vulkan device"]
+fn a_launch_grows_no_picture_into_its_window() {
+    let canvas = canvas!(1200, 800);
+    let dir = tempfile::tempdir().expect("a temp dir");
+    std::fs::write(dir.path().join("map.treemap"), "the tree is in the code\n")
+        .expect("write the file");
+    let launch = vv_view::viewer::Launch::open(dir.path(), true).expect("the launch opens");
+    let mut viewer = vv_view::viewer::Viewer::new(
+        canvas.device.clone(),
+        canvas.queue.clone(),
+        FORMAT,
+        canvas.device.limits().max_texture_dimension_2d,
+        launch,
+        canvas.size,
+    );
+    let mut host = NullHost;
+    let clear = [CLEAR.r, CLEAR.g, CLEAR.b, CLEAR.a];
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
+    let mut boxes: Vec<Box> = Vec::new();
+    while boxes.len() < 12 {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the picture of this window lands"
+        );
+        let pixels = shot_frame_at(&canvas, &mut viewer, &mut host, 1.0 / 60.0);
+        if let Some(drawn) = ink_box(&pixels, clear, canvas.size) {
+            boxes.push(drawn);
+        }
+        std::thread::sleep(std::time::Duration::from_millis(4));
+    }
+    // The picture of a pane is drawn at one size: the fit is measured once and
+    // every frame after it draws that box. A box that eases from the cell's
+    // scale is a new box on every frame, and a pane whose paint outlives the wait
+    // for it shows at most two (the fallback paint, then the picture).
+    let mut distinct: Vec<Box> = Vec::new();
+    for drawn in &boxes {
+        if !distinct.iter().any(|seen| seen.is_within(2, drawn)) {
+            distinct.push(*drawn);
+        }
+    }
+    assert!(
+        distinct.len() <= 2,
+        "the picture holds its box, and {} boxes were drawn: {distinct:?}",
+        distinct.len()
+    );
+}
+
+/// The box an ink pixel occupies, in window pixels.
+#[derive(Debug, Clone, Copy)]
+struct Box {
+    min: (usize, usize),
+    max: (usize, usize),
+}
+
+impl Box {
+    /// Whether two boxes name the same picture, to within `slack` pixels on
+    /// every edge.
+    fn is_within(&self, slack: usize, other: &Self) -> bool {
+        let near = |a: usize, b: usize| a.abs_diff(b) <= slack;
+        near(self.min.0, other.min.0)
+            && near(self.min.1, other.min.1)
+            && near(self.max.0, other.max.0)
+            && near(self.max.1, other.max.1)
+    }
+}
+
+/// The box of the pixels that are not `clear`, or `None` for a frame the clear
+/// covers whole.
+fn ink_box(pixels: &Pixels, clear: [u8; 4], (width, height): (u32, u32)) -> Option<Box> {
+    let (width, height) = (width as usize, height as usize);
+    let mut min = (usize::MAX, usize::MAX);
+    let mut max = (0usize, 0usize);
+    let mut any = false;
+    for y in 0..height {
+        for x in 0..width {
+            if pixels.at(x, y) != clear {
+                any = true;
+                min = (min.0.min(x), min.1.min(y));
+                max = (max.0.max(x), max.1.max(y));
+            }
+        }
+    }
+    any.then_some(Box { min, max })
+}
+
+/// Draw the launch's frames until the pane holds a picture, and answer the frame
+/// that first drew one.
+///
+/// The launch draws the clear until the picture of the window a frame measures
+/// lands (see `vv_view::viewer::OPENING_WAIT`), and a `dt` of zero stands the
+/// session's clock still, so the wait ends on the picture and never on the
+/// deadline a loaded machine would race.
+/// The pane is 1600 by 1600, so the middle is the probe and the corners are where
+/// a paint of a plane of another shape leaves the window color: the picture a
+/// launch owes is the one that reaches them.
+fn first_picture(
+    canvas: &Canvas,
+    viewer: &mut vv_view::viewer::Viewer,
+    host: &mut NullHost,
+) -> Pixels {
+    let clear = [CLEAR.r, CLEAR.g, CLEAR.b, CLEAR.a];
+    let first = shot_frame_at(canvas, viewer, host, 0.0);
+    assert_eq!(
+        first.at(800, 800),
+        clear,
+        "the launch draws the clear and no substitute for its picture"
+    );
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
+    let landed = loop {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the picture of this window lands"
+        );
+        let pixels = shot_frame_at(canvas, viewer, host, 0.0);
+        if pixels.at(800, 800) != clear {
+            break pixels;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(4));
+    };
+    for (x, y) in [(2, 2), (1597, 2), (2, 1597), (1597, 1597)] {
+        assert_ne!(
+            landed.at(x, y),
+            clear,
+            "the picture fills the window at ({x}, {y})"
+        );
+    }
+    landed
+}
+
 /// A treemap that lays itself out again draws the layout of the window it names.
 ///
 /// The launch frames the default window, and a window of another shape makes the
@@ -1383,15 +1588,30 @@ fn shot_frame(
     dt: f32,
     pause: bool,
 ) {
+    let _ = shot_frame_at(canvas, viewer, host, dt);
+    if pause {
+        std::thread::sleep(std::time::Duration::from_millis(12));
+    }
+}
+
+/// Run one frame of `viewer` at `dt` and read the target back.
+///
+/// A `dt` of zero stands the session's own clock still, which a test that waits
+/// on a picture uses: a wait measured in seconds of `dt` would end on the wall
+/// clock of the machine that runs it and not on the work.
+fn shot_frame_at(
+    canvas: &Canvas,
+    viewer: &mut vv_view::viewer::Viewer,
+    host: &mut NullHost,
+    dt: f32,
+) -> Pixels {
     let view = canvas
         .target
         .create_view(&wgpu::TextureViewDescriptor::default());
     viewer
         .render(host, &view, canvas.size, dt)
         .expect("the frame renders");
-    if pause {
-        std::thread::sleep(std::time::Duration::from_millis(12));
-    }
+    canvas.read()
 }
 
 /// Settle the window, zoom in, return to the whole plane and read the pixels the
@@ -5066,11 +5286,5 @@ fn shot_frame_read(
     viewer: &mut vv_view::viewer::Viewer,
     host: &mut NullHost,
 ) -> Pixels {
-    let view = canvas
-        .target
-        .create_view(&wgpu::TextureViewDescriptor::default());
-    viewer
-        .render(host, &view, canvas.size, 0.016)
-        .expect("the frame renders");
-    canvas.read()
+    shot_frame_at(canvas, viewer, host, 0.016)
 }

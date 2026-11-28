@@ -930,21 +930,27 @@ impl ViewState {
     /// and a fit that would letterbox it.
     /// The source answers whether its plane moved, so a picture that has one
     /// natural size costs a call and never a second header read.
-    /// The picture on screen stretches until the settled repaint lands, because
-    /// a layout per resize frame would parse and rasterize the whole tree per
-    /// frame.
-    pub fn frame_window(&mut self, win: Vec2) {
+    /// The paint on screen holds until the settled repaint lands, because a
+    /// layout per resize frame would parse and rasterize the whole tree per
+    /// frame, and it keeps its own shape while it waits, so a window that moves
+    /// never squashes the map (see [`plane_drawn_at`]).
+    /// The answer says whether the plane moved, because the scale on screen was
+    /// then measured for another plane: a caller recomputes the fit instead of
+    /// easing from the frame before it, which would glide a launch from a cell's
+    /// fit into the window's.
+    pub fn frame_window(&mut self, win: Vec2) -> bool {
         // The clone buys the borrow: the fields below write the view this call
         // read the source from.
         let Some(source) = self.source.clone() else {
-            return;
+            return false;
         };
         let Some(plane) = framed_plane(source.as_ref(), self.source_plane, win, self.img) else {
-            return;
+            return false;
         };
         self.img = plane;
         self.plane_stale = true;
         self.drop_patch();
+        true
     }
 
     /// Paint the whole plane again when the texture on screen measures an older
@@ -1014,6 +1020,35 @@ impl ViewState {
                 Err(err) => tracing::warn!(err = %err, "plane paint"),
             }
         });
+    }
+
+    /// Whether the view holds a raster paint of the plane it frames.
+    ///
+    /// A region patch of the plane is one, and so is a whole-plane texture of
+    /// the plane's own shape: a source that lays itself out for the window (a
+    /// treemap) answers a new plane on the frame the window moves, while the
+    /// texture on screen still holds the paint of the plane the window left,
+    /// and drawing that over the new plane squashes the map (see
+    /// [`plane_drawn_at`]).
+    /// A picture that fills a grid cell is not one either: it is a thumbnail of
+    /// the picture that is still decoding.
+    /// The other half is the display list, whose `list_drawn` says whether the
+    /// last frame drew one.
+    /// A launch reads both, so it waits for the picture its window frames
+    /// instead of showing the one before it (see [`crate::viewer::Viewer`]).
+    #[must_use]
+    pub fn holds_plane_paint(&self) -> bool {
+        if self.crop.is_some() {
+            return true;
+        }
+        // A plane the view has not measured draws no picture, whatever texture
+        // it holds.
+        if self.img.w <= 0.0 || self.img.h <= 0.0 {
+            return false;
+        }
+        self.view_tex
+            .as_ref()
+            .is_some_and(|texture| !squashes((texture.width(), texture.height()), self.img))
     }
 
     /// Drop the prefetch of a spread step: the patch on screen, the aim a
@@ -2060,6 +2095,70 @@ fn framed_plane(source: &dyn Surface, plane: usize, win: Vec2, img: Size) -> Opt
     (!same_plane(next, img)).then_some(next)
 }
 
+/// How far a paint may sit from the plane's shape and still measure it, in
+/// pixels of the paint.
+///
+/// A paint of the whole plane is that plane scaled by one factor and rounded
+/// down to whole pixels, so each axis lands up to a pixel from the ideal one.
+/// The slack is a pixel and not a share of the ratio, because the ratio of a
+/// tall plane is a fraction: a hundred-page manual measures 227 by 8192 units
+/// and paints the whole of itself into 28 by 1024 at the long side of a window,
+/// which is four tenths of a pixel off the plane and one and a third percent
+/// off its ratio, so a half-percent slack of the ratio refused it.
+const SHAPE_SLACK_PX: f32 = 1.0;
+
+/// Whether drawing a texture of `pixels` over a plane of `plane` would squash
+/// it.
+///
+/// A texture of another shape is the paint of a plane the window left: a source
+/// that lays itself out for the window (a treemap) answers a new plane on the
+/// frame the window moves, while the texture on screen still holds the frame
+/// before it (see [`plane_drawn_at`]).
+fn squashes(pixels: (u32, u32), plane: Size) -> bool {
+    if plane.w <= 0.0 || plane.h <= 0.0 {
+        return false;
+    }
+    let ratio = plane.w / plane.h;
+    let (w, h) = (pixels.0 as f32, pixels.1.max(1) as f32);
+    // A pixel of slack on each axis is `slack * ratio` of width.
+    (w - ratio * h).abs() > SHAPE_SLACK_PX * (1.0 + ratio)
+}
+
+/// The size a whole-plane texture draws at, in surface units.
+///
+/// A texture that measures the plane's shape draws over the whole plane: the
+/// coarse paint of a book is a smaller render of the same shape, and the draw
+/// scales it up.
+/// A texture of another shape holds the paint of the plane the window left, so
+/// it draws at its own shape instead, centred, and never upscaled past its own
+/// pixels: a squashed map is a wrong picture, and a letterboxed one is a stale
+/// picture of the right shape.
+/// `win` and `scale` are the window and the fit this frame draws at, so a
+/// window smaller than that paint keeps the whole of it, shrunk to fit, instead
+/// of the middle of it.
+#[must_use]
+pub fn plane_drawn_at(plane: Size, pixels: (u32, u32), win: Vec2, scale: f32) -> Size {
+    let paint = Size {
+        w: pixels.0 as f32,
+        h: pixels.1 as f32,
+    };
+    if !squashes(pixels, plane) {
+        return plane;
+    }
+    if !(scale.is_finite() && scale > 0.0 && win.x > 0.0 && win.y > 0.0) {
+        return paint;
+    }
+    // The window in surface units, so a paint that the window cannot hold in
+    // one piece is scaled down rather than cropped.
+    let fit = (win.x / (paint.w * scale))
+        .min(win.y / (paint.h * scale))
+        .min(1.0);
+    Size {
+        w: paint.w * fit,
+        h: paint.h * fit,
+    }
+}
+
 /// Whether two sizes name the same plane, to within a pixel.
 ///
 /// The image view trusts the plane a grid cell reports while the decode
@@ -2372,6 +2471,79 @@ mod tests {
             h: 1080.0,
         };
         assert_eq!(framed_plane(&source, 0, win, landed), None);
+    }
+
+    /// A plane the window left is never squashed into the plane the window
+    /// holds now.
+    ///
+    /// A source that lays itself out for the window (a treemap) divides the new
+    /// one, while the texture on screen still holds the paint of the frame
+    /// before it: mapping that paint onto the new plane squashes the map, and
+    /// the draw letterboxes it instead. The shape decides and the pixel count
+    /// does not, because the coarse paint of a book is a smaller render of the
+    /// plane's own shape and the draw scales it up.
+    #[test]
+    fn a_stale_plane_draws_at_its_own_shape() {
+        let square = Size {
+            w: 1000.0,
+            h: 1000.0,
+        };
+        let win = Vec2::new(1000.0, 1000.0);
+        assert_eq!(
+            plane_drawn_at(square, (1280, 800), win, 1.0),
+            Size {
+                w: 1000.0,
+                h: 625.0,
+            },
+            "the paint of the plane before the window moved keeps its shape, shrunk to the window"
+        );
+        assert_eq!(plane_drawn_at(square, (1000, 1000), win, 1.0), square);
+        assert_eq!(
+            plane_drawn_at(square, (250, 250), win, 1.0),
+            square,
+            "a coarse paint of this shape scales up"
+        );
+        // A plane and a pixel count are both whole numbers written down
+        // differently, so the rounding of one is not another shape.
+        assert_eq!(
+            plane_drawn_at(
+                Size {
+                    w: 1000.0,
+                    h: 666.0,
+                },
+                (1280, 853),
+                win,
+                1.0
+            ),
+            Size {
+                w: 1000.0,
+                h: 666.0,
+            }
+        );
+    }
+
+    /// A book's coarse paint of the whole plane is the plane, whatever its
+    /// shape.
+    ///
+    /// The short side of a tall plane rounds to a handful of pixels, and that
+    /// rounding is a large share of the plane's ratio: a hundred-page manual of
+    /// 227 by 8192 units paints the whole of itself into 28 by 1024 at the long
+    /// side of a window, which the draw reads as the plane's own shape and not
+    /// as the paint of a plane the window left.
+    #[test]
+    fn a_coarse_book_paint_measures_its_tall_plane() {
+        let plane = Size {
+            w: 227.11,
+            h: 8192.0,
+        };
+        let win = Vec2::new(1600.0, 1000.0);
+        let scale = (win.x / plane.w).min(win.y / plane.h);
+        for paint in [(28, 1024), (35, 1280), (44, 1600)] {
+            assert!(!squashes(paint, plane), "{paint:?} measures the plane");
+            assert_eq!(plane_drawn_at(plane, paint, win, scale), plane);
+        }
+        // The window's own shape is another plane, and its paint letterboxes.
+        assert!(squashes((1600, 1000), plane));
     }
 
     #[test]
