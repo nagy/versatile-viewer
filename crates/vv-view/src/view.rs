@@ -39,7 +39,7 @@ use crate::{
     DIM_VEIL, DecodedImage,
     blurbg::BlurBg,
     dim::{self, PreviewPx, Rect, WinH, WinW},
-    display::Request,
+    display::{Ask, Decision, Encoder, Prepared, Request},
     draw::{Color, Quad, Turn, Vec2},
     grid::{DecodeFailure, EntrySource, Grid},
     input::Input,
@@ -1813,28 +1813,57 @@ pub fn draw_patch(r: &mut Renderer, patch: &CropState, frame: &region::Frame, fi
     }
 }
 
-/// The display-list pass, and the build of one a worker is running.
+/// The display-list pass, the build of one a worker is running, and the encode
+/// it runs after that.
 ///
 /// `vello` compiles its compute pipelines when the pass is built, which is a
 /// moment of work no frame of this viewer can afford, so the first list a
 /// source answers asks a worker for the pass: the frames before it lands draw
 /// the plane texture and the region patch, and every frame after it draws the
-/// list (see [`draw_list`]).
+/// list (see [`ListPass::draw`]).
 /// A run that shows only pictures never pays for the build, because no list
 /// ever arrives and nothing here asks.
+///
+/// The same worker writes the encode of every list that follows, because the
+/// encode walks every path of the list and resolves the face of every glyph run
+/// and needs no window at all: a map of two thousand primitives costs 0.3 to
+/// 0.6 ms there, and a document of clipped paths costs the 20 to 45 ms a walk
+/// the module docstring of `vv_gpu::display` names. The pass paints what it has
+/// while that encode runs, placed where the frame's own transform puts it, and
+/// installs the encode the frame after it lands.
 #[derive(Default)]
 pub(crate) struct ListPass {
     /// The pass the last frame drew through, once a worker has built it.
     ///
     /// It lives for the session: the pass holds the pipelines and the
     /// pictures of one list, and a new list re-encodes it (see
-    /// [`crate::display::SceneView::draw`]).
+    /// [`crate::display::SceneView::frame`]).
     built: Option<crate::display::SceneView>,
+    /// The worker that built the pass and encodes the lists after it, or `None`
+    /// on a host that could spare no thread for one.
+    ///
+    /// Without it the pass keeps its own encoder and every frame pays the
+    /// encode it needs, which is what this pass did before the worker served
+    /// them.
+    worker: Option<Worker>,
     /// The build a worker is running, or `None` while none is in flight.
     ///
     /// No pass and no build is what asks for the next one, and a build that
     /// fails latches [`Self::failed`] instead.
     building: Option<Receiver<Result<crate::display::SceneView, crate::display::SceneError>>>,
+    /// The ask the worker is encoding, or `None` while it waits for one.
+    ///
+    /// One encode is in flight at a time: a frame that asks again only asks once
+    /// the answer it waits for has landed, so a drag of a window costs one
+    /// encode and not one per frame.
+    pending: Option<Ask>,
+    /// The ask the worker answered nothing to, which is a frame the budget
+    /// refuses.
+    ///
+    /// A frame that asks for that same box again asks nothing new, so a refusal
+    /// costs no walk per frame: the pass answers its fallback until the window
+    /// names another box.
+    refused: Option<Ask>,
     /// Set when a build failed, which keeps every later frame on the raster
     /// path.
     ///
@@ -1844,19 +1873,113 @@ pub(crate) struct ListPass {
     failed: bool,
 }
 
+/// The two ends of the worker that encodes a pass's lists.
+struct Worker {
+    /// The frames to encode, in the order the pass asked for them.
+    asks: Sender<crate::display::Ask>,
+    /// The encodes it finished, one per ask.
+    answers: Receiver<Option<crate::display::Prepared>>,
+}
+
 impl ListPass {
-    /// The pass to draw this frame with, asking a worker for one when there is
-    /// none.
+    /// Draw `list` over the window, and answer whether it drew.
     ///
-    /// `None` answers the frame that asks, and every frame of a build still in
-    /// flight, which the caller draws from the raster path instead.
-    fn ready(
+    /// The list is written in surface units and `frame` maps them onto the
+    /// window, so the primitives render at the zoom and the turn the window
+    /// shows and the quad pipeline composites the one picture that comes out.
+    ///
+    /// `false` answers a frame with no pass yet, a frame past the pass's own
+    /// budget, and a frame whose encode is still being written with no picture
+    /// behind it: the caller paints what it keeps behind the list for those,
+    /// which is the plane texture and the region patch when a source is there.
+    /// A frame whose encode is in flight paints the picture on screen placed
+    /// where this frame puts the same surface units, so a resize keeps its map
+    /// and only lags in sharpness (see `vv_gpu::display::Decision`).
+    pub(crate) fn draw(
         &mut self,
+        r: &mut Renderer,
         device: &wgpu::Device,
-        r: &Renderer,
-    ) -> Option<&mut crate::display::SceneView> {
+        queue: &wgpu::Queue,
+        list: &Arc<[Primitive]>,
+        request: Request<'_>,
+    ) -> bool {
+        // A pass whose worker died cannot encode again: its encoder went with
+        // the worker, so it would answer the paint on screen for every frame
+        // after it. The raster the caller keeps is the picture instead.
         if self.failed {
-            return None;
+            return false;
+        }
+        self.poll(device, r);
+        let Some(view) = self.built.as_mut() else {
+            return false;
+        };
+        // A host that could spare no thread encodes here, and every frame pays
+        // the encode it needs; a worker answers it instead (see [`ListPass`]).
+        if self.worker.is_none() {
+            return match view.draw(device, queue, list, request) {
+                Ok(Some(painted)) => composite(r, painted),
+                Ok(None) => false,
+                Err(err) => {
+                    tracing::warn!(err = %err, "display list");
+                    false
+                }
+            };
+        }
+        let mut decision = match view.frame(device, queue, list, request) {
+            Ok(decision) => decision,
+            Err(err) => {
+                tracing::warn!(err = %err, "display list");
+                return false;
+            }
+        };
+        // One encode is in flight at a time, so the frame that finds the pass
+        // without the encode it needs asks for one and paints the picture it
+        // has until the answer lands: a drag of a window costs one encode and
+        // not one per frame.
+        // An ask the worker answered nothing to is not asked again, because the
+        // box it names is one the walk cannot pay for (see
+        // [`crate::display::SceneView::refusal`]).
+        if let Decision::Needs(ask) = decision.clone() {
+            if self
+                .refused
+                .as_ref()
+                .is_some_and(|won| won.same_frame(&ask))
+            {
+                // The box this frame shows is one the walk cannot pay for, so
+                // the pass answers its fallback and asks nothing new for it (see
+                // [`crate::display::SceneView::refusal`]).
+                decision = view.refusal(list, request.fallback);
+            } else if self.pending.is_none()
+                && let Some(worker) = &self.worker
+            {
+                match worker.asks.send(ask.clone()) {
+                    Ok(()) => {
+                        self.pending = Some(ask);
+                        // Another box is a box the budget may still afford.
+                        self.refused = None;
+                    }
+                    // The worker died, and the pass cannot encode on its own:
+                    // the frames after this one paint the raster the caller
+                    // keeps.
+                    Err(err) => {
+                        tracing::warn!(err = %err, "display list worker gone");
+                        self.failed = true;
+                        self.worker = None;
+                    }
+                }
+            }
+        }
+        match view.painted(&decision, request.frame) {
+            Some(painted) => composite(r, painted),
+            None => false,
+        }
+    }
+
+    /// Settle the build and the encode a worker finished, and ask for the pass
+    /// when there is none.
+    fn poll(&mut self, device: &wgpu::Device, r: &Renderer) {
+        if self.failed {
+            return;
         }
         if let Some(building) = self.building.as_ref() {
             match building.try_recv() {
@@ -1864,7 +1987,7 @@ impl ListPass {
                     self.built = Some(built);
                     self.building = None;
                 }
-                // The build that failed reported itself (see [`build_pass`]),
+                // The build that failed reported itself (see [`serve_pass`]),
                 // and the viewer keeps the raster path it falls back to.
                 Ok(Err(_)) => {
                     self.failed = true;
@@ -1878,47 +2001,173 @@ impl ListPass {
                     tracing::warn!("display list worker gone");
                     self.failed = true;
                     self.building = None;
+                    self.worker = None;
                 }
             }
         }
         if self.built.is_none() && self.building.is_none() {
-            self.building = Some(ask_for_pass(device, r.uploader()));
+            // The clones buy the worker its own end of each channel, because the
+            // frame keeps the ones it reads either way.
+            let (building, worker) = ask_for_pass(device, r.uploader());
+            self.building = Some(building);
+            self.worker = worker;
         }
-        self.built.as_mut()
+        self.settle_encode();
+    }
+
+    /// Install the encode the worker finished, and let the next frame ask again.
+    fn settle_encode(&mut self) {
+        let Some(worker) = self.worker.as_ref() else {
+            return;
+        };
+        if self.pending.is_none() {
+            return;
+        }
+        match worker.answers.try_recv() {
+            Ok(Some(prepared)) => {
+                self.pending = None;
+                if let Some(view) = self.built.as_mut() {
+                    view.install(prepared);
+                }
+            }
+            // The box this frame shows cannot pay for the walk, so the pass
+            // answers its fallback for it (see [`SceneView::refusal`]) and asks
+            // for no other encode of that box.
+            Ok(None) => {
+                self.refused = self.pending.take();
+            }
+            Err(mpsc::TryRecvError::Empty) => {}
+            Err(mpsc::TryRecvError::Disconnected) => {
+                tracing::warn!("display list worker gone");
+                self.pending = None;
+                self.failed = true;
+                self.worker = None;
+            }
+        }
     }
 }
 
-/// Ask a worker for a display-list pass, and answer the channel its build lands
-/// on.
+/// Composite one paint of the pass over the window.
+///
+/// A frame the pass reused lands where the window it was painted for puts the
+/// same surface units (see [`crate::display::SceneView::frame`]), so the draw
+/// takes the placement the pass answers instead of the whole window.
+fn composite(r: &mut Renderer, painted: crate::display::Painted<'_>) -> bool {
+    r.texture(
+        painted.texture,
+        painted.src,
+        painted.quad,
+        Color::WHITE,
+        Filter::Linear,
+    );
+    true
+}
+
+/// Ask a worker for a display-list pass, and for the encodes of the lists it
+/// draws after it.
 ///
 /// A device and an uploader are `Send + Sync` handles, so the worker builds the
-/// pass against the same device the frames draw with.
+/// pass against the same device the frames draw with, and the pass it hands over
+/// is the one every frame draws through.
+/// `None` answers a host that could spare no thread: the pass is then built
+/// here and keeps its encoder, so every frame pays the encode it needs, which is
+/// what the frame did before a worker served them.
 fn ask_for_pass(
     device: &wgpu::Device,
     uploader: Uploader,
-) -> Receiver<Result<crate::display::SceneView, crate::display::SceneError>> {
-    let (tx, rx) = mpsc::channel();
-    // The three clones buy the worker its own handles and its own end of the
-    // channel, because the frame keeps the ones it draws with either way.
-    let (worker_tx, worker_device, worker_uploader) =
-        (tx.clone(), device.clone(), uploader.clone());
+) -> (
+    Receiver<Result<crate::display::SceneView, crate::display::SceneError>>,
+    Option<Worker>,
+) {
+    let (pass_tx, pass_rx) = mpsc::channel();
+    let (ask_tx, ask_rx) = mpsc::channel();
+    let (answer_tx, answer_rx) = mpsc::channel();
+    // The two clones buy the worker its own handles, because the frame keeps the
+    // ones it draws with either way.
+    let (worker_device, worker_uploader) = (device.clone(), uploader.clone());
+    let worker_pass_tx = pass_tx.clone();
     let spawned = std::thread::Builder::new()
         .name("vv-scene".to_owned())
-        .spawn(move || build_pass(&worker_device, worker_uploader, &worker_tx));
+        .spawn(move || {
+            serve_pass(
+                &worker_device,
+                worker_uploader,
+                &worker_pass_tx,
+                &ask_rx,
+                &answer_tx,
+            );
+        });
     if let Err(err) = spawned {
-        // A host that cannot spare a thread still shows the list, and the
-        // build then costs the frame what it cost while it sat in one.
         tracing::warn!(err = %err, "display list worker");
-        build_pass(device, uploader, &tx);
+        build_pass(device, uploader, &pass_tx);
+        return (pass_rx, None);
     }
-    rx
+    (
+        pass_rx,
+        Some(Worker {
+            asks: ask_tx,
+            answers: answer_rx,
+        }),
+    )
 }
 
-/// Build one pass, report what it cost, and hand it to the frame loop.
+/// Build one pass, hand it over, and encode the lists the frame loop asks for.
 ///
-/// The report rides `debug` because the build is the one step of a listed
-/// source that costs a moment, and the frame it no longer sits in is what a
-/// slow-frame report names.
+/// The encoder leaves the pass before the frame loop sees it, so the encode of
+/// every list after the first runs on this thread and never on a frame's (see
+/// [`ListPass`] and [`serve_encodes`]).
+fn serve_pass(
+    device: &wgpu::Device,
+    uploader: Uploader,
+    pass_tx: &Sender<Result<crate::display::SceneView, crate::display::SceneError>>,
+    asks: &Receiver<Ask>,
+    answers: &Sender<Option<Prepared>>,
+) {
+    let started = Instant::now();
+    let built = crate::display::SceneView::new(device, uploader);
+    let mut view = match built {
+        Ok(view) => {
+            tracing::debug!(ms = ms_since(started), "display list build");
+            view
+        }
+        Err(err) => {
+            tracing::warn!(err = %err, "display list build");
+            // A dropped receiver means the run ended while the build ran, and
+            // the failure goes with this answer.
+            let _ = pass_tx.send(Err(err));
+            return;
+        }
+    };
+    let Some(mut encoder) = view.take_encoder() else {
+        return;
+    };
+    if pass_tx.send(Ok(view)).is_err() {
+        return;
+    }
+    serve_encodes(&mut encoder, asks, answers);
+}
+
+/// Encode every frame the pass asks for, until the frame loop drops its end.
+///
+/// The report rides `debug` because the encode is the step of a listed source a
+/// resize pays, and it is the second number a resize report wants beside the
+/// plane paint's own.
+fn serve_encodes(encoder: &mut Encoder, asks: &Receiver<Ask>, answers: &Sender<Option<Prepared>>) {
+    while let Ok(ask) = asks.recv() {
+        let started = Instant::now();
+        let prepared = ask.prepare(encoder);
+        tracing::debug!(ms = ms_since(started), "display list encode");
+        if answers.send(prepared).is_err() {
+            break;
+        }
+    }
+}
+
+/// Build one pass on the calling thread and hand it over with its encoder.
+///
+/// A host that could spare no thread takes this route: the build costs the frame
+/// what it cost while it sat in one, and every encode after it costs the frame
+/// that asks (see [`ListPass::draw`]).
 fn build_pass(
     device: &wgpu::Device,
     uploader: Uploader,
@@ -1933,54 +2182,6 @@ fn build_pass(
     // A dropped receiver means the run ended while the build ran, and the pass
     // goes with this answer.
     let _ = tx.send(built);
-}
-
-/// Draw a display list over the window, and answer whether it drew.
-///
-/// The list is written in surface units and `frame` maps them onto the window,
-/// so the primitives render at the zoom and the turn the window shows and the
-/// quad pipeline composites the one picture that comes out.
-/// The pass is built by a worker on the first list, because vello compiles its
-/// compute pipelines when it is built and a run that shows only pictures never
-/// pays for that: the frame that asks, and every frame of the build, answer
-/// `false` and the caller paints the raster (see [`ListPass`]).
-pub(crate) fn draw_list(
-    pass: &mut ListPass,
-    r: &mut Renderer,
-    device: &wgpu::Device,
-    queue: &wgpu::Queue,
-    list: &Arc<[Primitive]>,
-    request: Request<'_>,
-) -> bool {
-    let Some(view) = pass.ready(device, r) else {
-        return false;
-    };
-    match view.draw(device, queue, list, request) {
-        Ok(Some(painted)) => {
-            // A frame the pass reused lands where the window it was painted for
-            // puts the same surface units (see `SceneView::draw`), so the draw
-            // takes the placement the pass answers instead of the whole
-            // window.
-            r.texture(
-                painted.texture,
-                painted.src,
-                painted.quad,
-                Color::WHITE,
-                Filter::Linear,
-            );
-            true
-        }
-        // The frame asks vello for more than its fixed allocators hold, and a
-        // frame it cannot hold paints nothing at all without saying so (see
-        // `vv_gpu::display`), so the list answers no draw: the caller shows what
-        // it keeps behind the list instead, which is the plane texture and the
-        // region patch when a source is there to paint them.
-        Ok(None) => false,
-        Err(err) => {
-            tracing::warn!(err = %err, "display list");
-            false
-        }
-    }
 }
 
 /// The region the view marks now: the rect a `v` drag spans, or the kept

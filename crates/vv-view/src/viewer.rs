@@ -88,7 +88,7 @@ use crate::{
         BACKGROUND, CropState, EASE_TIME, ListPass, Mode, NavKeys, OpenAlign, PAN_RATE, Prefetch,
         ROTATE_DRAG_SPAN, ROTATE_DRAG_SPEED, Ramps, SPREAD_EASE_TIME, ViewState, ZOOM_ANCHOR_DRIFT,
         ZOOM_DRAG_SPAN, ZOOM_DRAG_SPEED, ZOOM_IN, ZOOM_OUT, ZoomMode, aim_fill_pan, attach_blur_bg,
-        draw_cell, draw_list, draw_patch, draw_selection, draw_turned, keep_pivot, pan_drag_speed,
+        draw_cell, draw_patch, draw_selection, draw_turned, keep_pivot, pan_drag_speed,
         patch_covers, plane_drawn_at, put_back_view, read_nav_mouse, same_plane, selection_rect,
         show_entry, view_filter,
     },
@@ -2880,8 +2880,7 @@ impl Viewer {
                 self.st.scene.clone(),
                 self.st.frame(Vec2::new(win_w, win_h)),
             ) {
-                (Some(list), Some(frame)) => draw_list(
-                    &mut self.scene_pass,
+                (Some(list), Some(frame)) => self.scene_pass.draw(
                     r,
                     &self.device,
                     &self.queue,

@@ -5104,6 +5104,172 @@ fn dashed_page_with_a_square(red: [u8; 4]) -> std::sync::Arc<[vv_source::scene::
     primitives.into()
 }
 
+/// A frame that waits for its encode never shows the picture of another list.
+///
+/// The pass places the paint on screen for a frame it cannot paint yet, and the
+/// paint on screen is the one of the list before it: a new spread of a book is a
+/// new list on every box, so painting that stale picture would show the spread
+/// before it — and the frame counts as drawn, which keeps the caller's own raster
+/// off the window.
+#[test]
+#[ignore = "needs a Vulkan device"]
+fn a_waiting_frame_drops_another_lists_paint() {
+    use vv_core::{
+        dim::{SurfaceSize, WindowSize, WindowVector},
+        region,
+        scene::{self, Paint, Primitive},
+    };
+    use vv_gpu::display::{Decision, Request};
+
+    let one = |color: Color| -> std::sync::Arc<[Primitive]> {
+        vec![Primitive::Rect {
+            rect: scene::rect_of(region::crop(0.0, 0.0, 64.0, 64.0)),
+            paint: Paint::Solid(color),
+        }]
+        .into()
+    };
+    let first = one(Color::new(220, 40, 40, 255));
+    let second = one(Color::new(40, 200, 80, 255));
+
+    let canvas = canvas!(64, 64);
+    let frame = region::Frame {
+        img: SurfaceSize::new(64.0, 64.0),
+        win: WindowSize::new(64.0, 64.0),
+        pan: WindowVector::zero(),
+        scale: region::Scale::uniform(1.0),
+        angle: 0.0,
+    };
+    let request = Request {
+        frame: &frame,
+        size: canvas.size,
+        fallback: Fallback::Nothing,
+    };
+    let mut pass = canvas
+        .renderer
+        .display_pass(&canvas.device)
+        .expect("a display-list pass");
+    // The first list paints, so the pass holds a picture on screen.
+    assert!(
+        pass.draw(&canvas.device, &canvas.queue, &first, request)
+            .expect("the pass answers")
+            .is_some(),
+        "the first list paints"
+    );
+    // The encoder goes elsewhere, so the second list waits for one, and it must
+    // not place the paint of the list that came before it.
+    let _encoder = pass.take_encoder().expect("the pass has an encoder");
+    let decision = pass
+        .frame(&canvas.device, &canvas.queue, &second, request)
+        .expect("the pass answers");
+    assert!(
+        matches!(decision, Decision::Needs(_)),
+        "a pass with no encode asks for one, and it answered {decision:?}"
+    );
+    assert!(
+        pass.painted(&decision, &frame).is_none(),
+        "another list's paint is not this list's picture"
+    );
+}
+
+/// A list whose encoder runs elsewhere paints the same picture as one that
+/// encodes its own frame.
+///
+/// That is what a caller does when it hands the encode to a worker (see
+/// `SceneView::take_encoder`): the frame answers `Needs`, the encode is written
+/// where the caller put it, and the frame that installs it paints. The two
+/// passes see the same list, so the pixels must agree.
+#[test]
+#[ignore = "needs a Vulkan device"]
+fn a_list_encoded_elsewhere_paints_the_same_frame() {
+    use vv_core::{
+        dim::{SurfaceSize, WindowSize, WindowVector},
+        region,
+        scene::{self, Paint, Primitive},
+    };
+    use vv_gpu::display::{Decision, Request};
+
+    let mut primitives = Vec::new();
+    for (index, color) in [
+        Color::new(220, 40, 40, 255),
+        Color::new(40, 200, 80, 255),
+        Color::new(40, 80, 220, 255),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        primitives.push(Primitive::Rect {
+            rect: scene::rect_of(region::crop(10.0, 10.0 + index as f32 * 70.0, 80.0, 60.0)),
+            paint: Paint::Solid(color),
+        });
+    }
+    let list: std::sync::Arc<[Primitive]> = primitives.into();
+
+    let mut inline = canvas!(256, 256);
+    let frame = region::Frame {
+        img: SurfaceSize::new(256.0, 256.0),
+        win: WindowSize::new(256.0, 256.0),
+        pan: WindowVector::zero(),
+        scale: region::Scale::uniform(1.0),
+        angle: 0.0,
+    };
+    let known = paint_list_flat(&mut inline, &list);
+
+    let mut elsewhere = canvas!(256, 256);
+    let mut pass = elsewhere
+        .renderer
+        .display_pass(&elsewhere.device)
+        .expect("a display-list pass");
+    // The pass keeps no encoder, so it can only paint what a caller installs.
+    let mut encoder = pass.take_encoder().expect("the pass has an encoder");
+    elsewhere.begin(CLEAR);
+    let request = Request {
+        frame: &frame,
+        size: elsewhere.size,
+        fallback: Fallback::Nothing,
+    };
+    let asked = pass
+        .frame(&elsewhere.device, &elsewhere.queue, &list, request)
+        .expect("the pass answers");
+    let Decision::Needs(ask) = asked else {
+        panic!("a pass with no encode asks for one, and it answered {asked:?}");
+    };
+    let prepared = ask
+        .prepare(&mut encoder)
+        .expect("a list of three rects is a box the walk can pay for");
+    pass.install(prepared);
+    let painted = match pass
+        .frame(&elsewhere.device, &elsewhere.queue, &list, request)
+        .expect("the pass answers")
+    {
+        Decision::Fresh => pass
+            .painted(&Decision::Fresh, &frame)
+            .expect("an installed encode paints"),
+        other @ (Decision::Stale | Decision::Needs(_) | Decision::Nothing) => {
+            panic!("the frame it was encoded for paints, and it answered {other:?}");
+        }
+    };
+    elsewhere.renderer.texture(
+        painted.texture,
+        painted.src,
+        painted.quad,
+        Color::WHITE,
+        Filter::Linear,
+    );
+    let elsewhere = elsewhere.print();
+
+    let mut different = 0;
+    for y in 0..256 {
+        for x in 0..256 {
+            if known.at(x, y) != elsewhere.at(x, y) {
+                different += 1;
+            }
+        }
+    }
+    assert_eq!(different, 0, "the same list paints the same frame");
+    assert_eq!(elsewhere.at(40, 40), [220, 40, 40, 255], "the first rect");
+    assert_eq!(elsewhere.at(40, 110), [40, 200, 80, 255], "the second");
+}
+
 /// A frame past the budget shows the paint the pass has, so a list with no
 /// source behind it never falls back to the window background.
 ///

@@ -141,11 +141,16 @@ pub enum SceneError {
     Renderer(#[from] vello::Error),
 }
 
-/// One display-list pass: the `vello` renderer, its window-sized target and the
-/// pictures of the list it draws.
-pub struct SceneView {
-    renderer: VelloRenderer,
-    /// The part of the list being drawn, encoded once in surface units.
+/// The CPU half of one display-list pass: the scene a list encodes into, what
+/// that scene holds, and the tables the encode fills.
+///
+/// Everything here is `Send` and needs no window, so a caller can encode on a
+/// worker and hand the [`Prepared`] scene to the frame that paints it: the
+/// encode walks every path of the list and parses the face of every glyph run,
+/// which is the work a frame cannot afford (see [`SceneView::take_encoder`]).
+/// A pass that keeps its encoder encodes inline and costs the frame that work.
+pub struct Encoder {
+    /// The scene the next encode writes, in surface units.
     ///
     /// A list carries no scale and no region, so its geometry never changes: the
     /// band encodes once and every frame places it with one [`Vello::append`],
@@ -164,16 +169,6 @@ pub struct SceneView {
     /// changes its band three times on the way through one spread step (see
     /// [`Counts`]).
     counts: Option<Counts>,
-    /// The scene of this frame: `base` placed by the frame's transform, reused
-    /// so a frame allocates no scene.
-    framed: Vello,
-    target: wgpu::Texture,
-    view: wgpu::TextureView,
-    /// The composite side of `view`, which a quad draw samples.
-    texture: Texture,
-    /// The size of `target`, in window pixels.
-    size: (u32, u32),
-    uploader: Uploader,
     /// The picture of each [`Primitive::Image`] leaf, keyed by its address.
     images: HashMap<usize, ImageBrush>,
     /// The parsed face of each [`Primitive::Glyphs`] run, keyed by its bytes.
@@ -184,6 +179,41 @@ pub struct SceneView {
     /// bytes, and every label of a map names one shared face for the process,
     /// so a relaid map draws its labels without parsing the face again.
     fonts: HashMap<usize, (Arc<[u8]>, FontData)>,
+}
+
+/// One encode a worker finished: the scene a frame appends, and what it holds.
+///
+/// The scene carries its own faces and pictures, so it paints without the
+/// [`Encoder`] that wrote it.
+pub struct Prepared {
+    scene: Vello,
+    base: Base,
+}
+
+/// One display-list pass: the `vello` renderer, its window-sized target and the
+/// pictures of the list it draws.
+pub struct SceneView {
+    renderer: VelloRenderer,
+    /// The installed encode, which every frame places with one [`Vello::append`].
+    base: Vello,
+    /// What `base` holds: the list, the plane and the band it was encoded for.
+    encoded: Option<Base>,
+    /// The scene of this frame: `base` placed by the frame's transform, reused
+    /// so a frame allocates no scene.
+    framed: Vello,
+    target: wgpu::Texture,
+    view: wgpu::TextureView,
+    /// The composite side of `view`, which a quad draw samples.
+    texture: Texture,
+    /// The size of `target`, in window pixels.
+    size: (u32, u32),
+    uploader: Uploader,
+    /// The encode half of the pass, or `None` once a caller took it to a worker.
+    ///
+    /// A taken encoder makes [`Self::frame`] answer [`Decision::Needs`] instead
+    /// of encoding: the caller runs the [`Ask`] where it likes and installs the
+    /// answer (see [`Self::install`]).
+    encoder: Option<Encoder>,
     /// The frame `target` holds: its list, its transform and its size.
     ///
     /// A frame that asks for exactly this one draws the texture on screen
@@ -200,7 +230,7 @@ pub struct SceneView {
     asked: Option<(u32, u32)>,
 }
 
-/// The list, the plane and the band a [`SceneView::base`] holds.
+/// The list, the plane and the band an [`Encoder`]'s scene holds.
 #[derive(Clone)]
 struct Base {
     /// The list it encoded.
@@ -337,214 +367,143 @@ pub struct Painted<'a> {
     pub quad: Quad,
 }
 
-impl SceneView {
-    /// Build the pass on `device`.
+/// One encode a frame needs: the list, the plane, the band and the scale.
+///
+/// The pass answers one when the encode it holds is not the encode this frame
+/// draws, and a caller that took the [`Encoder`] runs it on a worker and
+/// installs the answer (see [`Ask::prepare`] and [`SceneView::install`]).
+#[derive(Clone)]
+pub struct Ask {
+    /// The list to encode.
+    list: Arc<[Primitive]>,
+    /// The plane the list is written in.
+    plane: (f32, f32),
+    /// The surface box the window reaches, padded.
+    band: kurbo::Rect,
+    /// The largest factor the frame's transform scales by.
+    scale: f64,
+    /// Whether the installed encode already answers this frame.
     ///
-    /// `vello` compiles its compute pipelines here, which costs a moment, so a
-    /// caller builds this the first time a source answers a list and never for
-    /// a picture.
-    /// The pass is `Send` and the device is a shared handle, so a frame loop
-    /// asks a worker for one and the frames before it lands paint their raster
-    /// instead, the way `vv-view`'s frame body does.
+    /// A frame the encode holds asks only when the band outgrew it, and then
+    /// the encode is the box this frame shows and not the band the last one
+    /// kept: no encode is written first (see [`Encoder::tighten`]).
+    holds: bool,
+}
+
+#[allow(
+    clippy::missing_fields_in_debug,
+    reason = "the list prints as its length: a Debug message must not dump a document"
+)]
+impl std::fmt::Debug for Ask {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Ask")
+            .field("primitives", &self.list.len())
+            .field("plane", &self.plane)
+            .field("band", &self.band)
+            .field("scale", &self.scale)
+            .field("holds", &self.holds)
+            .finish()
+    }
+}
+
+impl Ask {
+    /// Encode this ask, and answer what to install.
     ///
-    /// # Errors
+    /// `None` answers a frame the walk cannot pay for, which
+    /// [`SceneView::refusal`] then answers for its caller.
+    pub fn prepare(self, encoder: &mut Encoder) -> Option<Prepared> {
+        encoder.prepare(&self.list, self.plane, self.band, self.scale, self.holds)
+    }
+
+    /// Whether this ask is the frame `other` asks for: the same list, the same
+    /// box, the same scale.
     ///
-    /// Returns [`SceneError`] when vello refuses the device.
-    pub fn new(device: &wgpu::Device, uploader: Uploader) -> Result<Self, SceneError> {
-        let renderer = VelloRenderer::new(
-            device,
-            RendererOptions {
-                use_cpu: false,
-                antialiasing_support: AaSupport::area_only(),
-                num_init_threads: None,
-                pipeline_cache: None,
-            },
-        )?;
-        let (target, view, texture) = target_of(device, &uploader, (1, 1));
-        Ok(Self {
-            renderer,
+    /// A frame that asks for a box an encode already refused asks nothing new,
+    /// so a refusal is not a walk per frame.
+    #[must_use]
+    #[allow(
+        clippy::float_cmp,
+        reason = "the same box is the same bits: an ask repeats only when nothing moved"
+    )]
+    pub fn same_frame(&self, other: &Ask) -> bool {
+        Arc::ptr_eq(&self.list, &other.list)
+            && self.plane == other.plane
+            && self.band == other.band
+            && self.scale == other.scale
+    }
+}
+
+/// What one frame of the pass answers, before anything is composited.
+#[derive(Clone, Debug)]
+pub enum Decision {
+    /// The target holds this frame's paint.
+    Fresh,
+    /// The paint on screen, placed where this frame's transform puts it.
+    Stale,
+    /// The pass needs this encode installed before it can paint.
+    ///
+    /// [`SceneView::painted`] answers the paint on screen for it, so a frame
+    /// that waits for its encode shows the picture the drag before it showed.
+    Needs(Ask),
+    /// The frame paints nothing, and the caller shows its fallback.
+    Nothing,
+}
+
+impl Encoder {
+    /// The empty encoder: no list is encoded yet and no face is parsed.
+    fn blank() -> Self {
+        Self {
             base: Vello::new(),
             encoded: None,
             counts: None,
-            framed: Vello::new(),
-            target,
-            view,
-            texture,
-            size: (1, 1),
-            uploader,
             images: HashMap::new(),
             fonts: HashMap::new(),
-            drawn: None,
-            asked: None,
-        })
+        }
     }
 
-    /// Draw `list` in window pixels and answer the texture to composite.
+    /// Encode `list` for one [`Ask`], and answer the scene to install.
     ///
-    /// `frame` maps surface units onto the window, so the same list draws
-    /// sharply at every zoom and under any turn.
+    /// `holds` is the ask's own answer to whether the encode it already has
+    /// draws this frame: a frame it holds asks only because its band outgrew
+    /// the encode, and then [`Self::tighten`] decides whether that box is worth
+    /// the walk before anything is written.
     ///
-    /// The list encodes once, in surface units, and each frame places the whole
-    /// of it with one [`Vello::append`], so a zoom and a pan cost a copy and not
-    /// an encode (see [`Self::base`]).
-    ///
-    /// A frame that asks for the paint of the frame before it reuses that paint,
-    /// and a frame whose window moved since the last one reuses it too and
-    /// places it where the new window puts the same surface units (see
-    /// [`Self::place_stale`]). The paint is the one expensive step of this pass
-    /// and none of those frames changes a pixel of it.
-    ///
-    /// A frame whose geometry would run past vello's fixed allocators answers
-    /// what [`Request::fallback`] names: [`Fallback::Nothing`] paints nothing, and the
-    /// caller draws the raster it keeps for that plane instead (see the module
-    /// docstring), while [`Fallback::LastPaint`] hands back the paint on screen,
-    /// placed where this frame puts the same surface units.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`SceneError`] when vello refuses the frame, which a missing
-    /// device feature causes.
-    pub fn draw(
+    /// `None` answers a box the walk cannot pay for, which is a frame the
+    /// budget refuses: the caller shows what [`SceneView::refusal`] answers for
+    /// it (see [`Fallback`]).
+    fn prepare(
         &mut self,
-        device: &wgpu::Device,
-        queue: &wgpu::Queue,
         list: &Arc<[Primitive]>,
-        request: Request<'_>,
-    ) -> Result<Option<Painted<'_>>, SceneError> {
-        let Request {
-            frame,
-            size,
-            fallback,
-        } = request;
-        let to_window = to_window(frame);
-        let moved = self.asked != Some(size);
-        self.asked = Some(size);
-        if let Some(drawn) = &self.drawn {
-            // The same list under the same transform at the same size is the
-            // picture the target already holds: the draw composites it again
-            // and the pass does nothing.
-            if !moved
-                && drawn.size == size
-                && drawn.to_window == to_window
-                && Arc::ptr_eq(&drawn.list, list)
-            {
-                return Ok(Some(self.painted_whole()));
+        plane: (f32, f32),
+        band: kurbo::Rect,
+        scale: f64,
+        holds: bool,
+    ) -> Option<Prepared> {
+        if holds {
+            if !self.tighten(list, band, scale) {
+                return None;
             }
-            // A window that moved since the last frame is still moving, so this
-            // frame places the paint it has and leaves the paint of the settled
-            // size to the frame that finds the size at rest.
-            // A list this pass never painted is painted: a new list is the one
-            // thing a window drag cannot answer from the paint it has.
-            if moved && drawn.size != size && Arc::ptr_eq(&drawn.list, list) {
-                return Ok(Some(self.place_stale(drawn, to_window)));
-            }
-        }
-        let plane = (frame.img.width, frame.img.height);
-        let visible = window_hull(to_window, size);
-        let band = band_of(visible);
-        // What the frame asks `vello` to flatten is bounded by the largest
-        // factor of the placing transform, which is its largest singular value:
-        // the linear part is a turn composed with the two factors, so its two
-        // column norms are those factors and a turn leaves them alone.
-        // A budget must over-report and never under-report, so the larger one
-        // is the answer even when the window shows more of the coarser axis.
-        let [xx, yx, xy, yy, _, _] = to_window.as_coeffs();
-        let scale = xx.hypot(yx).max(xy.hypot(yy));
-        if !self.encoded.as_ref().is_some_and(|base| {
-            base.holds(list, plane) && base.covers(visible) && base.holds_scale(scale)
-        }) {
             self.keep(list, plane, band, scale);
-        }
-        // A frame past the budget is one vello paints *nothing* of, and it says
-        // so to nobody: refuse it here, where the caller can still show the
-        // plane, and forget the paint on screen so no later frame reuses it.
-        if self
-            .encoded
-            .as_ref()
-            .is_some_and(|base| base.work.too_heavy(scale))
-        {
-            // A band the window outgrew keeps the work of everything it covered,
-            // so this frame asks the renderer for far more than it paints and no
-            // later frame lowers that bill on its own. Give the band up for the
-            // box this frame shows when that box fits, so a refusal is a frame
-            // and not the state the view stays in (see [`Self::tighten`]).
-            if self.tighten(list, band, scale) {
+        } else {
+            self.keep(list, plane, band, scale);
+            if self
+                .encoded
+                .as_ref()
+                .is_some_and(|base| base.work.too_heavy(scale))
+                && self.tighten(list, band, scale)
+            {
                 self.keep(list, plane, band, scale);
             }
         }
-        if self
-            .encoded
-            .as_ref()
-            .is_some_and(|base| base.work.too_heavy(scale))
-        {
-            // A caller that holds a raster of this plane asks for nothing: its
-            // patch is sharp, and a stretched paint under it would only delay
-            // it. A list with nothing behind it has no such raster, so the
-            // frame that would show the window background shows the last encode
-            // instead, placed by the transform between the two windows. That
-            // paint is stale in sharpness only, which is the trade this pass
-            // takes over a window that goes blank.
-            let kept = matches!(
-                (fallback, &self.drawn),
-                (Fallback::LastPaint, Some(drawn)) if Arc::ptr_eq(&drawn.list, list)
-            );
-            tracing::debug!(budget = LINE_BUDGET, kept, "display list too heavy");
-            if kept && let Some(drawn) = &self.drawn {
-                return Ok(Some(self.place_stale(drawn, to_window)));
-            }
-            self.drawn = None;
-            return Ok(None);
-        }
-        self.resize(device, size);
-        self.framed.reset();
-        self.framed.append(&self.base, Some(to_window));
-        self.renderer.render_to_texture(
-            device,
-            queue,
-            &self.framed,
-            &self.view,
-            &RenderParams {
-                // Transparent, so the letterbox bars and the window background
-                // stay the window's own color and the scene only paints where a
-                // primitive is.
-                base_color: VelloColor::TRANSPARENT,
-                width: self.size.0,
-                height: self.size.1,
-                antialiasing_method: AA,
-            },
-        )?;
-        self.drawn = Some(Drawn {
-            list: Arc::clone(list),
-            to_window,
-            size: self.size,
-        });
-        Ok(Some(self.painted_whole()))
-    }
-
-    /// The paint on screen as the whole window it covers.
-    fn painted_whole(&self) -> Painted<'_> {
-        let whole = dim::whole(self.size.0 as f32, self.size.1 as f32);
-        Painted {
-            texture: &self.texture,
-            src: whole,
-            quad: Quad::rect(whole),
-        }
-    }
-
-    /// The paint on screen placed where `to_window` puts the frame it painted.
-    ///
-    /// The paint of `drawn` covers the window of that frame, so the picture
-    /// lands where the mapping `to_window ∘ drawn.to_window⁻¹` puts it: a
-    /// window drag changes the fit scale and a frame refused past the budget may
-    /// have zoomed as well, so that mapping is a scale, a turn and a move, and
-    /// the texture fills the rect it names.
-    fn place_stale(&self, drawn: &Drawn, to_window: Affine) -> Painted<'_> {
-        let (src, quad) = stale_place(drawn.size, drawn.to_window, to_window);
-        Painted {
-            texture: &self.texture,
-            src,
-            quad,
-        }
+        Some(Prepared {
+            // The scene leaves the encoder: the pass that installs it is the
+            // one that places it, and the next encode writes a new one.
+            scene: std::mem::take(&mut self.base),
+            base: self
+                .encoded
+                .clone()
+                .expect("an encode leaves the base it wrote"),
+        })
     }
 
     /// Encode `list` for `band` and keep it as the base every frame places.
@@ -889,6 +848,380 @@ impl SceneView {
                     .transform(placed)
                     .draw(Fill::NonZero, glyphs);
             }
+        }
+    }
+
+    /// Fill a shape of the list with `paint`, in surface units.
+    ///
+    /// `paint_at` maps the paint's own space onto the shape's, which is the
+    /// inverse of the shape transform because every ramp of this tree is
+    /// written in surface units.
+    fn paint(
+        &mut self,
+        style: Fill,
+        placed: Affine,
+        paint: &Paint,
+        paint_at: Option<Affine>,
+        shape: &impl kurbo::Shape,
+    ) {
+        match brush(paint) {
+            Brush::Solid(color) => self.base.fill(style, placed, color, None, shape),
+            Brush::Ramp { gradient, space } => {
+                let at = Some(brush_at(paint_at, space));
+                self.base.fill(style, placed, &gradient, at, shape);
+            }
+        }
+    }
+
+    /// Stroke `path` with the outline `outline` names.
+    fn outline(
+        &mut self,
+        outline: &crate::scene::Stroke,
+        placed: Affine,
+        paint_at: Option<Affine>,
+        path: &kurbo::BezPath,
+    ) {
+        match brush(&outline.paint) {
+            Brush::Solid(color) => self.base.stroke(&outline.style, placed, color, None, path),
+            Brush::Ramp { gradient, space } => {
+                let at = Some(brush_at(paint_at, space));
+                self.base
+                    .stroke(&outline.style, placed, &gradient, at, path);
+            }
+        }
+    }
+}
+
+impl SceneView {
+    /// Build the pass on `device`.
+    ///
+    /// `vello` compiles its compute pipelines here, which costs a moment, so a
+    /// caller builds this the first time a source answers a list and never for
+    /// a picture.
+    /// The pass is `Send` and the device is a shared handle, so a frame loop
+    /// asks a worker for one and the frames before it lands paint their raster
+    /// instead, the way `vv-view`'s frame body does.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SceneError`] when vello refuses the device.
+    pub fn new(device: &wgpu::Device, uploader: Uploader) -> Result<Self, SceneError> {
+        let renderer = VelloRenderer::new(
+            device,
+            RendererOptions {
+                use_cpu: false,
+                antialiasing_support: AaSupport::area_only(),
+                num_init_threads: None,
+                pipeline_cache: None,
+            },
+        )?;
+        let (target, view, texture) = target_of(device, &uploader, (1, 1));
+        Ok(Self {
+            renderer,
+            base: Vello::new(),
+            encoded: None,
+            framed: Vello::new(),
+            target,
+            view,
+            texture,
+            size: (1, 1),
+            uploader,
+            encoder: Some(Encoder::blank()),
+            drawn: None,
+            asked: None,
+        })
+    }
+
+    /// Install one encode: this frame and every frame after it place `prepared`.
+    ///
+    /// The pass keeps no other copy, so an encode a worker made is the picture
+    /// the next frame draws.
+    pub fn install(&mut self, prepared: Prepared) {
+        self.base = prepared.scene;
+        self.encoded = Some(prepared.base);
+    }
+
+    /// Take the encode half of the pass, so a caller can run it on a worker.
+    ///
+    /// After this the pass paints only what a caller installed: [`Self::frame`]
+    /// answers [`Decision::Needs`] where it would have encoded, and the caller
+    /// runs that [`Ask`] wherever it likes and installs the answer.
+    pub fn take_encoder(&mut self) -> Option<Encoder> {
+        self.encoder.take()
+    }
+
+    /// Draw `list` in window pixels and answer the texture to composite.
+    ///
+    /// This is [`Self::frame`] with the encode run in place: a pass whose
+    /// encoder is still its own encodes the frame it is asked for and paints it.
+    /// A pass whose encoder a caller took answers the paint on screen for a
+    /// frame it cannot paint yet, and the caller installs the encode it asked a
+    /// worker for.
+    ///
+    /// `frame` maps surface units onto the window, so the same list draws
+    /// sharply at every zoom and under any turn.
+    ///
+    /// The list encodes once, in surface units, and each frame places the whole
+    /// of it with one [`Vello::append`], so a zoom and a pan cost a copy and not
+    /// an encode (see [`Encoder`]).
+    ///
+    /// A frame that asks for the paint of the frame before it reuses that paint,
+    /// and a frame whose window moved since the last one reuses it too and
+    /// places it where the new window puts the same surface units (see
+    /// [`Self::place_stale`]). The paint is the one expensive step of this pass
+    /// and none of those frames changes a pixel of it.
+    ///
+    /// A frame whose geometry would run past vello's fixed allocators answers
+    /// what [`Request::fallback`] names: [`Fallback::Nothing`] paints nothing, and the
+    /// caller draws the raster it keeps for that plane instead (see the module
+    /// docstring), while [`Fallback::LastPaint`] hands back the paint on screen,
+    /// placed where this frame puts the same surface units.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SceneError`] when vello refuses the frame, which a missing
+    /// device feature causes.
+    pub fn draw(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        list: &Arc<[Primitive]>,
+        request: Request<'_>,
+    ) -> Result<Option<Painted<'_>>, SceneError> {
+        // An encode that does not answer the frame that asked for it asks again
+        // on the next pass, which would encode forever on a frame no encode can
+        // hold: paint what is there instead, the way a refused frame does.
+        let mut encodes = 0;
+        loop {
+            match self.frame(device, queue, list, request)? {
+                Decision::Needs(ask) => {
+                    let Some(encoder) = self.encoder.as_mut() else {
+                        // A caller took the encoder and this frame is its own to
+                        // install: paint the paint on screen and let it land.
+                        return Ok(self.painted(&Decision::Needs(ask), request.frame));
+                    };
+                    let Some(prepared) = ask.prepare(encoder) else {
+                        // The box this frame shows cannot pay for the walk, so
+                        // the frame is past the budget and answers its fallback.
+                        let refused = self.refusal(list, request.fallback);
+                        return Ok(self.painted(&refused, request.frame));
+                    };
+                    self.install(prepared);
+                    encodes += 1;
+                    if encodes > 2 {
+                        tracing::warn!("display list encode did not land");
+                        return Ok(self.painted(&Decision::Nothing, request.frame));
+                    }
+                }
+                decision @ (Decision::Fresh | Decision::Stale | Decision::Nothing) => {
+                    return Ok(self.painted(&decision, request.frame));
+                }
+            }
+        }
+    }
+
+    /// One frame of the pass, up to the paint.
+    ///
+    /// `frame` maps surface units onto the window, so the same list draws
+    /// sharply at every zoom and under any turn.
+    ///
+    /// The list encodes once, in surface units, and each frame places the whole
+    /// of it with one [`Vello::append`], so a zoom and a pan cost a copy and not
+    /// an encode (see [`Encoder`]).
+    ///
+    /// A frame that asks for the paint of the frame before it reuses that paint,
+    /// and a frame whose window moved since the last one reuses it too and
+    /// places it where the new window puts the same surface units (see
+    /// [`Self::place_stale`]). The paint is the one expensive step of this pass
+    /// and none of those frames changes a pixel of it.
+    ///
+    /// A frame whose geometry would run past vello's fixed allocators answers
+    /// what [`Request::fallback`] names: [`Fallback::Nothing`] paints nothing, and the
+    /// caller draws the raster it keeps for that plane instead (see the module
+    /// docstring), while [`Fallback::LastPaint`] hands back the paint on screen,
+    /// placed where this frame puts the same surface units.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SceneError`] when vello refuses the frame, which a missing
+    /// device feature causes.
+    pub fn frame(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        list: &Arc<[Primitive]>,
+        request: Request<'_>,
+    ) -> Result<Decision, SceneError> {
+        let Request {
+            frame,
+            size,
+            fallback,
+        } = request;
+        let to_window = to_window(frame);
+        let moved = self.asked != Some(size);
+        self.asked = Some(size);
+        // Another list is another picture: the paint on screen is the one before
+        // it, and no frame of this pass may place it for this list — not the
+        // drag branch below, not a refusal, and not the frame that waits for an
+        // encode (see [`Self::painted`]).
+        if self
+            .drawn
+            .as_ref()
+            .is_some_and(|drawn| !Arc::ptr_eq(&drawn.list, list))
+        {
+            self.drawn = None;
+        }
+        if let Some(drawn) = &self.drawn {
+            // The same list under the same transform at the same size is the
+            // picture the target already holds: the draw composites it again
+            // and the pass does nothing.
+            if !moved
+                && drawn.size == size
+                && drawn.to_window == to_window
+                && Arc::ptr_eq(&drawn.list, list)
+            {
+                return Ok(Decision::Fresh);
+            }
+            // A window that moved since the last frame is still moving, so this
+            // frame places the paint it has and leaves the paint of the settled
+            // size to the frame that finds the size at rest.
+            // A list this pass never painted is painted: a new list is the one
+            // thing a window drag cannot answer from the paint it has.
+            if moved && drawn.size != size && Arc::ptr_eq(&drawn.list, list) {
+                return Ok(Decision::Stale);
+            }
+        }
+        let plane = (frame.img.width, frame.img.height);
+        let visible = window_hull(to_window, size);
+        let band = band_of(visible);
+        // What the frame asks `vello` to flatten is bounded by the largest
+        // factor of the placing transform, which is its largest singular value:
+        // the linear part is a turn composed with the two factors, so its two
+        // column norms are those factors and a turn leaves them alone.
+        // A budget must over-report and never under-report, so the larger one
+        // is the answer even when the window shows more of the coarser axis.
+        let [xx, yx, xy, yy, _, _] = to_window.as_coeffs();
+        let scale = xx.hypot(yx).max(xy.hypot(yy));
+        let holds = self.encoded.as_ref().is_some_and(|base| {
+            base.holds(list, plane) && base.covers(visible) && base.holds_scale(scale)
+        });
+        let heavy = self
+            .encoded
+            .as_ref()
+            .is_some_and(|base| base.work.too_heavy(scale));
+        // A frame past the budget is one vello paints *nothing* of, and it says
+        // so to nobody: refuse it here, where the caller can still show the
+        // plane, and forget the paint on screen so no later frame reuses it.
+        // A band the window outgrew keeps the work of everything it covered, so
+        // this frame asks the renderer for far more than it paints and no later
+        // frame lowers that bill on its own (see [`Encoder::tighten`]): the
+        // encode of the box this frame shows is what takes that bill back, so a
+        // frame that finds a heavier bill asks for that encode.
+        let outgrew = self.encoded.as_ref().is_none_or(|base| base.band != band);
+        if !holds || (heavy && outgrew) {
+            return Ok(Decision::Needs(Ask {
+                list: Arc::clone(list),
+                plane,
+                band,
+                scale,
+                holds,
+            }));
+        }
+        if heavy {
+            return Ok(self.refusal(list, fallback));
+        }
+        self.resize(device, size);
+        self.framed.reset();
+        self.framed.append(&self.base, Some(to_window));
+        self.renderer.render_to_texture(
+            device,
+            queue,
+            &self.framed,
+            &self.view,
+            &RenderParams {
+                // Transparent, so the letterbox bars and the window background
+                // stay the window's own color and the scene only paints where a
+                // primitive is.
+                base_color: VelloColor::TRANSPARENT,
+                width: self.size.0,
+                height: self.size.1,
+                antialiasing_method: AA,
+            },
+        )?;
+        self.drawn = Some(Drawn {
+            list: Arc::clone(list),
+            to_window,
+            size: self.size,
+        });
+        Ok(Decision::Fresh)
+    }
+
+    /// What a frame past the budget answers.
+    ///
+    /// A caller that holds a raster of this plane asks for nothing: its patch is
+    /// sharp, and a stretched paint under it would only delay it
+    /// ([`Fallback::Nothing`] answers [`Decision::Nothing`]). A list with
+    /// nothing behind it has no such raster, so the frame that would show the
+    /// window background shows the last encode instead, placed by the transform
+    /// between the two windows ([`Decision::Stale`]). That paint is stale in
+    /// sharpness only, which is the trade this pass takes over a window that
+    /// goes blank.
+    ///
+    /// A caller that encodes on a worker asks this for the frame an
+    /// [`Ask::prepare`] declined (see [`Decision::Needs`]).
+    pub fn refusal(&mut self, list: &Arc<[Primitive]>, fallback: Fallback) -> Decision {
+        let kept = matches!(
+            (fallback, &self.drawn),
+            (Fallback::LastPaint, Some(drawn)) if Arc::ptr_eq(&drawn.list, list)
+        );
+        tracing::debug!(budget = LINE_BUDGET, kept, "display list too heavy");
+        if kept {
+            return Decision::Stale;
+        }
+        self.drawn = None;
+        Decision::Nothing
+    }
+
+    /// What `decision` composites, or `None` when the frame paints nothing.
+    ///
+    /// A frame waiting for its encode shows the paint on screen placed where
+    /// this frame puts the same surface units, which is the picture the drag
+    /// before it already showed: it lags in sharpness and lands nowhere else.
+    #[must_use]
+    pub fn painted(&self, decision: &Decision, frame: &region::Frame) -> Option<Painted<'_>> {
+        match decision {
+            Decision::Fresh => Some(self.painted_whole()),
+            Decision::Stale | Decision::Needs(_) => {
+                let drawn = self.drawn.as_ref()?;
+                Some(self.place_stale(drawn, to_window(frame)))
+            }
+            Decision::Nothing => None,
+        }
+    }
+
+    /// The paint on screen as the whole window it covers.
+    fn painted_whole(&self) -> Painted<'_> {
+        let whole = dim::whole(self.size.0 as f32, self.size.1 as f32);
+        Painted {
+            texture: &self.texture,
+            src: whole,
+            quad: Quad::rect(whole),
+        }
+    }
+
+    /// The paint on screen placed where `to_window` puts the frame it painted.
+    ///
+    /// The paint of `drawn` covers the window of that frame, so the picture
+    /// lands where the mapping `to_window ∘ drawn.to_window⁻¹` puts it: a
+    /// window drag changes the fit scale and a frame refused past the budget may
+    /// have zoomed as well, so that mapping is a scale, a turn and a move, and
+    /// the texture fills the rect it names.
+    fn place_stale(&self, drawn: &Drawn, to_window: Affine) -> Painted<'_> {
+        let (src, quad) = stale_place(drawn.size, drawn.to_window, to_window);
+        Painted {
+            texture: &self.texture,
+            src,
+            quad,
         }
     }
 
@@ -1882,48 +2215,6 @@ enum Brush {
     /// circles in its own space and lets that space squash them, so the space
     /// travels with the ramp and the draw composes it (see [`brush_at`]).
     Ramp { gradient: Gradient, space: Affine },
-}
-
-impl SceneView {
-    /// Fill a shape of the list with `paint`, in surface units.
-    ///
-    /// `paint_at` maps the paint's own space onto the shape's, which is the
-    /// inverse of the shape transform because every ramp of this tree is
-    /// written in surface units.
-    fn paint(
-        &mut self,
-        style: Fill,
-        placed: Affine,
-        paint: &Paint,
-        paint_at: Option<Affine>,
-        shape: &impl kurbo::Shape,
-    ) {
-        match brush(paint) {
-            Brush::Solid(color) => self.base.fill(style, placed, color, None, shape),
-            Brush::Ramp { gradient, space } => {
-                let at = Some(brush_at(paint_at, space));
-                self.base.fill(style, placed, &gradient, at, shape);
-            }
-        }
-    }
-
-    /// Stroke `path` with the outline `outline` names.
-    fn outline(
-        &mut self,
-        outline: &crate::scene::Stroke,
-        placed: Affine,
-        paint_at: Option<Affine>,
-        path: &kurbo::BezPath,
-    ) {
-        match brush(&outline.paint) {
-            Brush::Solid(color) => self.base.stroke(&outline.style, placed, color, None, path),
-            Brush::Ramp { gradient, space } => {
-                let at = Some(brush_at(paint_at, space));
-                self.base
-                    .stroke(&outline.style, placed, &gradient, at, path);
-            }
-        }
-    }
 }
 
 /// The brush of `paint`.
