@@ -1396,7 +1396,7 @@ fn a_treemap_rearranges_itself_around_a_higher_label_scale() {
 
 /// A treemap's list paints the lines its own plane paints.
 ///
-/// The raster path strokes each outline with `resvg` and the list strokes it
+/// The raster path strokes each outline with `tiny-skia` and the list strokes it
 /// with `vello`, and a hairline is where two rasterizers disagree most: a line a
 /// pixel too heavy would double the ink of every tile of the map, and the frame
 /// the list takes over from the raster would thicken under the reader. The frame
@@ -2039,10 +2039,10 @@ fn treemap_fallback_matches_the_plane(
         .render(vv_source::surface::View::whole(0, stale_scale))
         .expect("the old plane renders");
     let (inner_x, inner_y) = (300..900, 200..600);
-    // Two rasterizers paint this frame now: vello draws the list and resvg draws
-    // the reference, and they disagree on every antialiased edge and on every
-    // glyph, so the test asks which layout the frame shows and not whether two
-    // painters agree.
+    // Two rasterizers paint this frame now: vello draws the list and tiny-skia
+    // draws the reference, and they disagree on every antialiased edge and on
+    // every glyph, so the test asks which layout the frame shows and not whether
+    // two painters agree.
     let mut wrong = 0;
     let mut stale_wrong = 0;
     for y in 0..canvas.size.1 as usize {
