@@ -562,18 +562,13 @@ fn band_for(rect: Crop, depth: u8, text: &str) -> Option<(Crop, f32)> {
     ))
 }
 
-/// The width a label of `font` size takes, near enough for a fit test.
-///
-/// usvg measures the real run at parse time, and a band that clips its label
-/// reads worse than no band, so the estimate stays a little generous.
-fn label_width(text: &str, font: f32) -> f32 {
-    font * width_units(text)
-}
-
 /// The largest label size whose run of `text` fits `width` frame pixels.
 ///
-/// The inverse of [`label_width`], so the size a rect takes and the fit test of
-/// that size never disagree.
+/// The estimate is the inverse of [`width_units`], so the size a rect takes and
+/// the fit test of that size never disagree. It is only ever an estimate: usvg
+/// measures the real run at parse time, and a band that clips its label reads
+/// worse than no band, so the units stay a little generous — and no placement
+/// reads them.
 fn fit_width(text: &str, width: f32) -> f32 {
     width / width_units(text)
 }
@@ -940,7 +935,8 @@ fn primitives(layout: &[Placed], frame: Size) -> Vec<Primitive> {
                     paint: Paint::Solid(placed.fill),
                 });
                 if let Some((center, baseline, font)) = leaf_label(placed)
-                    && let Some(run) = label_run(&placed.node.label, center, baseline, font)
+                    && let Some(run) =
+                        label_run(&placed.node.label, Anchor::Center(center), baseline, font)
                 {
                     out.push(run);
                 }
@@ -951,8 +947,15 @@ fn primitives(layout: &[Placed], frame: Size) -> Vec<Primitive> {
                     paint: Paint::Solid(dim(placed.fill)),
                 });
                 let baseline = band.min_y() + band.height() / 2.0 + font * 0.35;
-                let center = band.min_x() + BAND_PAD + label_width(&placed.node.label, font) / 2.0;
-                if let Some(run) = label_run(&placed.node.label, center, baseline, font) {
+                // The header starts at the band's pad, which is the x the
+                // document writes for it: the estimate decides the size of a
+                // label and never where it sits.
+                if let Some(run) = label_run(
+                    &placed.node.label,
+                    Anchor::Left(band.min_x() + BAND_PAD),
+                    baseline,
+                    font,
+                ) {
                     out.push(run);
                 }
             }
@@ -962,19 +965,36 @@ fn primitives(layout: &[Placed], frame: Size) -> Vec<Primitive> {
     out
 }
 
-/// The glyph run of one label, centered on `center` and sitting on `baseline`.
+/// Where a run of a label sits: where its pen starts, or the middle of its
+/// advance width.
+///
+/// The two are what `text-anchor` `start` and `middle` mean, and neither is the
+/// ink: a glyph's first pixel sits right of its pen by its left side bearing.
+/// [`svg`] writes the same two placements, and the document is what the raster
+/// path paints, so the list a frame draws instead of it must place its labels
+/// the same way, or every header jumps when the list arrives and the raster
+/// goes.
+#[derive(Clone, Copy)]
+enum Anchor {
+    /// The pen starts here.
+    Left(f32),
+    /// The advance width centers here.
+    Center(f32),
+}
+
+/// The glyph run of one label, placed by `anchor` and sitting on `baseline`.
 ///
 /// A label is text this tree lays out itself, so it answers a
 /// [`Primitive::Glyphs`] run rather than a picture: the outlines come from the
 /// host's sans-serif face and stay sharp at any zoom.
 /// `None` on a host with no such face, and then the rectangle keeps its fill and
 /// carries no label.
-fn label_run(label: &str, center: f32, baseline: f32, size: f32) -> Option<Primitive> {
+fn label_run(label: &str, anchor: Anchor, baseline: f32, size: f32) -> Option<Primitive> {
     if !(size.is_finite() && size > 0.0) {
         return None;
     }
     let (font, face) = crate::svg::sans_serif_face()?;
-    let glyphs = place_run(label, &font, face, size, center, baseline)?;
+    let glyphs = place_run(label, &font, face, size, anchor, baseline)?;
     if glyphs.is_empty() {
         return None;
     }
@@ -992,24 +1012,30 @@ fn label_run(label: &str, center: f32, baseline: f32, size: f32) -> Option<Primi
 
 /// Where each glyph of `label` lands, measured at `size`.
 ///
-/// The run centers on `center`, so the caller names where the label reads and
-/// not where its first glyph starts.
+/// The pen starts where `anchor` puts it, so a caller states the placement the
+/// document writes: a run that centers is as wide as its own real advances, and
+/// a run that starts needs no width at all.
 fn place_run(
     label: &str,
     font: &[u8],
     face: u32,
     size: f32,
-    center: f32,
+    anchor: Anchor,
     baseline: f32,
 ) -> Option<Vec<scene::PlacedGlyph>> {
     let advances = run_of(label, font, face)?;
-    // An advance is a fraction of the label size and nothing else, so one run
-    // measured at one unit serves every size a frame gives it.
-    let width: f32 = advances
-        .iter()
-        .map(|&(_, advance)| advance * size)
-        .sum::<f32>();
-    let mut x = center - width / 2.0;
+    let mut x = match anchor {
+        Anchor::Left(left) => left,
+        // An advance is a fraction of the label size and nothing else, so one
+        // run measured at one unit serves every size a frame gives it.
+        Anchor::Center(center) => {
+            let width: f32 = advances
+                .iter()
+                .map(|&(_, advance)| advance * size)
+                .sum::<f32>();
+            center - width / 2.0
+        }
+    };
     let mut out = Vec::with_capacity(advances.len());
     for &(id, advance) in advances.iter() {
         out.push(scene::PlacedGlyph { id, x, y: baseline });
@@ -1283,7 +1309,7 @@ mod tests {
             "a smaller tile takes a smaller label: {small_font} against {big_font}"
         );
         assert!(
-            label_width(&small.node.label, small_font) <= small.rect.width(),
+            small_font <= fit_width(&small.node.label, small.rect.width()),
             "the label the small tile takes still fits it"
         );
     }
@@ -1561,17 +1587,155 @@ mod tests {
     }
 
     #[test]
-    fn a_label_run_advances_from_its_center() {
+    fn a_label_run_advances_from_its_anchor() {
         let Some((font, face)) = crate::svg::sans_serif_face() else {
             // A host with no fonts draws no label, which is what `label_run`
             // answers there too.
             return;
         };
-        let glyphs = place_run("vv", &font, face, 11.0, 100.0, 50.0).expect("a run");
-        assert_eq!(glyphs.len(), 2);
-        assert!(glyphs[1].x > glyphs[0].x, "a glyph advances to its right");
-        assert!(glyphs[0].x < 100.0, "the run starts left of its center");
-        assert_eq!(glyphs[0].y, 50.0, "the baseline is the one asked for");
+        let left = place_run("vv", &font, face, 11.0, Anchor::Left(100.0), 50.0).expect("a run");
+        assert_eq!(left.len(), 2);
+        assert!(left[1].x > left[0].x, "a glyph advances to its right");
+        assert_eq!(left[0].x, 100.0, "a run that starts starts at its anchor");
+        assert_eq!(left[0].y, 50.0, "the baseline is the one asked for");
+        // A centered run takes its own real width, so it straddles the middle
+        // however wide the glyphs are.
+        let centered =
+            place_run("vv", &font, face, 11.0, Anchor::Center(100.0), 50.0).expect("a run");
+        let run = run_of("vv", &font, face).expect("a run");
+        let width: f32 = run.iter().map(|&(_, advance)| advance * 11.0).sum();
+        assert!(centered[0].x < 100.0, "the run starts left of its center");
+        assert!(
+            (centered[0].x - (100.0 - width / 2.0)).abs() < 1e-3,
+            "the first glyph sits half a run left of the center"
+        );
+    }
+
+    /// A label of a group starts where the document writes it, and a tile's
+    /// caption centers where the document centers it.
+    ///
+    /// The first frames of a launch paint the raster plane, and that plane is
+    /// the SVG document [`svg`] writes; the frame the list arrives paints the
+    /// glyphs instead. A header the list centered on the *estimate* of its width
+    /// landed nine to twelve pixels right of the document's own x on the sample
+    /// map, so every group name jumped the moment the list took the window over.
+    /// Both painters read one placement per label — a header's pen at the band's
+    /// pad, a caption's middle at the rect's middle, and one baseline — and this
+    /// walks the two of them against it.
+    #[test]
+    fn a_label_reads_where_the_document_writes_it() {
+        let Some((font, face)) = crate::svg::sans_serif_face() else {
+            // A host with no fonts draws no label, so there is no placement to
+            // compare: the document still carries the text, and the list is the
+            // map without its labels.
+            return;
+        };
+        let tree = sample_tree();
+        let placed = layout(&tree, frame());
+        // What both painters place, in the order `primitives` walks the layout:
+        // the label, whether it centers, the x it is anchored at, and the
+        // baseline it sits on.
+        let wanted: Vec<(&str, bool, f32, f32)> = placed
+            .iter()
+            .filter_map(|node| match node.ink {
+                Ink::Group { band, font } => Some((
+                    node.node.label.as_str(),
+                    false,
+                    band.min_x() + BAND_PAD,
+                    band.min_y() + band.height() / 2.0 + font * 0.35,
+                )),
+                // The placement is the rect's and not `leaf_label`'s, so a
+                // caption that stopped centering in its rect would fail here
+                // even though both painters moved together.
+                Ink::Leaf => leaf_label(node).map(|(_, _, font)| {
+                    let rect = node.rect;
+                    (
+                        node.node.label.as_str(),
+                        true,
+                        rect.min_x() + rect.width() / 2.0,
+                        rect.min_y() + rect.height() / 2.0 + font * 0.35,
+                    )
+                }),
+                Ink::Bare => None,
+            })
+            .collect();
+        let list = primitives(&placed, DEFAULT_FRAME);
+        let runs: Vec<&Primitive> = list
+            .iter()
+            .filter(|primitive| matches!(primitive, Primitive::Glyphs { .. }))
+            .collect();
+        assert_eq!(wanted.len(), runs.len(), "one run per labelled node");
+        let document = svg(&placed, DEFAULT_FRAME);
+        // The attributes of each text element, never its label: a label is what
+        // follows the first `>`, and a word of it could read like an attribute.
+        let written: Vec<(bool, f32, f32)> = document
+            .split("<text ")
+            .skip(1)
+            .map(|element| {
+                let attrs = element
+                    .split('>')
+                    .next()
+                    .expect("an element has attributes");
+                let number = |name: &str| -> f32 {
+                    attrs
+                        .split(&format!("{name}=\""))
+                        .nth(1)
+                        .and_then(|rest| rest.split('"').next())
+                        .and_then(|value| value.parse().ok())
+                        .expect("a text element names its x and its y")
+                };
+                (
+                    attrs.contains(r#"text-anchor="middle""#),
+                    number("x"),
+                    number("y"),
+                )
+            })
+            .collect();
+        assert_eq!(wanted.len(), written.len(), "one text per labelled node");
+        let mut headers = 0;
+        let mut captions = 0;
+        for index in 0..wanted.len() {
+            let (label, caption, anchor, baseline) = wanted[index];
+            let (centered, x, y) = written[index];
+            let Primitive::Glyphs { run, .. } = runs[index] else {
+                continue;
+            };
+            assert_eq!(
+                caption, centered,
+                "{label} is anchored the same way by both painters"
+            );
+            // The document writes an `f32` and this reads it back, so a
+            // thousandth of a pixel is the sum's own rounding and nothing else.
+            assert!(
+                (x - anchor).abs() < 1e-3,
+                "the document anchors {label} at {x}, and the map places it at {anchor}"
+            );
+            assert!(
+                (y - baseline).abs() < 1e-3,
+                "the document sets {label} on {y}, and the map sets it on {baseline}"
+            );
+            let first = run.glyphs.first().expect("a run carries a glyph").x;
+            let placed_at = if caption {
+                captions += 1;
+                // A caption is compared by the middle of its advance width,
+                // which is the point its anchor names.
+                let advances = run_of(label, &font, face).expect("a measured run");
+                let width: f32 = advances
+                    .iter()
+                    .map(|&(_, advance)| advance * run.size)
+                    .sum();
+                first + width / 2.0
+            } else {
+                headers += 1;
+                first
+            };
+            assert!(
+                (placed_at - anchor).abs() < 1e-3,
+                "the list places {label} at {placed_at}, and the map places it at {anchor}"
+            );
+        }
+        assert!(headers > 0, "the sample map carries a header");
+        assert!(captions > 0, "the sample map carries a caption");
     }
 
     /// One measurement of a label serves every frame that lays it out.
@@ -1593,8 +1757,13 @@ mod tests {
         // An advance is a fraction of the label size, so the run the same label
         // takes at twice the size is twice as wide and lands twice as far from
         // its center.
-        let at_one = place_run("VERSATILE", &font, face, 1.0, 0.0, 0.0).expect("a run");
-        let at_two = place_run("VERSATILE", &font, face, 2.0, 0.0, 0.0).expect("a run");
+        // A centered run is what pins the scaling: a left-started one would put
+        // its first glyph on the anchor at every size, so only the same value
+        // twice would be compared.
+        let at_one =
+            place_run("VERSATILE", &font, face, 1.0, Anchor::Center(0.0), 0.0).expect("a run");
+        let at_two =
+            place_run("VERSATILE", &font, face, 2.0, Anchor::Center(0.0), 0.0).expect("a run");
         assert_eq!(at_one.len(), at_two.len());
         for (one, two) in at_one.iter().zip(&at_two) {
             assert_eq!(one.id, two.id, "one measurement answers both sizes");
