@@ -148,7 +148,15 @@ impl Canvas {
     /// is the test's and not the canvas's, so the readback names the texture it
     /// reads.
     fn read_texture(&self, texture: &wgpu::Texture) -> Pixels {
-        let (width, height) = self.size;
+        self.read_texture_at(texture, self.size)
+    }
+
+    /// Read every pixel of a texture of `size` back as `[r, g, b, a]`.
+    ///
+    /// A test that drags a window paints into a target of each size it lands
+    /// on, so the readback names the size of the texture it reads.
+    fn read_texture_at(&self, texture: &wgpu::Texture, size: (u32, u32)) -> Pixels {
+        let (width, height) = size;
         let unpadded = width * 4;
         let padded = unpadded.div_ceil(wgpu::COPY_BYTES_PER_ROW_ALIGNMENT)
             * wgpu::COPY_BYTES_PER_ROW_ALIGNMENT;
@@ -1542,6 +1550,108 @@ fn a_resized_treemap_repaints_its_fallback_picture() {
     );
     let mut host = NullHost;
     treemap_fallback_matches_the_plane(&mut canvas, &mut viewer, &mut host);
+}
+
+/// A window dragged a pixel at a time never shows another picture.
+///
+/// A treemap takes the shape of its window, so a drag hands the source a new
+/// plane on every pixel it lands on, and the frame that waits for the list of
+/// the new plane has to show something: the paint the pass already made, which
+/// is the map of the plane before it stretched over this one. It used to show
+/// the whole-plane texture the launch left behind instead — the layout of a
+/// window the drag had walked away from, letterboxed in the middle of the
+/// window, for a frame at a time.
+///
+/// So every frame of a slow drag is asked for the map's own paper at the window
+/// edges: the map fills the window it is drawn in, whatever plane it holds.
+#[test]
+#[ignore = "needs a Vulkan device"]
+fn a_slow_drag_of_a_treemap_window_fills_it_on_every_frame() {
+    let canvas = canvas!(1280, 800);
+    let dir = tempfile::tempdir().expect("a temp dir");
+    let path = dir.path().join("map.treemap");
+    std::fs::write(&path, "the tree lives in the code, not here\n").expect("write the file");
+    let launch = vv_view::viewer::Launch::open(&path, false).expect("the launch opens");
+    let mut viewer = vv_view::viewer::Viewer::new(
+        canvas.device.clone(),
+        canvas.queue.clone(),
+        FORMAT,
+        canvas.device.limits().max_texture_dimension_2d,
+        launch,
+        canvas.size,
+    );
+    let mut host = NullHost;
+    // Settle the plane this window names.
+    for _ in 0..60 {
+        shot_frame(&canvas, &mut viewer, &mut host, 0.016, true);
+    }
+    // A hand on the window border: a pixel every fourth frame, which leaves the
+    // frames between two pixels for the list of a plane to land on.
+    let clear = [CLEAR.r, CLEAR.g, CLEAR.b, CLEAR.a];
+    let mut width = canvas.size.0;
+    for step in 0..30u32 {
+        if step > 0 && step % 4 == 0 {
+            width += 1;
+        }
+        let size = (width, canvas.size.1);
+        let pixels = drag_frame(&canvas, &mut viewer, &mut host, size);
+        // A pixel in from each edge: the composite of a paint that lags by a
+        // pixel leaves a hairline of the last column sometimes, and that is
+        // a resampling seam and not a letterbox. A band of window color is
+        // what this test is about, and it is tens of pixels wide.
+        let (left, top) = (2, 2);
+        let (right, bottom) = (width - 3, canvas.size.1 - 3);
+        let middle = canvas.size.1 / 2;
+        let mid_x = width / 2;
+        for (x, y) in [
+            (left, top),
+            (right, top),
+            (left, middle),
+            (right, middle),
+            (mid_x, middle),
+            (left, bottom),
+            (right, bottom),
+        ] {
+            assert_ne!(
+                pixels.at(x as usize, y as usize),
+                clear,
+                "the map fills the window at ({x}, {y}) of frame {step}"
+            );
+        }
+    }
+}
+
+/// Run one frame of `viewer` into a target of `size` and read it back.
+///
+/// A window that moves lands on a target of its new size, so the drag paints
+/// into one texture per size it reaches.
+fn drag_frame(
+    canvas: &Canvas,
+    viewer: &mut vv_view::viewer::Viewer,
+    host: &mut NullHost,
+    size: (u32, u32),
+) -> Pixels {
+    let target = canvas.device.create_texture(&wgpu::TextureDescriptor {
+        label: Some("vv dragged window"),
+        size: wgpu::Extent3d {
+            width: size.0,
+            height: size.1,
+            depth_or_array_layers: 1,
+        },
+        mip_level_count: 1,
+        sample_count: 1,
+        dimension: wgpu::TextureDimension::D2,
+        format: FORMAT,
+        usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
+        view_formats: &[],
+    });
+    let view = target.create_view(&wgpu::TextureViewDescriptor::default());
+    viewer
+        .render(host, &view, size, 1.0 / 60.0)
+        .expect("the frame renders");
+    let pixels = canvas.read_texture_at(&target, size);
+    std::thread::sleep(std::time::Duration::from_millis(4));
+    pixels
 }
 
 /// The same, for a map a grid cell opens.

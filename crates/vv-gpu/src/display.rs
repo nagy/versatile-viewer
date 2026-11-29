@@ -309,6 +309,14 @@ struct Drawn {
     list: Arc<[Primitive]>,
     /// The surface-to-window transform it painted with.
     to_window: Affine,
+    /// The surface size that transform maps from.
+    ///
+    /// A source that lays itself out for the window (a treemap) answers a plane
+    /// of another size on the frame the window moves, and the paint covers the
+    /// plane it was made for: a frame that places it for the new plane draws it
+    /// over that one, so a drag stretches the map instead of moving it (see
+    /// [`SceneView::place_stale`]).
+    plane: (f32, f32),
     /// The target size it painted at.
     size: (u32, u32),
 }
@@ -327,9 +335,11 @@ pub enum Fallback {
     /// The paint the pass already made, placed where this frame's transform
     /// puts it (see [`SceneView::place_stale`]).
     ///
-    /// This is the answer for a list with no source behind it: the alternative
-    /// is the window background, and a paint that lags in sharpness beats no
-    /// picture at all.
+    /// This is the answer for a list with no raster behind it: a document that
+    /// arrived as a list alone, a source whose patch the plane moved away from
+    /// (a treemap mid-drag), or a source that holds no patch yet. The
+    /// alternative is the window background or a whole-plane texture of the
+    /// window before, and a paint that lags in sharpness beats both.
     LastPaint,
 }
 
@@ -1061,13 +1071,19 @@ impl SceneView {
         let moved = self.asked != Some(size);
         self.asked = Some(size);
         // Another list is another picture: the paint on screen is the one before
-        // it, and no frame of this pass may place it for this list — not the
-        // drag branch below, not a refusal, and not the frame that waits for an
-        // encode (see [`Self::painted`]).
-        if self
-            .drawn
-            .as_ref()
-            .is_some_and(|drawn| !Arc::ptr_eq(&drawn.list, list))
+        // it, and a caller that keeps a raster of this plane draws that one for
+        // the frame waiting on the encode — not the drag branch below, not a
+        // refusal, and not [`Self::painted`]'s waiting frame.
+        // A caller with nothing behind the list says so with
+        // [`Fallback::LastPaint`], and then the paint on screen *is* the
+        // picture the window keeps: a treemap answers a list per plane, and the
+        // map of the plane before it, stretched over this one, beats the stale
+        // raster a resize leaves behind.
+        if fallback == Fallback::Nothing
+            && self
+                .drawn
+                .as_ref()
+                .is_some_and(|drawn| !Arc::ptr_eq(&drawn.list, list))
         {
             self.drawn = None;
         }
@@ -1151,6 +1167,7 @@ impl SceneView {
         self.drawn = Some(Drawn {
             list: Arc::clone(list),
             to_window,
+            plane,
             size: self.size,
         });
         Ok(Decision::Fresh)
@@ -1193,7 +1210,7 @@ impl SceneView {
             Decision::Fresh => Some(self.painted_whole()),
             Decision::Stale | Decision::Needs(_) => {
                 let drawn = self.drawn.as_ref()?;
-                Some(self.place_stale(drawn, to_window(frame)))
+                Some(self.place_stale(drawn, frame))
             }
             Decision::Nothing => None,
         }
@@ -1209,15 +1226,20 @@ impl SceneView {
         }
     }
 
-    /// The paint on screen placed where `to_window` puts the frame it painted.
+    /// The paint on screen placed where `frame` puts the surface it shows.
     ///
-    /// The paint of `drawn` covers the window of that frame, so the picture
-    /// lands where the mapping `to_window ∘ drawn.to_window⁻¹` puts it: a
-    /// window drag changes the fit scale and a frame refused past the budget may
+    /// The paint of `drawn` covers the window of the frame it painted, so the
+    /// picture lands where the mapping `to_window ∘ drawn.to_window⁻¹` puts it: a
+    /// window drag changes the fit scale and a frame pushed past the budget may
     /// have zoomed as well, so that mapping is a scale, a turn and a move, and
-    /// the texture fills the rect it names.
-    fn place_stale(&self, drawn: &Drawn, to_window: Affine) -> Painted<'_> {
-        let (src, quad) = stale_place(drawn.size, drawn.to_window, to_window);
+    /// the texture fills the quad it names.
+    ///
+    /// A plane that moved under the paint is one stretch inside that chain (see
+    /// [`paint_place`]): the map of the window before it, stretched over the
+    /// whole of this one, which is the picture a drag of a window should show
+    /// until the new list lands.
+    fn place_stale(&self, drawn: &Drawn, frame: &region::Frame) -> Painted<'_> {
+        let (src, quad) = paint_place(drawn, frame);
         Painted {
             texture: &self.texture,
             src,
@@ -2313,40 +2335,70 @@ fn vello_color(color: Color) -> VelloColor {
 
 /// Where the paint of a frame lands in a window that another frame names.
 ///
-/// The paint covers the window of `drawn_to_window`, and the picture of it is
+/// The paint covers the window of `drawn.to_window`, and the picture of it is
 /// the one `to_window` puts in the same place, so the whole texture fills the
-/// rect that `to_window ∘ drawn_to_window⁻¹` names: its middle is the image of
+/// rect that `to_window ∘ drawn.to_window⁻¹` names: its middle is the image of
 /// the old window's middle, and its scale and turn are the ones of that mapping.
-/// Both transforms belong to a frame with a drawable plane, so the mapping is a
-/// similarity and one rect beside one angle says it.
+///
+/// A plane that moved under the paint is one more stretch in that chain, and the
+/// only source that moves one is a treemap: its plane takes the shape of the
+/// window, so the fit stays 1:1 and that mapping is the identity while the plane
+/// the picture was laid out for grew. Placing the paint by the mapping alone
+/// held the map at its old pixel size in the middle of a window it no longer
+/// filled (see [`SceneView::place_stale`]), so the paint is stretched from the
+/// plane of its own frame onto the plane this one names, on its way to the
+/// window.
+///
+/// The stretch belongs *inside* that chain and never beside it: scaling the
+/// texture by the plane's ratio on its own applies the old frame's pan and zoom
+/// twice, so a map a reader had panned came back shifted by its own pan with a
+/// band of window color where it left.
 #[must_use]
-fn stale_place(drawn_size: (u32, u32), drawn_to_window: Affine, to_window: Affine) -> (Rect, Quad) {
+fn paint_place(drawn: &Drawn, frame: &region::Frame) -> (Rect, Quad) {
+    let plane = (frame.img.width, frame.img.height);
+    place_paint(
+        drawn.size,
+        to_window(frame)
+            * Affine::scale_non_uniform(
+                f64::from(plane.0) / f64::from(drawn.plane.0),
+                f64::from(plane.1) / f64::from(drawn.plane.1),
+            )
+            * drawn.to_window.inverse(),
+    )
+}
+
+/// The paint of `drawn_size` pixels placed by `delta`.
+///
+/// The whole texture fills the quad `delta` names for it: its corners are the
+/// images of the texture's own, which is the one reading a similarity and an
+/// anisotropic stretch of the picture both take (see [`paint_place`]).
+/// The four land in the order [`Quad::rect`] names them, so the texture's own
+/// corners keep their texels whatever the mapping does to the picture.
+#[must_use]
+fn place_paint(drawn_size: (u32, u32), delta: Affine) -> (Rect, Quad) {
     let (width, height) = (f64::from(drawn_size.0), f64::from(drawn_size.1));
     let src = dim::whole(drawn_size.0 as f32, drawn_size.1 as f32);
-    let delta = to_window * drawn_to_window.inverse();
-    // The matrix of an affine is `[a c e; b d f]`, so this reads the picture's
-    // own x and y coefficients by the axis they move.
-    let [xx, yx, xy, yy, tx, ty] = delta.as_coeffs();
-    let scale = xx.hypot(yx);
-    let (scale, angle) = if scale.is_finite() && scale > 0.0 {
-        (scale, yx.atan2(xx).to_degrees() as f32)
-    } else {
-        // A degenerate mapping cannot place a picture, and the window it names
-        // shows nothing either: the paint lands where it was.
-        (1.0, 0.0)
+    let corner = |x: f64, y: f64| {
+        let point = delta * kurbo::Point::new(x, y);
+        Vec2::new(point.x as f32, point.y as f32)
     };
-    let center = Vec2::new(
-        (xx * width / 2.0 + xy * height / 2.0 + tx) as f32,
-        (yx * width / 2.0 + yy * height / 2.0 + ty) as f32,
-    );
-    let (dest_w, dest_h) = ((width * scale) as f32, (height * scale) as f32);
-    let dest = dim::rect(
-        center.x - dest_w / 2.0,
-        center.y - dest_h / 2.0,
-        dest_w,
-        dest_h,
-    );
-    (src, Quad::turned(dest, center, angle))
+    let quad = Quad::new([
+        corner(0.0, 0.0),
+        corner(width, 0.0),
+        corner(width, height),
+        corner(0.0, height),
+    ]);
+    // A mapping that is not finite cannot place a picture, and the window it
+    // names shows nothing either: the paint is drawn at its own size in the
+    // window's corner, where a picture of a frame that failed to place stands.
+    if quad
+        .p
+        .iter()
+        .any(|corner| !(corner.x.is_finite() && corner.y.is_finite()))
+    {
+        return (src, Quad::rect(dim::whole(src.width(), src.height())));
+    }
+    (src, quad)
 }
 
 /// The picture of an image leaf, as a brush a fill samples.
@@ -3170,6 +3222,16 @@ mod tests {
         );
     }
 
+    /// A paint of `size` pixels made by the frame `to_window` maps `plane` onto.
+    fn drawn(size: (u32, u32), plane: (f32, f32), to_window: Affine) -> Drawn {
+        Drawn {
+            list: std::sync::Arc::from(Vec::new()),
+            to_window,
+            plane,
+            size,
+        }
+    }
+
     /// A frame that fits a plane of `img` into a window of `win`, unturned and
     /// unpanned.
     fn fit(win: (f32, f32), img: (f32, f32)) -> Affine {
@@ -3215,22 +3277,22 @@ mod tests {
             ((900.0, 700.0), (500.0, 900.0), -15.0),
         ];
         for (from, to, angle) in cases {
-            let drawn = fit(from, plane);
-            let now = to_window(&region::Frame {
+            let painted = fit(from, plane);
+            let now = region::Frame {
                 img: dim::SurfaceSize::new(plane.0, plane.1),
                 win: dim::WindowSize::new(to.0, to.1),
                 pan: dim::WindowVector::new(10.0, -20.0),
                 scale: region::Scale::uniform((to.0 / plane.0).min(to.1 / plane.1)),
                 angle,
-            });
+            };
             let size = (from.0 as u32, from.1 as u32);
-            let (src, quad) = stale_place(size, drawn, now);
+            let (src, quad) = paint_place(&drawn(size, plane, painted), &now);
             assert_eq!(
                 src,
                 dim::whole(from.0, from.1),
                 "the paint fills its own texture"
             );
-            let delta = now * drawn.inverse();
+            let delta = to_window(&now) * painted.inverse();
             for (got, corner) in quad.p.into_iter().zip(window_corners(size)) {
                 let want = delta * corner;
                 assert!(
@@ -3244,14 +3306,82 @@ mod tests {
         }
     }
 
+    /// A paint made for one plane fills the frame of the plane that replaced it.
+    ///
+    /// A treemap takes its plane from the window, so the fit of each frame is 1:1
+    /// and the mapping between two windows is the identity: placing an old paint
+    /// by it held the map at its old pixel size in the middle of a window it no
+    /// longer filled, and a frame waiting on the new list showed the launch's
+    /// raster with a band of window color around it. The paint lands over the
+    /// plane the frame names instead.
+    #[test]
+    fn a_paint_of_another_plane_fills_the_frame_that_plane_became() {
+        let plane = (1280.0, 800.0);
+        let old = frame(plane, plane, (0.0, 0.0), 1.0);
+        let paint = drawn((1280, 800), plane, to_window(&old));
+        let grown = frame((1300.0, 800.0), (1300.0, 800.0), (0.0, 0.0), 1.0);
+        let (src, quad) = paint_place(&paint, &grown);
+        assert_eq!(
+            src,
+            dim::whole(1280.0, 800.0),
+            "the paint fills its own texture"
+        );
+        let want = Quad::rect(dim::whole(1300.0, 800.0));
+        for (got, want) in quad.p.into_iter().zip(want.p) {
+            assert!(
+                got.abs_diff_eq(want, 0.01),
+                "a corner landed at {got:?} instead of {want:?}"
+            );
+        }
+        // A plane that did not move keeps the mapping of the two windows.
+        let same = frame(plane, (640.0, 400.0), (0.0, 0.0), 0.5);
+        let (_, shrunk) = paint_place(&paint, &same);
+        let want = Quad::rect(dim::whole(640.0, 400.0));
+        for (got, want) in shrunk.p.into_iter().zip(want.p) {
+            assert!(
+                got.abs_diff_eq(want, 0.01),
+                "a halved window landed at {got:?} instead of {want:?}"
+            );
+        }
+    }
+
+    /// A panned map keeps its pan when its plane moves under the paint.
+    ///
+    /// The stretch from the plane before to the plane now belongs inside the
+    /// chain that maps a window pixel back through its own plane and onto the
+    /// window again. Scaling the texture by the plane's ratio on its own put the
+    /// pan in twice: a map panned fifty pixels left came back shifted by a
+    /// hundred, with a band of window color where the plane used to be.
+    #[test]
+    fn a_panned_map_keeps_its_pan_across_a_plane_that_moved() {
+        let plane = (1280.0, 800.0);
+        let pan = (50.0, 0.0);
+        let old = frame(plane, plane, pan, 1.0);
+        let paint = drawn((1280, 800), plane, to_window(&old));
+        let grown = frame((1290.0, 800.0), (1290.0, 800.0), pan, 1.0);
+        let (_, quad) = paint_place(&paint, &grown);
+        // The texture holds the old window, so the plane's own origin sits at
+        // its pixel `pan.x` rather than at its corner.
+        let (left, right) = (quad.p[0].x, quad.p[1].x);
+        let x_at = |texture_x: f32| left + (right - left) * (texture_x / 1280.0);
+        assert!(
+            (x_at(50.0) - 50.0).abs() < 0.05,
+            "the plane's origin keeps its pan and landed at {:.2}",
+            x_at(50.0)
+        );
+        assert!(
+            (right - 1290.0).abs() < 0.5,
+            "the panned picture still reaches the window's far edge, and it landed at {right:.2}"
+        );
+    }
+
     /// A window that doubles its size on the plane's fit covers the new window
     /// with the old paint, so the paint is not letterboxed by its own growth.
     #[test]
     fn a_doubled_window_stretches_the_fit_over_it() {
         let plane = (400.0, 300.0);
-        let drawn = fit((800.0, 600.0), plane);
-        let now = fit((1600.0, 1200.0), plane);
-        let (_, quad) = stale_place((800, 600), drawn, now);
+        let paint = drawn((800, 600), plane, fit((800.0, 600.0), plane));
+        let (_, quad) = paint_place(&paint, &frame(plane, (1600.0, 1200.0), (0.0, 0.0), 4.0));
         let want = Quad::rect(dim::whole(1600.0, 1200.0));
         for (got, want) in quad.p.into_iter().zip(want.p) {
             assert!(

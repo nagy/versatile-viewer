@@ -290,6 +290,10 @@ pub trait Surface: Send + Sync {
     /// The image view hands its window size here on every frame it draws, then
     /// reads [`Self::bounds`] again and repaints the region the window shows
     /// once the window holds still.
+    /// A plane that moved is a plane of another shape, however little it moved:
+    /// the view compares the two exactly and lays the picture of the frame
+    /// before it over the whole of the new one, where a plane that follows the
+    /// window fills it 1:1.
     /// A picture has one natural size whatever the window, so the default keeps
     /// the plane it reports and answers `false`: the view then reads no header
     /// twice for a resize.

@@ -10,6 +10,10 @@
 //! [`layout`] is the pure half: it turns a tree and a frame into [`Placed`]
 //! rects with the squarified algorithm of Bruls, Huizing and van Wijk, so a
 //! weight reads as an area and a rect stays as square as the grid allows.
+//! [`laid_out`] is the shape the surface draws: it lays the tree out for
+//! [`layout_frame`]'s grid and stretches the rects onto the plane, because a
+//! squarified layout is discontinuous in the shape it fills and a window dragged
+//! a pixel at a time would otherwise choose new rows on every pixel.
 //! The gutters are not drawn: every rect deflates before it lays its children
 //! out, so [`PAPER`] shows through the gaps and the border.
 //! [`svg`] writes one layout as an SVG document, and [`crate::svg`] parses and
@@ -291,6 +295,83 @@ pub struct Placed<'a> {
     pub fill: Color,
     /// What the rect puts on the paper.
     pub ink: Ink,
+}
+
+/// Lay the tree out over `frame`, on the grid a drag leaves it on.
+///
+/// A squarified layout is discontinuous in the shape it fills: the rows are
+/// chosen by comparing aspect ratios, and one pixel of aspect can put a row of
+/// tiles somewhere else — a window 1280 wide beside one 1299 wide moves a
+/// hundred leaves by up to three hundred units, while 1284 beside 1285 moves
+/// none. A window dragged a pixel at a time therefore lays the tree out again on
+/// every pixel it lands on, and the map reads as jumping.
+///
+/// So the layout is computed for [`layout_frame`]'s shape and stretched onto
+/// `frame`: a drag of a few pixels rescales the same rectangles instead of
+/// choosing new ones, and the tree is laid out again only when the window's
+/// shape leaves that grid.
+#[must_use]
+pub fn laid_out(root: &Node, frame: Size) -> Vec<Placed<'_>> {
+    let grid = layout_frame(frame);
+    let placed = layout(root, grid.whole());
+    if grid == frame {
+        return placed;
+    }
+    let (sx, sy) = (frame.w / grid.w, frame.h / grid.h);
+    placed
+        .into_iter()
+        .map(|placed| stretched(placed, sx, sy))
+        .collect()
+}
+
+/// The frame [`laid_out`] computes a layout for.
+///
+/// Each side snaps to its own grid, whose step is a power of two near a
+/// thirty-second of that side: a step of a thirty-second *of the side* would
+/// follow every pixel of a drag and land on a new cell every time, and one step
+/// for both sides would snap the short one by half a step of the long one, which
+/// squashes a 1600 by 400 window by a twelfth.
+/// A side's error is under a fortieth of itself, and the tree is laid out again
+/// only when the window leaves the cell it is in — about every thirty pixels of
+/// a drag.
+fn layout_frame(frame: Size) -> Size {
+    let snap = |side: f32| {
+        if !(side.is_finite() && side > 0.0) {
+            return 1.0;
+        }
+        let step = (side / 32.0).log2().round().exp2().max(1.0);
+        // A cell is the floor and not a unit: a side shorter than half a step
+        // would round to a one-unit frame, which the gutters erase whole.
+        ((side / step).round() * step).max(step)
+    };
+    Size {
+        w: snap(frame.w),
+        h: snap(frame.h),
+    }
+}
+
+/// `placed`, stretched onto a frame `sx` times as wide and `sy` times as tall.
+fn stretched(mut placed: Placed<'_>, sx: f32, sy: f32) -> Placed<'_> {
+    placed.rect = region::crop(
+        placed.rect.min_x() * sx,
+        placed.rect.min_y() * sy,
+        placed.rect.width() * sx,
+        placed.rect.height() * sy,
+    );
+    if let Ink::Group { band, font } = placed.ink {
+        placed.ink = Ink::Group {
+            band: region::crop(
+                band.min_x() * sx,
+                band.min_y() * sy,
+                band.width() * sx,
+                band.height() * sy,
+            ),
+            // The band is what places the label's baseline, and it grew by the
+            // height's factor, so the size follows that axis.
+            font: font * sy,
+        };
+    }
+    placed
 }
 
 /// Lay `root` out over `frame`, gutters and label bands included.
@@ -900,7 +981,7 @@ impl TreemapSurface {
             .as_ref()
             .is_none_or(|(frame, _)| *frame != canvas.frame);
         if stale {
-            let placed = layout(&self.tree, canvas.frame.whole());
+            let placed = laid_out(&self.tree, canvas.frame);
             let document = svg(&placed, canvas.frame);
             let vector = crate::svg::from_str(&document)?;
             canvas.painted = Some((canvas.frame, VectorSurface::from_vector(vector)));
@@ -1148,7 +1229,7 @@ impl Surface for TreemapSurface {
         {
             return Ok(Some(Arc::clone(list)));
         }
-        let placed = layout(&self.tree, frame.whole());
+        let placed = laid_out(&self.tree, frame);
         let list: Arc<[Primitive]> = Arc::from(primitives(&placed, frame));
         canvas.scene = Some((frame, Arc::clone(&list)));
         Ok(Some(list))
@@ -1440,6 +1521,64 @@ mod tests {
             let got = frame.w / frame.h;
             assert!((want - got).abs() < 0.01, "{w}x{h} took {frame:?}");
             assert!(frame.w.max(frame.h) >= 1024.0 && frame.w.max(frame.h) <= 8192.0);
+        }
+    }
+
+    /// A pixel of window stretches the map instead of laying it out again.
+    ///
+    /// A squarified layout is discontinuous in the shape it fills: 1280 beside
+    /// 1299 moves a hundred leaves by up to three hundred units, so a window
+    /// dragged a pixel at a time lands on a new layout on every frame. The grid
+    /// holds the tree still across a run of pixels, so the map stretches by a
+    /// fraction of a percent instead of jumping, and it still fills the plane.
+    #[test]
+    fn a_drag_of_a_pixel_stretches_the_map_instead_of_laying_it_out() {
+        let tree = sample_tree();
+        let shape = |w: f32| -> Vec<(String, [f32; 4])> {
+            let frame = Size { w, h: 800.0 };
+            laid_out(&tree, frame)
+                .iter()
+                .map(|placed| {
+                    (
+                        placed.node.label.clone(),
+                        // Normalized by the frame, so a stretch is no change.
+                        [
+                            placed.rect.min_x() / frame.w,
+                            placed.rect.min_y() / frame.h,
+                            placed.rect.width() / frame.w,
+                            placed.rect.height() / frame.h,
+                        ],
+                    )
+                })
+                .collect()
+        };
+        // The map still covers the whole plane it is laid out for.
+        for w in [1280.0, 1281.0, 1295.0, 1296.0, 1303.0] {
+            let frame = region::crop(0.0, 0.0, w, 800.0);
+            for placed in laid_out(&tree, Size { w, h: 800.0 }) {
+                assert!(
+                    inside(placed.rect, frame),
+                    "{:?} leaves the frame of {w}",
+                    placed.rect
+                );
+            }
+        }
+        // A window that grows by a pixel keeps the layout it had, to within a
+        // hundredth of the plane.
+        let before = shape(1280.0);
+        for w in [1281.0, 1290.0, 1295.0] {
+            let after = shape(w);
+            let worst = before
+                .iter()
+                .filter_map(|(label, a)| {
+                    let b = after.iter().find(|(other, _)| other == label)?.1;
+                    Some((0..4).map(|i| (a[i] - b[i]).abs()).fold(0.0, f32::max))
+                })
+                .fold(0.0, f32::max);
+            assert!(
+                worst < 0.01,
+                "a window of {w} moved a tile by {worst} of the plane"
+            );
         }
     }
 

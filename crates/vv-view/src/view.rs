@@ -1051,6 +1051,23 @@ impl ViewState {
             .is_some_and(|texture| !squashes((texture.width(), texture.height()), self.img))
     }
 
+    /// Whether the view holds a raster of the plane it frames at the window's
+    /// own scale.
+    ///
+    /// That is the region patch on screen, and the spread a step is on its way
+    /// to, which the draw paints in the patch's place. A view that holds one asks
+    /// a display list for no paint while the list cannot draw yet, because the
+    /// patch is the window's own picture of the plane and a paint of the frame
+    /// before it would only delay it (see `vv_gpu::display::Fallback`).
+    ///
+    /// A whole-plane texture is *not* one: it draws at the plane's scale and not
+    /// the window's, and on a plane that follows the window it may hold the
+    /// layout of another window whole.
+    #[must_use]
+    pub fn holds_patch(&self) -> bool {
+        self.crop.is_some() || self.prefetch.on_screen_patch().is_some()
+    }
+
     /// Drop the prefetch of a spread step: the patch on screen, the aim a
     /// worker paints and every result still in flight.
     pub fn close_prefetch(&mut self) {
@@ -2286,6 +2303,9 @@ pub fn patch_covers(st: &ViewState, win_w: f32, win_h: f32) -> bool {
 /// A treemap lays itself out for the window it shows in (see
 /// [`Surface::frame_window`]), so a resize leaves the view holding a plane of
 /// the old shape and a fit that would letterbox it.
+/// The pair is compared exactly and not through [`same_plane`]'s pixel of
+/// slack: a plane that follows the window fills it 1:1, so the pixel it has not
+/// caught up with is a pixel of window color at the far edge.
 /// A picture has one natural size, so it answers `None` and the view reads no
 /// header twice.
 fn framed_plane(source: &dyn Surface, plane: usize, win: Vec2, img: Size) -> Option<Size> {
@@ -2293,7 +2313,7 @@ fn framed_plane(source: &dyn Surface, plane: usize, win: Vec2, img: Size) -> Opt
         return None;
     }
     let next = source.bounds(plane).ok()?;
-    (!same_plane(next, img)).then_some(next)
+    (next != img).then_some(next)
 }
 
 /// How far a paint may sit from the plane's shape and still measure it, in

@@ -2863,18 +2863,22 @@ impl Viewer {
             // list is in surface units, so the frame's transform places it and
             // there is no patch to paint and no plane texture to draw beside
             // it. The list *is* the picture.
-            // A frame the list refuses shows what this view keeps behind it:
-            // a source paints the raster patch at the window's own scale, and a
-            // document that arrived as a list alone has no such raster, so it
-            // keeps the paint it already had instead of the window background
+            // A frame the list cannot paint yet shows what this view keeps
+            // behind it: a region patch is the plane at the window's own scale,
+            // so a view that holds one asks for nothing and paints it, and a
+            // view without one keeps the paint the pass already has instead
             // (see `vv_gpu::display::Fallback`).
+            // A treemap is the second kind on most frames of a drag: its plane
+            // takes the shape of the window, so every plane it lands on drops
+            // the patch, and the whole-plane texture still holds the layout of a
+            // window the drag has left behind — a picture of another map.
             // A launch that still waits for its picture draws the list alone,
             // because the first list a session holds is what asks a worker for
             // the pass that draws it.
-            let fallback = if self.st.source.is_none() {
-                Fallback::LastPaint
-            } else {
+            let fallback = if self.st.holds_patch() {
                 Fallback::Nothing
+            } else {
+                Fallback::LastPaint
             };
             let listed = match (
                 self.st.scene.clone(),
