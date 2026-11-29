@@ -25,9 +25,10 @@
 //! same call and no change to [`TreemapSurface`].
 
 use std::{
+    collections::HashMap,
     fmt::Write as _,
     path::Path,
-    sync::{Arc, Mutex},
+    sync::{Arc, LazyLock, Mutex},
 };
 
 use crate::{
@@ -1001,30 +1002,73 @@ fn place_run(
     center: f32,
     baseline: f32,
 ) -> Option<Vec<scene::PlacedGlyph>> {
+    let advances = run_of(label, font, face)?;
+    // An advance is a fraction of the label size and nothing else, so one run
+    // measured at one unit serves every size a frame gives it.
+    let width: f32 = advances
+        .iter()
+        .map(|&(_, advance)| advance * size)
+        .sum::<f32>();
+    let mut x = center - width / 2.0;
+    let mut out = Vec::with_capacity(advances.len());
+    for &(id, advance) in advances.iter() {
+        out.push(scene::PlacedGlyph { id, x, y: baseline });
+        x += advance * size;
+    }
+    Some(out)
+}
+
+/// The glyph ids of `label` and their advances at one unit of size, or `None`
+/// when the face does not carry the run.
+///
+/// Resolving a run parses the face, walks its charmap and reads a metric per
+/// character, which costs about 260 ns a label; a map fits five hundred labels
+/// into one frame, so that measurement is a third of the list a frame rebuilds
+/// on every resize. The run is a pure function of the label and the face, and
+/// [`sans_serif_face`] hands out one face for the process, so one entry serves
+/// every frame and every label that names it.
+///
+/// [`sans_serif_face`]: crate::svg::sans_serif_face
+fn run_of(label: &str, font: &[u8], face: u32) -> Option<Run> {
     use skrifa::{
         FontRef, MetadataProvider as _,
         instance::{LocationRef, Size},
     };
-    let font_ref = FontRef::from_index(font, face).ok()?;
-    let charmap = font_ref.charmap();
-    let metrics = font_ref.glyph_metrics(Size::new(size), LocationRef::default());
-    // One pass to measure, one to place: the run centers on `center`.
-    let mut advances = Vec::with_capacity(label.chars().count());
-    let mut width = 0.0;
-    for ch in label.chars() {
-        let id = charmap.map(ch)?;
-        let advance = metrics.advance_width(id).unwrap_or(0.0);
-        advances.push((id.to_u32(), advance));
-        width += advance;
+    // A memo of a pure function: a poisoned lock answers the table it holds,
+    // because the entry it lost is one a later call measures again.
+    let mut runs = RUNS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    if let Some(run) = runs.get(label) {
+        return run.clone();
     }
-    let mut x = center - width / 2.0;
-    let mut out = Vec::with_capacity(advances.len());
-    for (id, advance) in advances {
-        out.push(scene::PlacedGlyph { id, x, y: baseline });
-        x += advance;
-    }
-    Some(out)
+    let measured = FontRef::from_index(font, face).ok().and_then(|font_ref| {
+        let charmap = font_ref.charmap();
+        // One unit of label size is the size this run is measured at.
+        let metrics = font_ref.glyph_metrics(Size::new(1.0), LocationRef::default());
+        let mut advances = Vec::with_capacity(label.chars().count());
+        for ch in label.chars() {
+            let id = charmap.map(ch)?;
+            advances.push((id.to_u32(), metrics.advance_width(id).unwrap_or(0.0)));
+        }
+        Some(Arc::from(advances))
+    });
+    runs.insert(label.into(), measured.clone());
+    measured
 }
+
+/// The glyph ids of one label and their advances at one unit of label size.
+type Run = Arc<[(u32, f32)]>;
+
+/// The run of each label this process has measured, keyed by the label.
+///
+/// A process-wide table because no owner can pass it down: [`layout`] and
+/// [`primitives`] are public functions of a tree and a frame, and a label's run
+/// is a pure function of the label under the one face
+/// [`crate::svg::sans_serif_face`] hands out, so a second copy of it would
+/// measure the same bytes again.
+static RUNS: LazyLock<Mutex<HashMap<Box<str>, Option<Run>>>> =
+    LazyLock::new(|| Mutex::new(HashMap::new()));
 
 /// The file, opened and dropped, so a path that vanished fails at open.
 ///
@@ -1528,6 +1572,39 @@ mod tests {
         assert!(glyphs[1].x > glyphs[0].x, "a glyph advances to its right");
         assert!(glyphs[0].x < 100.0, "the run starts left of its center");
         assert_eq!(glyphs[0].y, 50.0, "the baseline is the one asked for");
+    }
+
+    /// One measurement of a label serves every frame that lays it out.
+    ///
+    /// Resolving a run parses the face and walks its charmap, and a map fits
+    /// five hundred labels into a frame, so a resize that measured them again
+    /// paid a third of the list it rebuilt. The entry outlives the frame and the
+    /// list: a relaid map draws its labels from what the first layout measured.
+    #[test]
+    fn a_label_is_measured_once() {
+        let Some((font, face)) = crate::svg::sans_serif_face() else {
+            // A host with no fonts measures no run, which is what every label of
+            // its map answers too.
+            return;
+        };
+        let first = run_of("VERSATILE", &font, face).expect("a face carries a title");
+        let second = run_of("VERSATILE", &font, face).expect("the entry stays");
+        assert!(Arc::ptr_eq(&first, &second), "the run is measured once");
+        // An advance is a fraction of the label size, so the run the same label
+        // takes at twice the size is twice as wide and lands twice as far from
+        // its center.
+        let at_one = place_run("VERSATILE", &font, face, 1.0, 0.0, 0.0).expect("a run");
+        let at_two = place_run("VERSATILE", &font, face, 2.0, 0.0, 0.0).expect("a run");
+        assert_eq!(at_one.len(), at_two.len());
+        for (one, two) in at_one.iter().zip(&at_two) {
+            assert_eq!(one.id, two.id, "one measurement answers both sizes");
+            assert!(
+                (two.x - one.x * 2.0).abs() < 1e-3,
+                "the run at twice the size lands twice as far out: {} and {}",
+                one.x,
+                two.x
+            );
+        }
     }
 
     #[test]
