@@ -117,6 +117,24 @@ pub const PAN_RATE: f32 = 0.9;
 /// The ramp scales the rate down near the press and the release.
 pub const ZOOM_RATE: f32 = 1.65;
 
+/// The e-fold rate of the alternative zoom, in levels per second.
+///
+/// A held `Ctrl-+` moves the level a source calls its own zoom (a map's label
+/// scale), and the rate is under half the picture's own [`ZOOM_RATE`]: a level
+/// sweeps its whole range in a couple of seconds, where a picture crosses the
+/// same factor in a fraction of one, and a map that laid itself out at the rate
+/// of a picture zoom would read as a stutter.
+/// A held Shift does not scale it, because the key `+` sits on is Shift and `=`
+/// on most layouts: the ramp would then run one way twice as fast as the other.
+pub const ALT_ZOOM_RATE: f32 = 0.8;
+
+/// What one notch of `Ctrl` and the wheel multiplies an alternative-zoom level
+/// by.
+///
+/// A wheel notch is a discrete step where the held keys are a rate, so it answers
+/// the factor the held keys cover in a comfortable fifth of a second.
+pub const ALT_ZOOM_STEP: f32 = 1.25;
+
 /// The vertical travel that a zoom hold needs for one natural-log e-fold, in
 /// window long sides.
 ///
@@ -280,6 +298,16 @@ pub struct ViewState {
     pub target_pan: Vec2,
     /// The on-screen scale, eased toward the target scale each frame.
     pub view_scale: Option<region::Scale>,
+    /// The level the open source's own zoom holds now (see
+    /// [`Surface::alt_zoom`]), and 1.0 for a source without one.
+    ///
+    /// A picture has one reading of scale, and this is the one a source may name
+    /// beside it: a map grows the labels its rectangles carry, so the level is
+    /// the text scale of the map and a step of it lays the tiles out again.
+    /// `Ctrl-+` and `Ctrl--` move it, and so does `Ctrl` with the wheel.
+    /// It goes back to 1.0 on every open, because a level measured for one source
+    /// means nothing on the next one.
+    pub alt_zoom: f32,
     /// The plane box a producer stated its window shows, or `None` when the
     /// view frames the whole plane.
     ///
@@ -460,6 +488,14 @@ pub struct CropState {
     /// The source rect the patch covers and the scale it holds, so a paint
     /// rule reads one value instead of a rect beside a loose scale.
     pub patch: region::Patch,
+    /// The source's own zoom the worker painted it at (see
+    /// [`ViewState::alt_zoom`]).
+    ///
+    /// A level is no geometry: the patch of another level covers the same rect
+    /// at the same scale, so nothing in the rect says it is a picture of a map
+    /// the view has left, and a view that counted it as a raster of the frame
+    /// would tell the display pass to paint nothing while the key is held.
+    pub level: f32,
 }
 
 /// Whether the image view still holds the opening box at the top of its
@@ -533,10 +569,11 @@ pub enum CropMsg {
         source: Option<Arc<dyn Surface>>,
     },
     /// A finished patch of `patch.rect` at `patch.scale` pixels per source
-    /// pixel.
+    /// pixel, painted at the source's own zoom `level`.
     Crop {
         generation: u64,
         patch: region::Patch,
+        level: f32,
         texture: Texture,
     },
     /// A finished patch of a spread step, painted before the step landed.
@@ -545,6 +582,7 @@ pub enum CropMsg {
         generation: u64,
         id: u64,
         patch: region::Patch,
+        level: f32,
         texture: Texture,
     },
     /// The prefetch of aim `id` failed.
@@ -562,10 +600,15 @@ pub enum CropMsg {
     /// `part` is the box that list answers, and `None` a list of the whole
     /// plane: the view installs an answer for the box it asked for last and
     /// drops one for a box it left (see [`ViewState::scene_box`]).
+    /// `alt` is the alternative-zoom level the view asked at, because a source's
+    /// own zoom can move the picture of the same plane (see
+    /// [`ViewState::alt_zoom`]): an answer of a level the view has left still
+    /// lands and asks for the level it holds now.
     Scene {
         generation: u64,
         plane: Size,
         part: Option<Crop>,
+        alt: f32,
         list: Option<Arc<[Primitive]>>,
     },
 }
@@ -822,6 +865,7 @@ impl ViewState {
             return;
         };
         let (scale, plane) = (patch.scale, self.source_plane);
+        let level = self.alt_zoom;
         let id = self.next_prefetch_id();
         self.prefetch = Prefetch::Painting(Painting {
             patch,
@@ -854,6 +898,7 @@ impl ViewState {
                         generation,
                         id,
                         patch,
+                        level,
                         texture,
                     });
                 }
@@ -904,6 +949,7 @@ impl ViewState {
         self.scene_pending = false;
         self.list_drawn = false;
         self.viewport = None;
+        self.alt_zoom = 1.0;
         self.drop_patch();
     }
 
@@ -950,6 +996,63 @@ impl ViewState {
         self.img = plane;
         self.plane_stale = true;
         self.drop_patch();
+        true
+    }
+
+    /// Whether the open source states a zoom of its own (see
+    /// [`Surface::alt_zoom`]).
+    ///
+    /// `Ctrl` moves the zoom keys and the wheel to that zoom only where a source
+    /// states one, and then only to a level it holds: every other source keeps
+    /// the picture's zoom under `Ctrl`, because `Ctrl` and the wheel is a gesture
+    /// a reader expects to zoom what is on screen.
+    #[must_use]
+    pub fn states_alt_zoom(&self) -> bool {
+        self.source
+            .as_ref()
+            .is_some_and(|source| source.alt_zoom().is_some())
+    }
+
+    /// Hand `level` to the open source as its own zoom, and answer whether the
+    /// picture changed.
+    ///
+    /// The source states the range it holds (see [`Surface::alt_zoom`]), and this
+    /// clamps into it, so a caller may measure a level from anything: a wheel
+    /// notch on a stop lands on the stop and never past it.
+    /// A source that states no range has no alternative zoom, and then a level
+    /// moves nothing and this answers `false`.
+    ///
+    /// A level that lands is a picture of the same plane, so a source that lays
+    /// itself out for the window answers [`Surface::frame_window`] with `false`
+    /// and the header never moves: the flag is set here instead, and the frame
+    /// loop repaints what the view shows the way it repaints a plane that moved
+    /// (see [`Self::refresh_plane`]).
+    ///
+    /// What it must *not* do is retire the work already in flight. A held key
+    /// moves the level on every frame, and a level that bumped the paint
+    /// generation would throw away every answer built during the hold: the map
+    /// then stands still until the keys are released, which is the one thing a
+    /// continuous zoom cannot do. So a list of an older level still lands and
+    /// asks again for the level on screen (see [`CropMsg::Scene`]), and the
+    /// patch on screen keeps a level of its own ([`CropState::level`]) so the
+    /// view stops counting it as a raster of this frame the moment the level
+    /// moves — the display pass then paints the encode it holds instead of
+    /// staying off the window (see `Fallback`).
+    pub fn set_alt_zoom(&mut self, level: f32) -> bool {
+        // The clone buys the borrow: the fields below write the view this call
+        // read the source from.
+        let Some(source) = self.source.clone() else {
+            return false;
+        };
+        let Some(range) = source.alt_zoom() else {
+            return false;
+        };
+        let level = range.clamp(level);
+        if !source.set_alt_zoom(level) {
+            return false;
+        }
+        self.alt_zoom = level;
+        self.plane_stale = true;
         true
     }
 
@@ -1060,12 +1163,19 @@ impl ViewState {
     /// patch is the window's own picture of the plane and a paint of the frame
     /// before it would only delay it (see `vv_gpu::display::Fallback`).
     ///
+    /// A patch painted at another level of the source's own zoom is not one: it
+    /// is a picture of a map the view has left, so the pass is given its
+    /// [`Fallback::LastPaint`] and paints the encode it holds, which follows the
+    /// key (see [`CropState::level`]).
+    ///
     /// A whole-plane texture is *not* one: it draws at the plane's scale and not
     /// the window's, and on a plane that follows the window it may hold the
     /// layout of another window whole.
     #[must_use]
     pub fn holds_patch(&self) -> bool {
-        self.crop.is_some() || self.prefetch.on_screen_patch().is_some()
+        let current = |state: &CropState| same_level(state.level, self.alt_zoom);
+        self.crop.as_ref().is_some_and(current)
+            || self.prefetch.on_screen_patch().is_some_and(current)
     }
 
     /// Drop the prefetch of a spread step: the patch on screen, the aim a
@@ -1137,6 +1247,7 @@ impl ViewState {
         let (generation, tx) = (self.crop_gen, self.crop_tx.clone());
         let plane = self.source_plane;
         let size = self.img;
+        let alt = self.alt_zoom;
         rayon::spawn(move || {
             let started = Instant::now();
             let list = match part {
@@ -1152,12 +1263,14 @@ impl ViewState {
                 ms = ms_since(started),
                 listed = list.is_some(),
                 prims = list.as_ref().map_or(0, |list| list.len()),
+                alt,
                 "display list"
             );
             let _ = tx.send(CropMsg::Scene {
                 generation,
                 plane: size,
                 part,
+                alt,
                 list,
             });
         });
@@ -1339,8 +1452,9 @@ impl ViewState {
         self.close_prefetch();
         let (generation, tx) = (self.crop_gen, self.crop_tx.clone());
         let plane = self.source_plane;
+        let level = self.alt_zoom;
         let uploader = uploader.clone();
-        Self::spawn_patch(source, plane, paint, generation, tx, uploader);
+        Self::spawn_patch(source, plane, paint, level, generation, tx, uploader);
     }
 
     /// Paint one patch on a worker, and upload the texture there too.
@@ -1351,6 +1465,7 @@ impl ViewState {
         source: Arc<dyn Surface>,
         plane: usize,
         paint: region::Patch,
+        level: f32,
         generation: u64,
         tx: Sender<CropMsg>,
         uploader: Uploader,
@@ -1378,6 +1493,7 @@ impl ViewState {
                         let _ = tx.send(CropMsg::Crop {
                             generation,
                             patch: paint,
+                            level,
                             texture,
                         });
                     }
@@ -1411,6 +1527,7 @@ impl ViewState {
                     generation,
                     plane,
                     part,
+                    alt,
                     list,
                 } => {
                     // Any answer ends the build, stale or not: a flag left set
@@ -1419,11 +1536,21 @@ impl ViewState {
                     // A list of a plane or a box the view left would draw the
                     // layout of the frame before it, so only the current one
                     // lands.
+                    // A list of another *level* of the source's own zoom is not
+                    // that: it is the picture of this plane at a level the view
+                    // has already left. It lands and draws the map a step behind
+                    // the key, and the ask below brings the level on screen, so a
+                    // hold moves the picture at the pace the source can lay
+                    // itself out again instead of standing still until the
+                    // release.
                     if generation == self.crop_gen
                         && same_plane(plane, self.img)
                         && part == self.scene_box
                     {
                         self.scene = list;
+                        if !same_level(alt, self.alt_zoom) {
+                            self.request_scene();
+                        }
                     } else {
                         // The launch asks for a list before the first frame
                         // measures the plane, and a plane that follows the
@@ -1436,6 +1563,7 @@ impl ViewState {
                 CropMsg::Crop {
                     generation,
                     patch,
+                    level,
                     texture,
                 } => {
                     if generation != self.crop_gen {
@@ -1443,7 +1571,14 @@ impl ViewState {
                     }
                     self.crop_pending = false;
                     // The old patch drops here, so one patch lives at a time.
-                    self.crop = Some(CropState { texture, patch });
+                    // A patch of a level the view has left lands too: it is a
+                    // picture of this plane, and [`Self::holds_patch`] is what
+                    // keeps it from standing in for the level on screen.
+                    self.crop = Some(CropState {
+                        texture,
+                        patch,
+                        level,
+                    });
                 }
                 CropMsg::Base {
                     generation,
@@ -1465,6 +1600,7 @@ impl ViewState {
                     generation,
                     id,
                     patch,
+                    level,
                     texture,
                 } => {
                     // A result of an earlier image or of an aim the view left
@@ -1476,7 +1612,11 @@ impl ViewState {
                     if generation != self.crop_gen || !aimed {
                         continue;
                     }
-                    self.prefetch = Prefetch::Ready(CropState { texture, patch });
+                    self.prefetch = Prefetch::Ready(CropState {
+                        texture,
+                        patch,
+                        level,
+                    });
                 }
                 CropMsg::PrefetchFailed { generation, id } => {
                     let aimed = matches!(
@@ -1496,8 +1636,9 @@ impl ViewState {
 /// The held-key ramps behind the continuous image-view motions.
 /// One ramp per direction, so a hold eases in, cruises, and eases out
 /// instead of stepping on the auto-repeat rate.
-/// The pan ramps feed the target pan, and the zoom ramps feed the free-zoom
-/// target.
+/// The pan ramps feed the target pan, the zoom ramps feed the free-zoom
+/// target, and the alternative-zoom ramps feed the level a source calls its own
+/// zoom.
 #[derive(Debug, Clone, Copy, Default)]
 pub struct Ramps {
     pub pan_left: Ramp,
@@ -1506,6 +1647,8 @@ pub struct Ramps {
     pub pan_down: Ramp,
     pub zoom_in: Ramp,
     pub zoom_out: Ramp,
+    pub alt_in: Ramp,
+    pub alt_out: Ramp,
 }
 
 impl Ramps {
@@ -1514,8 +1657,9 @@ impl Ramps {
     /// `down`: whether each key is held now.
     /// `base`: the pan cruise speed for one full frame.
     /// `dt`: the frame time, in seconds.
-    /// `speed`: a multiplier on both the pan and the zoom rate, and 1.0 for
-    /// normal speed and 2.0 while Shift is held.
+    /// `speed`: a multiplier on the pan rate and on the picture's zoom rate, and
+    /// 1.0 for normal speed and 2.0 while Shift is held. The alternative zoom's
+    /// rate takes no such multiplier: the key `+` sits on is Shift and `=`.
     /// It scales the output speed only, not the ramp, so the ease stays the
     /// same length at any speed.
     ///
@@ -1538,6 +1682,10 @@ impl Ramps {
             self.zoom_in.tick(down.zoom_in, dt, ramp),
             self.zoom_out.tick(down.zoom_out, dt, ramp),
         );
+        let (ai, ao) = (
+            self.alt_in.tick(down.alt_zoom_in, dt, ramp),
+            self.alt_out.tick(down.alt_zoom_out, dt, ramp),
+        );
         // The zoom rate is an e-fold rate, so the scale factor is the
         // exponential of the ramped rate over this frame.
         // That keeps the zoom speed even in perceived terms at any scale.
@@ -1549,6 +1697,12 @@ impl Ramps {
                 y: pan_speed * (u - d),
             },
             zoom: (zi > 0.0 || zo > 0.0).then(|| (ZOOM_RATE * speed * dt * (zi - zo)).exp()),
+            // The alternative zoom multiplies a level and never a pixel, so its
+            // rate is its own, and Shift does not scale it: `+` is Shift and `=`
+            // on a US layout, so scaling it by the Shift multiplier would ramp
+            // `Ctrl-+` at twice the rate of `Ctrl--` and take it to the speed
+            // this rate exists to stay under.
+            alt_zoom: (ai > 0.0 || ao > 0.0).then(|| (ALT_ZOOM_RATE * dt * (ai - ao)).exp()),
         }
     }
 }
@@ -1560,10 +1714,16 @@ pub struct Motion {
     pub pan: Vec2,
     /// The free-zoom factor for this frame, or `None` when no zoom key ramps.
     pub zoom: Option<f32>,
+    /// The alternative-zoom factor for this frame, or `None` when no key that
+    /// drives one ramps.
+    ///
+    /// It multiplies a level the source states (see [`Surface::alt_zoom`]) and
+    /// never a scale in pixels, so it is the same number at any window size.
+    pub alt_zoom: Option<f32>,
 }
 
 /// The held keys that drive the continuous image-view motions.
-/// The six directions are independent, so the struct stays a plain set of
+/// The eight directions are independent, so the struct stays a plain set of
 /// flags.
 #[allow(clippy::struct_excessive_bools)]
 #[derive(Debug, Clone, Copy, Default)]
@@ -1574,6 +1734,10 @@ pub struct NavKeys {
     pub down: bool,
     pub zoom_in: bool,
     pub zoom_out: bool,
+    /// `Ctrl-+` held: the source's own zoom, and never the picture's.
+    pub alt_zoom_in: bool,
+    /// `Ctrl--` held: the source's own zoom, the other way.
+    pub alt_zoom_out: bool,
 }
 
 /// The mouse side-button nav state for this frame.
@@ -2392,6 +2556,21 @@ pub fn same_plane(a: Size, b: Size) -> bool {
     (a.w - b.w).abs() <= 1.0 && (a.h - b.h).abs() <= 1.0
 }
 
+/// Whether two alternative-zoom levels name the same level.
+///
+/// A level is a key and not a measurement: the view hands one to a source (see
+/// [`Surface::set_alt_zoom`]) and reads one back with the answer, so two levels
+/// are the same or they are another picture. A tolerance here would land the
+/// list of a level the view has already left.
+#[must_use]
+#[allow(
+    clippy::float_cmp,
+    reason = "a level keys a picture, so two of them are equal or they are another one"
+)]
+pub fn same_level(a: f32, b: f32) -> bool {
+    a == b
+}
+
 /// Where the picture a grid cell holds lands on the open plane: the box it
 /// covers, in surface units, and the point it turns around.
 ///
@@ -3177,6 +3356,71 @@ mod tests {
         }
     }
 
+    /// A source that states its own zoom, so a test can watch a level land on
+    /// it.
+    struct Zooming {
+        level: std::sync::Mutex<f32>,
+    }
+
+    impl Zooming {
+        fn new() -> Self {
+            Zooming {
+                level: std::sync::Mutex::new(1.0),
+            }
+        }
+    }
+
+    impl Surface for Zooming {
+        fn plane_count(&self) -> usize {
+            1
+        }
+
+        fn bounds(&self, plane: usize) -> Result<Size, SurfaceError> {
+            if plane != 0 {
+                return Err(SurfaceError::Plane(plane));
+            }
+            Ok(Size { w: 100.0, h: 50.0 })
+        }
+
+        fn render_whole(&self, _plane: usize, _scale: f32) -> Result<DecodedImage, SurfaceError> {
+            Err(SurfaceError::Unsupported(
+                "a source of its own zoom rasterizes nothing here".into(),
+            ))
+        }
+
+        fn progressive(
+            &self,
+        ) -> Result<Option<Box<dyn crate::surface::ChunkSource>>, SurfaceError> {
+            Ok(None)
+        }
+
+        fn display(
+            &self,
+            _plane: usize,
+        ) -> Result<Option<Arc<[crate::scene::Primitive]>>, SurfaceError> {
+            // The picture names the level it was painted at, so a test can read
+            // which one the view holds.
+            let level = *self.level.lock().expect("the level");
+            Ok(Some(Arc::from(vec![crate::scene::Primitive::Rect {
+                rect: crate::scene::rect_of(region::crop(0.0, 0.0, level, 1.0)),
+                paint: crate::scene::Paint::Solid(Color::new(1, 2, 3, 255)),
+            }])))
+        }
+
+        fn alt_zoom(&self) -> Option<crate::surface::AltZoom> {
+            Some(crate::surface::AltZoom { min: 0.5, max: 4.0 })
+        }
+
+        fn set_alt_zoom(&self, level: f32) -> bool {
+            let mut held = self.level.lock().expect("the level");
+            if same_level(*held, level) {
+                return false;
+            }
+            *held = level;
+            true
+        }
+    }
+
     /// A fresh view with a channel pair and no open source.
     fn view_state() -> ViewState {
         let (crop_tx, crop_rx) = std::sync::mpsc::channel();
@@ -3191,6 +3435,7 @@ mod tests {
             pan: Vec2::ZERO,
             target_pan: Vec2::ZERO,
             view_scale: None,
+            alt_zoom: 1.0,
             viewport: None,
             zoom_anchor: None,
             angle: 0.0,
@@ -3514,5 +3759,174 @@ mod tests {
             "the stale answer asks again for the plane the view holds"
         );
         assert!(!st.scene_pending, "no build is left in flight");
+    }
+
+    /// The source's own zoom is the level the view hands over, clamped into what
+    /// the source states, and a level that lands marks the plane stale: the
+    /// picture is of the same plane and the header never moves, so the flag is
+    /// the only thing that tells the frame loop to ask again.
+    #[test]
+    fn a_level_of_the_source_zoom_marks_the_plane_stale() {
+        let surface = Arc::new(Zooming::new());
+        let mut st = view_state();
+        st.img = Size { w: 100.0, h: 50.0 };
+        st.adopt_source(Some(Arc::clone(&surface) as Arc<dyn Surface>));
+        st.plane_stale = false;
+        assert!(st.set_alt_zoom(2.0), "a new level is a new picture");
+        assert!(st.plane_stale, "and the plane it measures is stale");
+        assert_eq!(st.alt_zoom, 2.0);
+        assert_eq!(
+            *surface.level.lock().expect("the level"),
+            2.0,
+            "the source holds the level the view hands it"
+        );
+        // The level it paints already costs nothing, so a hold past a stop asks
+        // for no paint per frame.
+        st.plane_stale = false;
+        assert!(!st.set_alt_zoom(2.0), "the same level changes no picture");
+        assert!(!st.plane_stale);
+        assert!(st.set_alt_zoom(9.0), "a level past the stop lands on it");
+        assert_eq!(st.alt_zoom, 4.0, "the source states where it stops");
+        assert!(!st.set_alt_zoom(4.0));
+        assert!(
+            st.set_alt_zoom(f32::NAN),
+            "a level no caller measured lands"
+        );
+        assert_eq!(st.alt_zoom, 1.0, "a nonsense level is the open one");
+        // A source without a range of its own takes none of it, and `Ctrl` keeps
+        // the picture's zoom there.
+        let plain = Arc::new(Listed);
+        let mut st = view_state();
+        st.adopt_source(Some(plain as Arc<dyn Surface>));
+        st.plane_stale = false;
+        assert!(!st.set_alt_zoom(2.0), "a picture has no own zoom");
+        assert!(!st.plane_stale);
+        assert_eq!(st.alt_zoom, 1.0);
+        assert!(
+            !st.states_alt_zoom(),
+            "so Ctrl moves the zoom keys to the picture's own zoom"
+        );
+        let zooming = Zooming::new();
+        let mut st = view_state();
+        st.adopt_source(Some(Arc::new(zooming) as Arc<dyn Surface>));
+        assert!(st.states_alt_zoom());
+    }
+
+    /// A level the view has left still draws while it is the picture the view
+    /// holds, and the view asks again for the level on screen.
+    ///
+    /// A held `Ctrl-+` moves the level on every frame, so a level that retired
+    /// the work in flight would throw away every answer built during the hold and
+    /// the map would stand still until the keys were released. The answer of an
+    /// older level lands here, and the ask that follows it brings the map to the
+    /// level the key holds.
+    #[test]
+    fn a_list_of_an_older_level_draws_while_the_level_moves() {
+        let surface = Arc::new(Zooming::new());
+        let mut st = view_state();
+        st.img = Size { w: 100.0, h: 50.0 };
+        st.source = Some(Arc::clone(&surface) as Arc<dyn Surface>);
+        st.scene = Some(Arc::from(vec![crate::scene::Primitive::Rect {
+            rect: crate::scene::rect_of(region::crop(0.0, 0.0, 1.0, 1.0)),
+            paint: crate::scene::Paint::Solid(Color::new(1, 2, 3, 255)),
+        }]));
+        assert_eq!(scene_width(&st), 1.0, "the map of the level it opened at");
+        // The hold: the ask goes out at 2.0 and the level moves to 3.0 before
+        // the answer is back, which is every frame of a held key.
+        assert!(st.set_alt_zoom(2.0));
+        st.scene_pending = true;
+        let generation = st.crop_gen;
+        assert!(st.set_alt_zoom(3.0));
+        // The answer of that ask, built at the level it was made at.
+        st.crop_tx
+            .send(CropMsg::Scene {
+                generation,
+                plane: st.img,
+                part: None,
+                alt: 2.0,
+                list: Some(Arc::from(vec![crate::scene::Primitive::Rect {
+                    rect: crate::scene::rect_of(region::crop(0.0, 0.0, 2.0, 1.0)),
+                    paint: crate::scene::Paint::Solid(Color::new(1, 2, 3, 255)),
+                }])),
+            })
+            .expect("the view's channel");
+        st.drain_crops();
+        assert_eq!(
+            scene_width(&st),
+            2.0,
+            "the answer of the level the ask was made at draws instead of being dropped"
+        );
+        assert!(st.scene_pending, "and the view asks for the level it holds");
+        for _ in 0..200 {
+            st.drain_crops();
+            if !st.scene_pending {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(2));
+        }
+        assert_eq!(
+            scene_width(&st),
+            3.0,
+            "the map ends on the level the key holds"
+        );
+    }
+
+    /// The width of the rect the list on screen answers, which is the level the
+    /// test's source painted it at.
+    fn scene_width(st: &ViewState) -> f64 {
+        let list = st.scene.as_ref().expect("a list on screen");
+        let crate::scene::Primitive::Rect { rect, .. } = &list[0] else {
+            panic!("the test's source answers one rect, not {:?}", list[0]);
+        };
+        rect.width()
+    }
+
+    /// A level is clamped into the stops a source states, and the stops are
+    /// ordered rather than trusted: they are public fields, and a range that runs
+    /// backwards must not panic a frame thread.
+    #[test]
+    fn a_level_lands_between_the_stops_a_source_states() {
+        let range = crate::surface::AltZoom { min: 0.5, max: 4.0 };
+        assert_eq!(range.clamp(2.0), 2.0);
+        assert_eq!(range.clamp(0.0), 0.5, "a finite level below the range");
+        assert_eq!(range.clamp(-3.0), 0.5);
+        assert_eq!(range.clamp(99.0), 4.0);
+        assert_eq!(range.clamp(f32::NAN), 1.0, "a level that is no number");
+        let backwards = crate::surface::AltZoom { min: 4.0, max: 0.5 };
+        assert_eq!(backwards.clamp(3.0), 3.0, "a swapped pair still answers");
+    }
+
+    /// A fresh open goes back to the level every source opens at: a level
+    /// measured for one map says nothing about the next picture.
+    #[test]
+    fn a_fresh_open_returns_the_source_zoom_to_one() {
+        let mut st = view_state();
+        st.alt_zoom = 3.0;
+        st.close_crop();
+        assert_eq!(st.alt_zoom, 1.0);
+    }
+
+    /// `Ctrl-+` and `Ctrl--` ramp the source's own zoom, and the plain keys ramp
+    /// the picture's: one hold never moves both.
+    #[test]
+    fn the_source_zoom_ramps_from_its_own_keys_only() {
+        let held = |keys: NavKeys| Ramps::default().tick(keys, 900.0, 1.0 / 60.0, 1.0);
+        let alt = held(NavKeys {
+            alt_zoom_in: true,
+            ..NavKeys::default()
+        });
+        assert!(alt.alt_zoom.is_some_and(|factor| factor > 1.0));
+        assert!(alt.zoom.is_none(), "the picture's zoom stays still");
+        let out = held(NavKeys {
+            alt_zoom_out: true,
+            ..NavKeys::default()
+        });
+        assert!(out.alt_zoom.is_some_and(|factor| factor < 1.0));
+        let picture = held(NavKeys {
+            zoom_in: true,
+            ..NavKeys::default()
+        });
+        assert!(picture.alt_zoom.is_none(), "the source's zoom stays still");
+        assert!(picture.zoom.is_some());
     }
 }

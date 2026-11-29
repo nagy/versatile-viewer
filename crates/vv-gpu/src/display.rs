@@ -454,6 +454,12 @@ pub enum Decision {
     ///
     /// [`SceneView::painted`] answers the paint on screen for it, so a frame
     /// that waits for its encode shows the picture the drag before it showed.
+    /// An encode of the same plane that this frame could still show is painted
+    /// first (`SceneView::paint_held`), so a caller that keeps nothing better
+    /// behind the list watches the picture follow the work instead of standing
+    /// still: a source whose own zoom lays it out again answers a new list on
+    /// every frame of a held key, and a frame that only asked would never see
+    /// one of them painted.
     Needs(Ask),
     /// The frame paints nothing, and the caller shows its fallback.
     Nothing,
@@ -1135,6 +1141,22 @@ impl SceneView {
         // frame that finds a heavier bill asks for that encode.
         let outgrew = self.encoded.as_ref().is_none_or(|base| base.band != band);
         if !holds || (heavy && outgrew) {
+            // A frame that cannot encode here paints the encode it has, when
+            // that encode is a picture of this plane at this band and this
+            // scale and nothing better waits behind it: a new list of the same
+            // plane is another *picture* of it and not another plane, and a
+            // source whose own zoom lays it out again answers one on every frame
+            // of a held key.
+            //
+            // Without this, such a source paints nothing until the key is
+            // released. Every frame asks for the encode it needs, every frame's
+            // list has moved on by the time that encode lands, and the only
+            // paint this pass could place was the one from before the hold — so
+            // the map stood still while the key was down. The encode at hand is
+            // a level behind, and the map moves.
+            if !heavy && self.paints_held(fallback, plane, visible, scale) {
+                self.paint_held(device, queue, to_window, size)?;
+            }
             return Ok(Decision::Needs(Ask {
                 list: Arc::clone(list),
                 plane,
@@ -1146,6 +1168,25 @@ impl SceneView {
         if heavy {
             return Ok(self.refusal(list, fallback));
         }
+        self.paint(device, queue, to_window, size, list, plane)?;
+        Ok(Decision::Fresh)
+    }
+
+    /// Place the installed encode into the target under `to_window`, and record
+    /// it as the paint on screen.
+    ///
+    /// `list` is the list the frame holds, or the list of the encode when the
+    /// frame paints a picture it asked past (see [`Decision::Needs`]): the
+    /// target holds that one either way.
+    fn paint(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        to_window: Affine,
+        size: (u32, u32),
+        list: &Arc<[Primitive]>,
+        plane: (f32, f32),
+    ) -> Result<(), SceneError> {
         self.resize(device, size);
         self.framed.reset();
         self.framed.append(&self.base, Some(to_window));
@@ -1170,7 +1211,68 @@ impl SceneView {
             plane,
             size: self.size,
         });
-        Ok(Decision::Fresh)
+        Ok(())
+    }
+
+    /// Whether the encode on hand is a picture this frame could show: the same
+    /// plane, a band that covers the window, and a flattening that still reads
+    /// sharp at this scale.
+    ///
+    /// The list's handle is not part of it, and that is the point: a source that
+    /// answers a new list of the same plane — a treemap laying itself out again
+    /// for a level of its own zoom — still wants the frame on the wall while the
+    /// encode of the newest one is written.
+    ///
+    /// It answers only a caller that keeps nothing better behind the list. A
+    /// caller with a raster of this plane at the window's own scale says
+    /// [`Fallback::Nothing`], and then the pass stays off the window: its own
+    /// picture is sharper than a lagging encode, and for a book the encode on
+    /// hand is the spread before this one.
+    fn paints_held(
+        &self,
+        fallback: Fallback,
+        plane: (f32, f32),
+        visible: kurbo::Rect,
+        scale: f64,
+    ) -> bool {
+        // A pass that still holds its encoder encodes this frame in place, so
+        // the picture it has is replaced in the same call and painting it first
+        // would only cost a render.
+        fallback == Fallback::LastPaint
+            && self.encoder.is_none()
+            && self.encoded.as_ref().is_some_and(|base| {
+                base.plane == plane && base.covers(visible) && base.holds_scale(scale)
+            })
+    }
+
+    /// Paint the encode on hand for a frame that asks past it, so the picture
+    /// follows the work instead of standing still.
+    ///
+    /// The size is the one this frame asked for, so a frame whose window moved
+    /// paints the encode it has, placed where this window puts the same surface
+    /// units.
+    fn paint_held(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        to_window: Affine,
+        size: (u32, u32),
+    ) -> Result<(), SceneError> {
+        let Some(base) = self.encoded.as_ref() else {
+            return Ok(());
+        };
+        let (list, plane) = (Arc::clone(&base.list), base.plane);
+        // The target already holds this very encode under this very transform,
+        // which is every frame that waits on the worker with no answer back: the
+        // frame composites it again and paints nothing, so a hold costs one
+        // render per encode that lands and not one per frame.
+        let holds_this = self.drawn.as_ref().is_some_and(|drawn| {
+            Arc::ptr_eq(&drawn.list, &list) && drawn.to_window == to_window && drawn.size == size
+        });
+        if holds_this {
+            return Ok(());
+        }
+        self.paint(device, queue, to_window, size, &list, plane)
     }
 
     /// What a frame past the budget answers.

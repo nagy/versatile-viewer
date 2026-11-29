@@ -1313,6 +1313,87 @@ fn a_treemap_labels_every_tile_wide_enough_for_its_run() {
     );
 }
 
+/// A treemap's own zoom re-lays the map out around its words.
+///
+/// A level of the source's zoom is the ceiling on its label sizes (see
+/// `Surface::alt_zoom`), so a higher one grows every header and the band it keeps
+/// and takes that room from the tiles below: the list of that level carries
+/// larger glyph runs, still carries the captions its rects leave room for, and
+/// paints a frame the pass accepts.
+#[test]
+#[ignore = "needs a Vulkan device"]
+fn a_treemap_rearranges_itself_around_a_higher_label_scale() {
+    use vv_source::{
+        scene::Primitive,
+        surface::{Size, Surface},
+        treemap::{TreemapSurface, sample_tree},
+    };
+
+    /// The label sizes of a list.
+    fn sizes(list: &[Primitive]) -> Vec<f32> {
+        list.iter()
+            .filter_map(|primitive| match primitive {
+                Primitive::Glyphs { run, .. } => Some(run.size),
+                Primitive::Rect { .. }
+                | Primitive::Path { .. }
+                | Primitive::Image { .. }
+                | Primitive::PushClip { .. }
+                | Primitive::PopClip
+                | Primitive::PushLayer { .. }
+                | Primitive::PopLayer => None,
+            })
+            .collect()
+    }
+
+    let mut canvas = canvas!(1600, 1000);
+    let surface = TreemapSurface::from_tree(sample_tree());
+    surface.frame_window(Size {
+        w: canvas.size.0 as f32,
+        h: canvas.size.1 as f32,
+    });
+    let open = surface
+        .display(0)
+        .expect("a list")
+        .expect("a treemap lists");
+    let open_sizes = sizes(&open);
+    if open_sizes.is_empty() {
+        eprintln!("no sans-serif face resolves, so the map carries no label");
+        return;
+    }
+    let biggest = open_sizes.iter().copied().fold(0.0, f32::max);
+
+    assert!(surface.set_alt_zoom(3.0), "a level the map never painted");
+    let zoomed = surface
+        .display(0)
+        .expect("a list")
+        .expect("a treemap lists");
+    let zoomed_sizes = sizes(&zoomed);
+    let grown = zoomed_sizes.iter().copied().fold(0.0, f32::max);
+    assert!(
+        grown > biggest * 1.5,
+        "a header grows with the scale: {grown} against {biggest}"
+    );
+    assert!(
+        zoomed_sizes.len() > open_sizes.len() * 3 / 4,
+        "and the captions a tile can still hold stay on the map: {} against {}",
+        zoomed_sizes.len(),
+        open_sizes.len()
+    );
+
+    // Both levels paint: the list of another layout is a list like any other.
+    for (labels, list) in [(1.0, &open), (3.0, &zoomed)] {
+        let pixels = paint_list_flat(&mut canvas, list);
+        let inked = (0..canvas.size.1 as usize)
+            .flat_map(|y| (0..canvas.size.0 as usize).map(move |x| (x, y)))
+            .filter(|&(x, y)| pixels.at(x, y)[..3].iter().all(|channel| *channel > 200))
+            .count();
+        assert!(
+            inked > 1000,
+            "the labels of level {labels} paint their ink: {inked} light pixels"
+        );
+    }
+}
+
 /// A treemap's list paints the lines its own plane paints.
 ///
 /// The raster path strokes each outline with `resvg` and the list strokes it
@@ -1624,6 +1705,102 @@ fn a_resized_treemap_repaints_its_fallback_picture() {
     );
     let mut host = NullHost;
     treemap_fallback_matches_the_plane(&mut canvas, &mut viewer, &mut host);
+}
+
+/// A held alternative zoom moves the map before the keys are released.
+///
+/// `Ctrl-+` ramps a level of the source's own zoom (see `Surface::alt_zoom`),
+/// and the treemap lays itself out again for every level: the headers and their
+/// bands grow and the tiles below rearrange. The picture has to follow while the
+/// keys are still down. A level that retired the list in flight instead left the
+/// map of the frame before the hold on screen until the release, which is the one
+/// thing a continuous zoom cannot do — the wheel showed its step because a notch
+/// is a single one.
+#[test]
+#[ignore = "needs a Vulkan device"]
+fn a_held_alternative_zoom_moves_the_map_before_the_release() {
+    let canvas = canvas!(1280, 800);
+    let dir = tempfile::tempdir().expect("a temp dir");
+    let path = dir.path().join("map.treemap");
+    std::fs::write(&path, "the tree lives in the code, not here\n").expect("write the file");
+    let launch = vv_view::viewer::Launch::open(&path, false).expect("the launch opens");
+    let mut viewer = vv_view::viewer::Viewer::new(
+        canvas.device.clone(),
+        canvas.queue.clone(),
+        FORMAT,
+        canvas.device.limits().max_texture_dimension_2d,
+        launch,
+        canvas.size,
+    );
+    let mut host = NullHost;
+    // Settle the map this window names.
+    for _ in 0..60 {
+        shot_frame(&canvas, &mut viewer, &mut host, 0.016, true);
+    }
+    let open = shot_frame_at(&canvas, &mut viewer, &mut host, 0.016);
+    // A hand on `Ctrl-+`.
+    key_state(
+        &mut viewer,
+        winit::keyboard::KeyCode::ControlLeft,
+        winit::event::ElementState::Pressed,
+    );
+    key_state(
+        &mut viewer,
+        winit::keyboard::KeyCode::Equal,
+        winit::event::ElementState::Pressed,
+    );
+    let mut sampled = vec![open];
+    let mut moved = 0;
+    for _ in 0..90 {
+        let pixels = shot_frame_at(&canvas, &mut viewer, &mut host, 1.0 / 60.0);
+        if samples(&pixels, sampled.last().expect("a frame before")) > 40 {
+            moved += 1;
+        }
+        sampled.push(pixels);
+    }
+    // The map follows the work: it moves on most frames of the hold, and never
+    // on any of them before the encode of a level could land.
+    assert!(
+        moved >= 20,
+        "the map moves while the keys are held: {moved} frames of 90 changed"
+    );
+    // And the release keeps the level the hold reached.
+    key_state(
+        &mut viewer,
+        winit::keyboard::KeyCode::Equal,
+        winit::event::ElementState::Released,
+    );
+    key_state(
+        &mut viewer,
+        winit::keyboard::KeyCode::ControlLeft,
+        winit::event::ElementState::Released,
+    );
+    for _ in 0..60 {
+        shot_frame(&canvas, &mut viewer, &mut host, 0.016, true);
+    }
+    let held = shot_frame_at(&canvas, &mut viewer, &mut host, 0.016);
+    assert!(
+        samples(&held, sampled.first().expect("the frame it opened at")) > 40,
+        "the map the hold reached is not the map it opened at"
+    );
+}
+
+/// How many of a spread of points differ between two frames.
+///
+/// Every point is a pixel of the map, so a rearranged layout moves many of them
+/// and an unchanged picture moves none.
+fn samples(before: &Pixels, after: &Pixels) -> usize {
+    let (width, height) = (before.width, before.height);
+    let mut moved = 0;
+    for column in 1..48 {
+        for row in 1..30 {
+            let at = (width * column / 48, height * row / 30);
+            if before.at(at.0, at.1) != after.at(at.0, at.1) {
+                moved += 1;
+            }
+        }
+    }
+    moved
 }
 
 /// A window dragged a pixel at a time never shows another picture.

@@ -58,6 +58,45 @@ impl Size {
 /// one value and never convert between two shapes that say the same thing.
 pub use crate::region::Crop;
 
+/// How far a source's alternative zoom moves.
+///
+/// An alternative zoom is a source's own reading of scale, in the source's own
+/// terms: a map grows the labels its rectangles carry, where a picture can only
+/// grow its pixels.
+/// The level is a multiplier on that reading, and 1.0 is the picture the source
+/// paints with no alternative zoom: every source opens there, and a level the
+/// source states means the same thing whether the window is large or small.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct AltZoom {
+    /// The smallest level the view stops at.
+    pub min: f32,
+    /// The largest level the view stops at.
+    pub max: f32,
+}
+
+impl AltZoom {
+    /// `level`, moved into the range this source holds.
+    ///
+    /// A level a caller measured elsewhere (a wheel notch on a level that already
+    /// sat at the stop) lands on the stop instead of leaving the range.
+    /// A level that is not a number is answered as 1.0, the level every source
+    /// opens at, because there is no stop to land on.
+    /// The two stops are ordered here rather than trusted, because they are
+    /// public fields and `f32::clamp` panics on a range that runs backwards.
+    #[must_use]
+    pub fn clamp(self, level: f32) -> f32 {
+        if !level.is_finite() {
+            return 1.0;
+        }
+        let (low, high) = if self.min <= self.max {
+            (self.min, self.max)
+        } else {
+            (self.max, self.min)
+        };
+        level.clamp(low, high)
+    }
+}
+
 /// What to render: which plane, which region of it, and at what scale.
 /// `None` region means the whole plane.
 /// Further fields (a rotation, for example) land here without a change to
@@ -277,6 +316,45 @@ pub trait Surface: Send + Sync {
     /// False for a raster image: a re-render only decodes the same pixels
     /// again, so the view scales the existing texture on the GPU instead.
     fn can_refine(&self) -> bool {
+        false
+    }
+
+    /// The range the source's alternative zoom moves through, or `None` when the
+    /// source has no alternative zoom.
+    ///
+    /// An alternative zoom is a source's own reading of scale: a treemap (see
+    /// [`crate::treemap`]) grows the labels its rectangles carry, and the bands a
+    /// group keeps for its header grow with them, so the map lays its tiles out
+    /// again around the bigger text.
+    /// A picture has no such reading — its pixels are its whole answer — so it
+    /// keeps the default and the alternative zoom does nothing on it.
+    /// The level opens at 1.0 (see [`AltZoom`]), so a source that answers here
+    /// reads the level the view hands it with [`Self::set_alt_zoom`].
+    fn alt_zoom(&self) -> Option<AltZoom> {
+        None
+    }
+
+    /// Take `level` as the source's alternative zoom, answering whether the
+    /// picture changed.
+    ///
+    /// The view makes every level it hands over a level
+    /// [`Self::alt_zoom`] stated, so a source may keep the number as it comes.
+    /// A `true` answer tells the view that the plane on screen is the picture of
+    /// another level, and it asks for that picture the way it asks for a plane
+    /// that moved: the paint on screen keeps drawing until the answer lands.
+    /// `false` leaves everything as it is, so a level that changes nothing — the
+    /// same one twice, or a step past a stop — costs no paint.
+    ///
+    /// A source holds 1.0 until a view hands over another level, which is the
+    /// level every view assumes on an adopt: a source that laid itself out at
+    /// another one would answer a list the view believed was of the level it
+    /// holds.
+    /// A level must leave [`Self::bounds`] and [`Self::frame_window`] alone.
+    /// The picture of another level is a picture of the same plane, so a view
+    /// marks the plane stale and asks for the picture again rather than measuring
+    /// the plane twice; a source whose plane moved with the level would answer a
+    /// plane the view never fits.
+    fn set_alt_zoom(&self, _level: f32) -> bool {
         false
     }
 
