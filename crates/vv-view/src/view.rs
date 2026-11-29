@@ -132,7 +132,9 @@ pub const ALT_ZOOM_RATE: f32 = 0.8;
 /// by.
 ///
 /// A wheel notch is a discrete step where the held keys are a rate, so it answers
-/// the factor the held keys cover in a comfortable fifth of a second.
+/// the factor the held keys cover in a comfortable fifth of a second. The notch
+/// names a level the level on screen walks to (`ViewState::ease_alt_zoom`), so
+/// the step is a target and not a jump.
 pub const ALT_ZOOM_STEP: f32 = 1.25;
 
 /// The vertical travel that a zoom hold needs for one natural-log e-fold, in
@@ -163,6 +165,9 @@ pub const ROTATE_DRAG_SPEED: f32 = 1.0;
 /// The exponential ease time constant for the on-screen pan and scale, in
 /// seconds.
 /// About 95% of the remaining difference closes after three of them.
+/// A step of the source's own zoom takes the same share of its distance to the
+/// level a wheel notch named (see [`ViewState::ease_alt_zoom`]), so a map glides
+/// at the pace a picture zooms.
 pub const EASE_TIME: f32 = 0.05;
 
 /// The exponential ease time constant of a spread step, in seconds.
@@ -307,7 +312,20 @@ pub struct ViewState {
     /// `Ctrl-+` and `Ctrl--` move it, and so does `Ctrl` with the wheel.
     /// It goes back to 1.0 on every open, because a level measured for one source
     /// means nothing on the next one.
+    ///
+    /// This is the level on screen, which a wheel notch walks toward the one it
+    /// named ([`Self::alt_zoom_target`]) instead of landing on it at once.
     pub alt_zoom: f32,
+    /// The level a wheel notch named, which [`Self::alt_zoom`] eases toward.
+    ///
+    /// A notch is a discrete step, so it names a *target* the way the picture's
+    /// wheel names one (see [`ZoomMode`] against [`Self::view_scale`]): the level
+    /// on screen walks to it over the frames that follow, and the map lays itself
+    /// out again on each of them, so a scroll glides the tiles instead of jumping
+    /// a step.
+    /// A held key moves the level itself and writes this beside it, so a hold
+    /// leaves no ease behind it to lag the key.
+    pub alt_zoom_target: f32,
     /// The plane box a producer stated its window shows, or `None` when the
     /// view frames the whole plane.
     ///
@@ -950,6 +968,7 @@ impl ViewState {
         self.list_drawn = false;
         self.viewport = None;
         self.alt_zoom = 1.0;
+        self.alt_zoom_target = 1.0;
         self.drop_patch();
     }
 
@@ -1038,7 +1057,23 @@ impl ViewState {
     /// view stops counting it as a raster of this frame the moment the level
     /// moves — the display pass then paints the encode it holds instead of
     /// staying off the window (see `Fallback`).
+    ///
+    /// This writes [`Self::alt_zoom_target`] beside the level it lands, so a
+    /// held key cancels a wheel notch still easing toward its own level and the
+    /// ease never lags the key that moves the level itself.
     pub fn set_alt_zoom(&mut self, level: f32) -> bool {
+        let landed = self.apply_alt_zoom(level);
+        if landed {
+            // A level handed over outright is where the picture stands, so a
+            // notch still easing toward its own level stops aiming there.
+            self.alt_zoom_target = self.alt_zoom;
+        }
+        landed
+    }
+
+    /// Hand `level` to the open source and keep it as the level on screen, the
+    /// one move `set_alt_zoom` and `ease_alt_zoom` both make.
+    fn apply_alt_zoom(&mut self, level: f32) -> bool {
         // The clone buys the borrow: the fields below write the view this call
         // read the source from.
         let Some(source) = self.source.clone() else {
@@ -1054,6 +1089,69 @@ impl ViewState {
         self.alt_zoom = level;
         self.plane_stale = true;
         true
+    }
+
+    /// Hand the open source the level a wheel notch named, and leave the level on
+    /// screen to walk to it (see [`Self::ease_alt_zoom`]).
+    ///
+    /// A notch is a discrete step of the source's own zoom, and a map that laid
+    /// itself out again on that step alone read as a jump. The level is a
+    /// *target* here for the same reason the picture's wheel writes [`ZoomMode`]
+    /// and never [`Self::view_scale`]: the frames between name the levels the
+    /// picture walks through, and a fast scroll adds its notches onto the target
+    /// so they land as one glide.
+    ///
+    /// The level is clamped into the range the source states, so a notch past a
+    /// stop names the stop, and a source that states no range names no level at
+    /// all and this answers `false`.
+    pub fn aim_alt_zoom(&mut self, level: f32) -> bool {
+        let Some(range) = self.source.as_ref().and_then(|source| source.alt_zoom()) else {
+            return false;
+        };
+        let level = range.clamp(level);
+        if same_level(self.alt_zoom_target, level) {
+            return false;
+        }
+        self.alt_zoom_target = level;
+        true
+    }
+
+    /// Walk the source's own zoom one eased step toward the level a caller named
+    /// (see [`Self::aim_alt_zoom`]), and answer whether the picture moved.
+    ///
+    /// `alpha` is the share of the remaining distance one frame covers, the
+    /// share the picture's own scale takes ([`region::eased`]), so a wheel notch
+    /// lands with the same ease as a zoom of a photograph and the map lays itself
+    /// out again on the frames in between.
+    /// The last thousandth walks the rest of the way in one step, because a
+    /// level is a key of the layout and never a measurement: an ease that kept
+    /// a residue would ask for the list of another level on every frame of the
+    /// session.
+    /// A view that already stands where it was aimed pays one comparison, and so
+    /// does a frame that travels nowhere (`alpha` of zero, which a window off
+    /// screen renders): the level it names is the one the source paints already,
+    /// and that is not the refusal a broken source gives, so the glide stays
+    /// aimed where it was.
+    pub fn ease_alt_zoom(&mut self, alpha: f32) -> bool {
+        let (from, to) = (self.alt_zoom, self.alt_zoom_target);
+        if same_level(from, to) {
+            return false;
+        }
+        let level = region::eased(from, to, alpha);
+        if same_level(level, from) {
+            // The step landed where the picture stands, so the source answers
+            // that it paints this level already: a travel of nothing is not a
+            // refusal, and the target stays the level a notch named.
+            return false;
+        }
+        if self.apply_alt_zoom(level) {
+            return true;
+        }
+        // A source that refused a step it did travel names no level to walk to,
+        // so the ease stops where the picture stands instead of asking the same
+        // step every frame.
+        self.alt_zoom_target = self.alt_zoom;
+        false
     }
 
     /// Paint the whole plane again when the texture on screen measures an older
@@ -3436,6 +3534,7 @@ mod tests {
             target_pan: Vec2::ZERO,
             view_scale: None,
             alt_zoom: 1.0,
+            alt_zoom_target: 1.0,
             viewport: None,
             zoom_anchor: None,
             angle: 0.0,
@@ -3902,8 +4001,109 @@ mod tests {
     fn a_fresh_open_returns_the_source_zoom_to_one() {
         let mut st = view_state();
         st.alt_zoom = 3.0;
+        st.alt_zoom_target = 3.0;
         st.close_crop();
         assert_eq!(st.alt_zoom, 1.0);
+        assert_eq!(st.alt_zoom_target, 1.0, "and no notched level outlives it");
+    }
+
+    /// `Ctrl` with the wheel names a level of the source's own zoom and the level
+    /// on screen walks to it, so a notch glides a map instead of jumping a step,
+    /// the way the picture's wheel eases its own scale.
+    #[test]
+    fn a_wheel_notch_walks_the_source_zoom_to_its_level() {
+        let surface = Arc::new(Zooming::new());
+        let mut st = view_state();
+        st.img = Size { w: 100.0, h: 50.0 };
+        st.adopt_source(Some(Arc::clone(&surface) as Arc<dyn Surface>));
+        assert!(st.aim_alt_zoom(2.0), "a notch names a level");
+        assert_eq!(
+            st.alt_zoom, 1.0,
+            "and the picture still holds the level before it"
+        );
+        st.plane_stale = false;
+        // One frame of the ease covers half the distance to the target.
+        assert!(st.ease_alt_zoom(0.5));
+        assert!(
+            st.alt_zoom > 1.0 && st.alt_zoom < 2.0,
+            "a level between the one on screen and the one a notch named"
+        );
+        assert!(st.plane_stale, "each frame of the glide is another layout");
+        // The ease lands on the target exactly, because a level keys a layout:
+        // a residue would ask for another list on every frame after it.
+        for _ in 0..40 {
+            st.ease_alt_zoom(0.5);
+        }
+        assert_eq!(st.alt_zoom, 2.0);
+        assert_eq!(*surface.level.lock().expect("the level"), 2.0);
+        assert!(
+            !st.ease_alt_zoom(0.5),
+            "a landed level costs one comparison"
+        );
+        // A notch past the stop names the stop, and the stop it already holds
+        // names no new level.
+        assert!(st.aim_alt_zoom(99.0), "the stop is another level");
+        assert_eq!(st.alt_zoom_target, 4.0);
+        assert!(
+            !st.aim_alt_zoom(9.0),
+            "a notch past the stop names the stop"
+        );
+        // A source with no zoom of its own names no level at all.
+        let mut st = view_state();
+        st.adopt_source(Some(Arc::new(Listed) as Arc<dyn Surface>));
+        assert!(!st.aim_alt_zoom(3.0));
+        assert!(!st.ease_alt_zoom(0.5));
+        assert_eq!(st.alt_zoom, 1.0);
+    }
+
+    /// A frame that travels nowhere leaves a glide where it stands.
+    ///
+    /// A window that is off screen renders with a `dt` of zero (see `vv_cli`'s
+    /// frame loop), so the ease names the level the source paints already and the
+    /// source answers that the picture did not change. That answer is not the
+    /// refusal a source gives when it cannot lay itself out at all: read as one,
+    /// it dropped the target and left the map on a level nobody asked for.
+    #[test]
+    fn a_step_of_no_distance_leaves_the_glide_where_it_stands() {
+        let surface = Arc::new(Zooming::new());
+        let mut st = view_state();
+        st.img = Size { w: 100.0, h: 50.0 };
+        st.adopt_source(Some(Arc::clone(&surface) as Arc<dyn Surface>));
+        assert!(st.aim_alt_zoom(4.0));
+        assert!(st.ease_alt_zoom(0.3));
+        let partway = st.alt_zoom;
+        assert!(partway > 1.0 && partway < 4.0, "a level on its way");
+        assert!(!st.ease_alt_zoom(0.0), "a frame of no travel moves nothing");
+        assert_eq!(st.alt_zoom, partway, "and the map keeps the level it has");
+        assert_eq!(
+            st.alt_zoom_target, 4.0,
+            "while the glide still aims at the level a notch named"
+        );
+        for _ in 0..40 {
+            st.ease_alt_zoom(0.5);
+        }
+        assert_eq!(st.alt_zoom, 4.0, "and the frames after it still land there");
+    }
+
+    /// A held `Ctrl-+` moves the level itself, so it writes the target beside it
+    /// and a notch still easing leaves no lag behind the key.
+    #[test]
+    fn a_held_key_cancels_the_ease_a_notch_left_behind() {
+        let surface = Arc::new(Zooming::new());
+        let mut st = view_state();
+        st.img = Size { w: 100.0, h: 50.0 };
+        st.adopt_source(Some(Arc::clone(&surface) as Arc<dyn Surface>));
+        assert!(st.aim_alt_zoom(4.0));
+        assert!(st.ease_alt_zoom(0.5));
+        assert!(st.set_alt_zoom(1.5), "the held key moves the level itself");
+        assert_eq!(
+            st.alt_zoom_target, 1.5,
+            "and the ease now aims where the level stands"
+        );
+        assert!(
+            !st.ease_alt_zoom(0.5),
+            "so the key is never behind its level"
+        );
     }
 
     /// `Ctrl-+` and `Ctrl--` ramp the source's own zoom, and the plain keys ramp

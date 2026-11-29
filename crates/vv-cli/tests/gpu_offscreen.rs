@@ -1714,8 +1714,8 @@ fn a_resized_treemap_repaints_its_fallback_picture() {
 /// bands grow and the tiles below rearrange. The picture has to follow while the
 /// keys are still down. A level that retired the list in flight instead left the
 /// map of the frame before the hold on screen until the release, which is the one
-/// thing a continuous zoom cannot do — the wheel showed its step because a notch
-/// is a single one.
+/// thing a continuous zoom cannot do — the hold names a level of its own on every
+/// frame, so the map may never stand still until the key comes up.
 #[test]
 #[ignore = "needs a Vulkan device"]
 fn a_held_alternative_zoom_moves_the_map_before_the_release() {
@@ -1782,6 +1782,81 @@ fn a_held_alternative_zoom_moves_the_map_before_the_release() {
     assert!(
         samples(&held, sampled.first().expect("the frame it opened at")) > 40,
         "the map the hold reached is not the map it opened at"
+    );
+}
+
+/// `Ctrl` with the wheel glides the map the way the plain wheel glides a picture.
+///
+/// A notch names a level of the source's own zoom and the level on screen walks
+/// to it over the frames that follow (see `ViewState::ease_alt_zoom`), so one
+/// notch lays the treemap out again more than once and the scroll reads as a
+/// glide. A notch that landed the level outright rearranged the whole map in a
+/// single frame, which is the step the picture's own wheel never had.
+#[test]
+#[ignore = "needs a Vulkan device"]
+fn a_wheel_notch_glides_the_alternative_zoom() {
+    let canvas = canvas!(1280, 800);
+    let dir = tempfile::tempdir().expect("a temp dir");
+    let path = dir.path().join("map.treemap");
+    std::fs::write(&path, "the tree lives in the code, not here\n").expect("write the file");
+    let launch = vv_view::viewer::Launch::open(&path, false).expect("the launch opens");
+    let mut viewer = vv_view::viewer::Viewer::new(
+        canvas.device.clone(),
+        canvas.queue.clone(),
+        FORMAT,
+        canvas.device.limits().max_texture_dimension_2d,
+        launch,
+        canvas.size,
+    );
+    let mut host = NullHost;
+    // Settle the map this window names.
+    for _ in 0..60 {
+        shot_frame(&canvas, &mut viewer, &mut host, 0.016, true);
+    }
+    let open = shot_frame_at(&canvas, &mut viewer, &mut host, 0.016);
+    // One notch under `Ctrl`, which names the map's own zoom.
+    key_state(
+        &mut viewer,
+        winit::keyboard::KeyCode::ControlLeft,
+        winit::event::ElementState::Pressed,
+    );
+    viewer.handle_event(vv_view::viewer::Event::Wheel(1.0), &mut host);
+    let mut sampled = vec![open];
+    let mut moved = 0;
+    // The frames the map moved on, which is the shape of the glide: a notch that
+    // landed the level outright moves them in one burst and stands still after
+    // it, where an ease keeps carrying the picture to levels of its own.
+    let mut changed: Vec<usize> = Vec::new();
+    for frame in 0..40 {
+        let pixels = shot_frame_at(&canvas, &mut viewer, &mut host, 1.0 / 60.0);
+        if samples(sampled.last().expect("a frame before"), &pixels) > 40 {
+            moved += 1;
+            changed.push(frame);
+        }
+        sampled.push(pixels);
+    }
+    // A level handed over outright moved the map on one frame of the forty; the
+    // glide moves it on twelve, from the fifth to the seventeenth. The answer of
+    // an encode lags the ask, so the count is a share of what it could be, and the
+    // span says the rest: the map is still moving many frames after the notch.
+    assert!(
+        moved >= 3,
+        "one notch moves the map over many frames: {moved} frames of 40 changed, {changed:?}"
+    );
+    let span = changed
+        .last()
+        .zip(changed.first())
+        .map_or(0, |(last, first)| last - first);
+    assert!(
+        span >= 6,
+        "the map is still moving after the notch: its changes spanned {span} frames"
+    );
+    assert!(
+        samples(
+            sampled.first().expect("the frame it opened at"),
+            sampled.last().expect("the frame it settled on")
+        ) > 40,
+        "and the map it lands on is not the one it opened at"
     );
 }
 

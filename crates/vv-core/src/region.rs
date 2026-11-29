@@ -202,21 +202,29 @@ impl Scale {
     ///
     /// `alpha` of one lands on the target, and a factor that arrived within a
     /// thousandth of its target snaps to it, so an ease settles instead of
-    /// approaching for ever.
+    /// approaching for ever (see [`eased`]).
     #[must_use]
     pub fn eased(self, target: Self, alpha: f32) -> Self {
-        let one = |from: f32, to: f32| {
-            let moved = from + (to - from) * alpha;
-            if (to - moved).abs() < to.abs() * 0.001 {
-                to
-            } else {
-                moved
-            }
-        };
         Self {
-            x: one(self.x, target.x),
-            y: one(self.y, target.y),
+            x: eased(self.x, target.x, alpha),
+            y: eased(self.y, target.y, alpha),
         }
+    }
+}
+
+/// `from` eased `alpha` of the way toward `to`.
+///
+/// `alpha` of one lands on `to`, and a value that arrived within a thousandth of
+/// its target snaps to it, so an ease settles instead of approaching for ever.
+/// The picture's scale and a source's own zoom take the same share of the same
+/// law, so the two halves of a wheel notch glide alike.
+#[must_use]
+pub fn eased(from: f32, to: f32, alpha: f32) -> f32 {
+    let moved = from + (to - from) * alpha;
+    if (to - moved).abs() < to.abs() * 0.001 {
+        to
+    } else {
+        moved
     }
 }
 

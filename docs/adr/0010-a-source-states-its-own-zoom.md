@@ -38,8 +38,20 @@ rate of its own (`ALT_ZOOM_RATE`), because a map that laid itself out at the spe
 a picture zooms read as a stutter. The rate takes no Shift multiplier: `+` sits on
 Shift and `=` on most layouts, so a shifted ramp would run one direction twice as
 fast as the other and land on the picture's own speed, which is the speed this
-constant exists to stay under. `Ctrl` with the wheel steps it one discrete notch
-(`ALT_ZOOM_STEP`) instead.
+constant exists to stay under. `Ctrl` with the wheel names one notch
+(`ALT_ZOOM_STEP`) instead, and the level on screen eases to the one that notch
+names over the same frame constant as the picture's own scale (`EASE_TIME`): the
+notch writes `ViewState::alt_zoom_target` and `ViewState::ease_alt_zoom` walks
+`alt_zoom` to it, so a scroll glides the map through the levels between instead
+of landing the whole rearrangement in one frame. A notch that landed outright was
+the one place this zoom stepped where a picture's never does.
+
+A step that travels nowhere is not a refusal. The ease names the level the source
+paints already on a frame with an `alpha` of zero — a window off screen renders
+one with a `dt` of zero — and a source answers `false` for a level it holds; read
+as the refusal a broken source gives, that answer dropped the target and left the
+map on a level nobody asked for. Only a step the source refused outright drops
+the aim now.
 
 The diversion happens only where `ViewState::states_alt_zoom` is true. On a
 source that answers `None`, `Ctrl` with the zoom keys and `Ctrl` with the wheel
@@ -53,7 +65,14 @@ drag always keep the picture's own zoom.
 a number the view holds (`ViewState::alt_zoom`) and hands over, not a knob the
 source keeps alone: it goes back to 1.0 on every open, since a level measured for
 one map says nothing about the next picture, and it is clamped into the range the
-source states so a caller may measure it from anything.
+source states so a caller may measure it from anything. A wheel notch aims at a
+second number (`ViewState::alt_zoom_target`), because a notch is a target and not
+a level: the frames between it and the level on screen are the levels the map
+walks through. The step itself is `region::eased`, the law the picture's scale
+takes, so one wheel notch glides both halves of the same gesture alike. A held key
+hands its level over outright and writes the target beside it, so a hold leaves
+no ease behind the key, and a level that lands is a level the target already
+names.
 
 The view marks the plane stale when the answer is `true`, which is what a plane
 that *moved* does (see `ViewState::frame_window`). The plane itself does not
@@ -76,8 +95,8 @@ flight. The map then stood still for the whole hold and jumped once on the
 release, which is the one thing a continuous zoom cannot do. So the picture of an
 older level draws while it is the best the view has, and the ask that follows it
 brings the map to the level the key holds: a hold shows the map laying itself out
-again at the pace the source can, and a wheel notch — one step, answered before
-the next — looks the same as it did.
+again at the pace the source can, and a wheel notch shows the same glide over the
+frames between the level it held and the one it named.
 
 **The treemap's alternative zoom is the ceiling on its label sizes.**
 `TEXT_RANGE` is 0.5 to 4.0, and the scale multiplies `cap_for` and `leaf_label`'s
