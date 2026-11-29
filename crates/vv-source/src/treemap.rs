@@ -21,9 +21,12 @@
 //! never adds to the room another one took, and the depth still reads, because
 //! [`outline_for`] gives a containing group a heavier line than its children and
 //! a tile the finest line of the map.
-//! [`svg`] writes one layout as an SVG document, and [`crate::svg`] parses and
-//! paints it, so a label rides the host fonts through the path a `.svg` file
-//! takes, and a region paint pays only for the pixels the window shows.
+//! [`painted`] paints one layout: a tile is a fill, a rect's boundary is a
+//! stroke, and a label is the outlines of the host's sans-serif face, so a
+//! region paint pays only for the pixels the window shows.
+//! No document stands between the layout and the pixels: an SVG text, its XML
+//! parse and a rasterizer built for whole documents cost four megabytes and a
+//! round trip to draw sixteen hundred rectangles.
 //! A label takes the largest size its own rect leaves room for, under the caps
 //! of [`cap_for`] and over the floor of `FONT_MIN`, so a wide sector carries a
 //! header that a narrow group could not hold, and a small tile carries a word a
@@ -47,17 +50,17 @@
 
 use std::{
     collections::HashMap,
-    fmt::Write as _,
     path::Path,
     sync::{Arc, LazyLock, Mutex},
 };
 
 use crate::{
     DecodedImage,
+    dim::{ImgH, ImgW},
     draw::Color,
     region::{self, Crop},
     scene::{self, Paint, Primitive},
-    surface::{AltZoom, ChunkSource, Size, Surface, SurfaceError, VectorSurface, View},
+    surface::{AltZoom, ChunkSource, Size, Surface, SurfaceError, View},
 };
 
 /// The plane a treemap takes before a window names its own frame, in pixels.
@@ -852,110 +855,6 @@ impl Rand {
     }
 }
 
-/// The SVG document of one layout, `frame` units wide, at the label scale
-/// `labels`.
-///
-/// The document is what [`crate::svg`] parses, so a label rides the host fonts
-/// through the path a `.svg` file takes.
-/// The band of a group takes a darker shade of its fill, so the label reads
-/// against it without a second color table.
-#[must_use]
-pub fn svg(layout: &[Placed], frame: Size, labels: f32) -> String {
-    let mut text = String::with_capacity(layout.len() * 96 + 256);
-    let (w, h) = (frame.w, frame.h);
-    let _ = write!(
-        text,
-        r#"<svg xmlns="http://www.w3.org/2000/svg" width="{w}" height="{h}" viewBox="0 0 {w} {h}">"#
-    );
-    // The paper fills first, so the plane never holds the window color behind
-    // it, and a tile left empty shows paper and not a hole.
-    let _ = write!(
-        text,
-        r##"<rect x="0" y="0" width="{w}" height="{h}" fill="#{r:02x}{g:02x}{b:02x}"/>"##,
-        r = PAPER.r,
-        g = PAPER.g,
-        b = PAPER.b
-    );
-    // The fills, then the outlines over them, then the labels over those: an
-    // outline is drawn after every fill, because half of it lands on the
-    // neighbour's tile and that half is what makes two touching lines overlap
-    // instead of add up.
-    for placed in layout {
-        match placed.ink {
-            Ink::Leaf => {
-                let rect = placed.rect;
-                let (x, y, rw, rh) = (rect.min_x(), rect.min_y(), rect.width(), rect.height());
-                let fill = placed.fill;
-                let _ = write!(
-                    text,
-                    r##"<rect x="{x}" y="{y}" width="{rw}" height="{rh}" fill="#{r:02x}{g:02x}{b:02x}"/>"##,
-                    r = fill.r,
-                    g = fill.g,
-                    b = fill.b
-                );
-            }
-            Ink::Group { band, .. } => {
-                let dark = dim(placed.fill);
-                let (x, y, rw, rh) = (band.min_x(), band.min_y(), band.width(), band.height());
-                let _ = write!(
-                    text,
-                    r##"<rect x="{x}" y="{y}" width="{rw}" height="{rh}" fill="#{r:02x}{g:02x}{b:02x}"/>"##,
-                    r = dark.r,
-                    g = dark.g,
-                    b = dark.b
-                );
-            }
-            Ink::Bare => {}
-        }
-    }
-    for placed in layout {
-        let rect = placed.rect;
-        if rect.is_empty() {
-            continue;
-        }
-        let (x, y, rw, rh) = (rect.min_x(), rect.min_y(), rect.width(), rect.height());
-        let width = outline_for(placed);
-        let _ = write!(
-            text,
-            r##"<rect x="{x}" y="{y}" width="{rw}" height="{rh}" fill="none" stroke="#{r:02x}{g:02x}{b:02x}" stroke-width="{width}"/>"##,
-            r = PAPER.r,
-            g = PAPER.g,
-            b = PAPER.b
-        );
-    }
-    for placed in layout {
-        match placed.ink {
-            Ink::Leaf => {
-                if let Some((x, baseline, font)) = leaf_label(placed, labels) {
-                    let label = escape(&placed.node.label);
-                    let _ = write!(
-                        text,
-                        r##"<text x="{x}" y="{baseline}" font-family="sans-serif" font-size="{font}" fill="#{ir:02x}{ig:02x}{ib:02x}" text-anchor="middle">{label}</text>"##,
-                        ir = INK.r,
-                        ig = INK.g,
-                        ib = INK.b
-                    );
-                }
-            }
-            Ink::Group { band, font } => {
-                let label = escape(&placed.node.label);
-                let baseline = band.min_y() + band.height() / 2.0 + font * 0.35;
-                let _ = write!(
-                    text,
-                    r##"<text x="{x}" y="{baseline}" font-family="sans-serif" font-size="{font}" fill="#{ir:02x}{ig:02x}{ib:02x}">{label}</text>"##,
-                    x = band.min_x() + BAND_PAD,
-                    ir = INK.r,
-                    ig = INK.g,
-                    ib = INK.b
-                );
-            }
-            Ink::Bare => {}
-        }
-    }
-    text.push_str("</svg>");
-    text
-}
-
 /// Where the label of a leaf sits, and at what size, or `None` when the rect
 /// cannot hold its run.
 ///
@@ -989,19 +888,306 @@ fn dim(color: Color) -> Color {
     Color::new(ch(color.r), ch(color.g), ch(color.b), color.a)
 }
 
-/// `text` with the three characters XML reserves replaced by their escapes.
-fn escape(text: &str) -> String {
-    let mut out = String::with_capacity(text.len());
-    for character in text.chars() {
-        match character {
-            '&' => out.push_str("&amp;"),
-            '<' => out.push_str("&lt;"),
-            '>' => out.push_str("&gt;"),
-            other => out.push(other),
+/// Paint the part of `layout` that `region` covers, at `scale` device pixels per
+/// frame unit.
+///
+/// The map is painted from the layout itself, the way it is listed from it: a
+/// tile is a fill, a rect's boundary is a stroke, and a label is the outlines of
+/// the host's sans-serif face.
+/// A document and an XML parse stood here before, and a picture of sixteen
+/// hundred rectangles paid four megabytes of tree and a round trip through
+/// `<rect>` elements to land on the same pixels this function writes.
+fn painted(
+    layout: &[Placed],
+    region: Crop,
+    scale: f32,
+    labels: f32,
+) -> Result<DecodedImage, SurfaceError> {
+    let mut sheet = Sheet::new(region, scale)?;
+    sheet.pixmap.fill(rgba(PAPER));
+    // The fills, then the outlines over them, then the labels over those: an
+    // outline is drawn after every fill, because half of it lands on the
+    // neighbour's tile and that half is what makes two touching lines overlap
+    // instead of add up.
+    for placed in layout {
+        if !sheet.needs(placed.rect) {
+            continue;
+        }
+        let (rect, color) = match placed.ink {
+            Ink::Leaf => (placed.rect, placed.fill),
+            Ink::Group { band, .. } => (band, dim(placed.fill)),
+            Ink::Bare => continue,
+        };
+        sheet.fill(rect, color);
+    }
+    for placed in layout {
+        if placed.rect.is_empty() || !sheet.needs(placed.rect) {
+            continue;
+        }
+        let width = outline_for(placed);
+        sheet.outline(placed.rect, width);
+    }
+    for placed in layout {
+        let Some((anchor, baseline, size)) = label_at(placed, labels) else {
+            continue;
+        };
+        // A caption is sized from an *estimate* of its advance width, so a run of
+        // wide letters can hang past its own rect: the cull pads by the size the
+        // label draws at and not by the line it does not have.
+        if !sheet.reaches(placed.rect, size) {
+            continue;
+        }
+        sheet.label(&placed.node.label, anchor, baseline, size);
+    }
+    Ok(sheet.finish())
+}
+
+/// A pixmap, and the frame-to-pixel mapping of one paint.
+struct Sheet {
+    pixmap: tiny_skia::Pixmap,
+    /// Device pixels per frame unit, the fit to the texture side included.
+    scale: f32,
+    /// The frame corner that lands on the pixel origin.
+    origin: (f32, f32),
+}
+
+impl Sheet {
+    /// A pixmap for `region`, `scale` device pixels per frame unit.
+    ///
+    /// A region larger than the texture limit would ask for more pixels than an
+    /// upload takes, so the paint drops resolution instead of clipping and the
+    /// draw stretches it back over the region.
+    fn new(region: Crop, scale: f32) -> Result<Self, SurfaceError> {
+        let wanted = (region.width() * scale)
+            .max(region.height() * scale)
+            .max(1.0);
+        let limit = crate::MAX_TEXTURE_SIDE as f32;
+        let fit = if wanted > limit { limit / wanted } else { 1.0 };
+        let width = (region.width() * scale * fit).round().max(1.0) as u32;
+        let height = (region.height() * scale * fit).round().max(1.0) as u32;
+        let pixmap = tiny_skia::Pixmap::new(width, height)
+            .ok_or_else(|| SurfaceError::Render("the treemap found no pixmap".to_owned()))?;
+        Ok(Sheet {
+            pixmap,
+            scale: scale * fit,
+            origin: (region.min_x(), region.min_y()),
+        })
+    }
+
+    /// Whether `rect` reaches the pixels of this paint.
+    ///
+    /// The test pads the region by the heaviest line of the map, because an
+    /// outline straddles its rect: half of a top-level line lies outside the
+    /// rect it draws. A deep zoom of a patch therefore walks the layout and
+    /// draws a handful of it.
+    fn needs(&self, rect: Crop) -> bool {
+        self.reaches(rect, OUTLINE_TOP / 2.0)
+    }
+
+    /// Whether `rect`, grown by `slack` frame units on every side, reaches the
+    /// pixels of this paint.
+    fn reaches(&self, rect: Crop, slack: f32) -> bool {
+        let (width, height) = self.extent();
+        rect.max_x() > self.origin.0 - slack
+            && rect.min_x() < self.origin.0 + width + slack
+            && rect.max_y() > self.origin.1 - slack
+            && rect.min_y() < self.origin.1 + height + slack
+    }
+
+    /// The frame box this paint covers.
+    fn extent(&self) -> (f32, f32) {
+        (
+            self.pixmap.width() as f32 / self.scale,
+            self.pixmap.height() as f32 / self.scale,
+        )
+    }
+
+    /// `rect` in device pixels.
+    fn device(&self, rect: Crop) -> Option<tiny_skia::Rect> {
+        tiny_skia::Rect::from_xywh(
+            (rect.min_x() - self.origin.0) * self.scale,
+            (rect.min_y() - self.origin.1) * self.scale,
+            rect.width() * self.scale,
+            rect.height() * self.scale,
+        )
+    }
+
+    /// Fill `rect` with `color`.
+    fn fill(&mut self, rect: Crop, color: Color) {
+        let Some(device) = self.device(rect) else {
+            return;
+        };
+        self.pixmap.fill_rect(
+            device,
+            &paint_of(color),
+            tiny_skia::Transform::identity(),
+            None,
+        );
+    }
+
+    /// Stroke `rect`'s own boundary, `width` frame units wide.
+    fn outline(&mut self, rect: Crop, width: f32) {
+        let Some(device) = self.device(rect) else {
+            return;
+        };
+        let path = tiny_skia::PathBuilder::from_rect(device);
+        self.pixmap.stroke_path(
+            &path,
+            &paint_of(PAPER),
+            &tiny_skia::Stroke {
+                width: width * self.scale,
+                ..tiny_skia::Stroke::default()
+            },
+            tiny_skia::Transform::identity(),
+            None,
+        );
+    }
+
+    /// Fill the glyphs of `label`, from `anchor` on `baseline`, at `size`.
+    fn label(&mut self, label: &str, anchor: Anchor, baseline: f32, size: f32) {
+        if !(size.is_finite() && size > 0.0) {
+            return;
+        }
+        let Some(advances) = label_run_of(label) else {
+            return;
+        };
+        let mut x = pen_start(anchor, &advances, size);
+        for &(id, advance) in advances.iter() {
+            if let Some(path) = glyph_path(id) {
+                // The outline is the face's at one em and y-up, so the size
+                // scales it and the flip lands it on the page.
+                let at = tiny_skia::Transform::from_row(
+                    size * self.scale,
+                    0.0,
+                    0.0,
+                    -size * self.scale,
+                    (x - self.origin.0) * self.scale,
+                    (baseline - self.origin.1) * self.scale,
+                );
+                self.pixmap.fill_path(
+                    &path,
+                    &paint_of(INK),
+                    tiny_skia::FillRule::Winding,
+                    at,
+                    None,
+                );
+            }
+            x += advance * size;
         }
     }
-    out
+
+    /// The pixels of this paint.
+    fn finish(self) -> DecodedImage {
+        let (width, height) = (self.pixmap.width(), self.pixmap.height());
+        // Every paint of a map is opaque, so the premultiplied buffer the
+        // rasterizer writes is the straight-alpha one the viewer uploads.
+        DecodedImage::from_exact(ImgW::new(width), ImgH::new(height), self.pixmap.take())
+    }
 }
+
+/// `color` as the rasterizer's paint.
+fn paint_of(color: Color) -> tiny_skia::Paint<'static> {
+    // The pixmap is handed up as straight alpha (see [`Sheet::finish`]), which is
+    // true only while every paint of a map is opaque: the paper, the ink and the
+    // shades of [`shade`] all are, and a translucent one would darken the plane
+    // silently instead of reading as a see-through color.
+    debug_assert_eq!(color.a, 255, "a treemap paints opaque colors only");
+    tiny_skia::Paint {
+        shader: tiny_skia::Shader::SolidColor(rgba(color)),
+        anti_alias: true,
+        ..tiny_skia::Paint::default()
+    }
+}
+
+/// `color` as the rasterizer's own color type.
+fn rgba(color: Color) -> tiny_skia::Color {
+    tiny_skia::Color::from_rgba8(color.r, color.g, color.b, color.a)
+}
+
+/// The outline of one glyph at one em, in the y-up space the face writes.
+///
+/// One entry per glyph id, because [`crate::svg::sans_serif_face`] hands out one
+/// face for the process: an outline is a pure function of an id under that face,
+/// and a size scales it when it is painted, so a tile's caption and a sector's
+/// header share the entry. Resolving one walks the face's own glyph table, which
+/// is worth a memo when a map draws four thousand glyphs of some hundred
+/// letters.
+fn glyph_path(id: u32) -> Option<Arc<tiny_skia::Path>> {
+    // A memo of a pure function: a poisoned lock answers the table it holds,
+    // because the entry it lost is one a later call resolves again.
+    let cache = GLYPHS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    if let Some(entry) = cache.get(&id) {
+        return entry.clone();
+    }
+    // The first paint of a map misses a hundred ids, and resolving one parses the
+    // face and walks its glyph table, so the lock is dropped for it: two workers
+    // that miss the same id resolve it twice and keep the same answer, which is
+    // cheaper than a patch waiting on the other worker's hundred.
+    drop(cache);
+    let outline = resolved(id);
+    GLYPHS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .entry(id)
+        .or_insert(outline)
+        .clone()
+}
+
+/// The outline of glyph `id` at one em, resolved from the label face.
+fn resolved(id: u32) -> Option<Arc<tiny_skia::Path>> {
+    use skrifa::{
+        FontRef, MetadataProvider as _,
+        instance::{LocationRef, Size},
+        outline::DrawSettings,
+    };
+    crate::svg::sans_serif_face().and_then(|(bytes, face)| {
+        let font = FontRef::from_index(&bytes, face).ok()?;
+        let glyph = font.outline_glyphs().get(skrifa::GlyphId::new(id))?;
+        let mut pen = Pen(tiny_skia::PathBuilder::new());
+        glyph
+            .draw(
+                DrawSettings::unhinted(Size::new(1.0), LocationRef::default()),
+                &mut pen,
+            )
+            .ok()?;
+        Some(Arc::new(pen.0.finish()?))
+    })
+}
+
+/// The pen of one glyph: skrifa's outline commands into a tiny-skia path.
+struct Pen(tiny_skia::PathBuilder);
+
+impl skrifa::outline::OutlinePen for Pen {
+    fn move_to(&mut self, x: f32, y: f32) {
+        self.0.move_to(x, y);
+    }
+
+    fn line_to(&mut self, x: f32, y: f32) {
+        self.0.line_to(x, y);
+    }
+
+    fn quad_to(&mut self, cx: f32, cy: f32, x: f32, y: f32) {
+        self.0.quad_to(cx, cy, x, y);
+    }
+
+    fn curve_to(&mut self, cx0: f32, cy0: f32, cx1: f32, cy1: f32, x: f32, y: f32) {
+        self.0.cubic_to(cx0, cy0, cx1, cy1, x, y);
+    }
+
+    fn close(&mut self) {
+        self.0.close();
+    }
+}
+
+/// The outline of each glyph of the label face, keyed by glyph id.
+///
+/// A process-wide table because no owner can pass it down: [`painted`] paints
+/// whatever layout a caller hands it, and an outline is a pure function of a
+/// glyph id under the one face [`crate::svg::sans_serif_face`] hands out.
+static GLYPHS: LazyLock<Mutex<HashMap<u32, Option<Arc<tiny_skia::Path>>>>> =
+    LazyLock::new(|| Mutex::new(HashMap::new()));
 
 /// A treemap: one plane that takes the shape of the window that shows it.
 #[derive(Debug)]
@@ -1010,8 +1196,10 @@ pub struct TreemapSurface {
     canvas: Mutex<Canvas>,
 }
 
-/// The frame a treemap paints, the label scale it paints it at, and the parsed
-/// tree of that frame.
+/// The frame a treemap paints and the label scale it paints it at.
+///
+/// The plane is the window's shape, so nothing here is a size the source chose:
+/// a resize rewrites the frame and the whole picture is laid out again.
 #[derive(Debug)]
 struct Canvas {
     /// The plane size the view frames, which follows the window.
@@ -1019,18 +1207,13 @@ struct Canvas {
     /// The scale of every label of the map, which is the map's alternative zoom
     /// (see [`Surface::alt_zoom`]) and 1.0 until the view hands over another.
     labels: f32,
-    /// The painted tree of `frame` at `labels`, built by the first paint that
-    /// needs it.
-    ///
-    /// The frame rides beside it, so a resize frame only records a size and the
-    /// settled repaint pays for the parse and the rasterize.
-    painted: Option<(Size, f32, VectorSurface)>,
     /// The primitives of `frame` at `labels`, built by the first draw that asks
     /// for them.
     ///
     /// The list holds no scale and no region, so it survives every zoom and pan
     /// of the same frame and only a resize or a step of the label scale rebuilds
-    /// it.
+    /// it. No layout is kept beside it: a layout borrows the tree it draws and
+    /// costs a tenth of the paint that reads it.
     scene: Option<(Size, f32, Arc<[Primitive]>)>,
 }
 
@@ -1056,7 +1239,6 @@ impl TreemapSurface {
             canvas: Mutex::new(Canvas {
                 frame: Self::frame_for(DEFAULT_FRAME),
                 labels: 1.0,
-                painted: None,
                 scene: None,
             }),
         }
@@ -1085,46 +1267,32 @@ impl TreemapSurface {
         }
     }
 
-    /// Run `read` against the surface of the current frame, laying the tree out
-    /// and parsing it when the frame or the label scale moved.
+    /// Paint `view` of the map: the rect of the plane it names, at the pixels
+    /// per unit it names.
     ///
     /// The paint is the expensive half, so it happens on the caller's worker and
     /// never at [`Surface::bounds`]: a resize frame only records the new frame.
-    fn with_surface<T>(
-        &self,
-        read: impl FnOnce(&VectorSurface) -> Result<T, SurfaceError>,
-    ) -> Result<T, SurfaceError> {
-        let mut canvas = self.canvas.lock().map_err(|_| locked())?;
-        let stale = canvas.painted.as_ref().is_none_or(|(frame, labels, _)| {
-            *frame != canvas.frame || !same_scale(*labels, canvas.labels)
-        });
-        if stale {
-            let placed = laid_out(&self.tree, canvas.frame, canvas.labels);
-            let document = svg(&placed, canvas.frame, canvas.labels);
-            let vector = crate::svg::from_str(&document)?;
-            canvas.painted = Some((
-                canvas.frame,
-                canvas.labels,
-                VectorSurface::from_vector(vector),
-            ));
-        }
-        match canvas.painted.as_ref() {
-            Some((_, _, surface)) => read(surface),
-            None => Err(SurfaceError::Render("the treemap painted no layout".into())),
-        }
+    /// The layout is laid out here rather than kept, because a layout is a tenth
+    /// of a millisecond of the paint it feeds and it borrows the tree it draws.
+    fn paint(&self, view: View) -> Result<DecodedImage, SurfaceError> {
+        let (frame, labels) = {
+            let canvas = self.canvas.lock().map_err(|_| locked())?;
+            (canvas.frame, canvas.labels)
+        };
+        let placed = laid_out(&self.tree, frame, labels);
+        let region = view.region.unwrap_or(frame.whole());
+        painted(&placed, region, view.scale, labels)
     }
 }
 
 /// The primitives of one layout, `frame` units wide, at the label scale
 /// `labels`.
 ///
-/// This is what [`svg`] writes as a document and [`crate::svg`] then parses: the
-/// paper, one rect per tile, the darker band of a group, one outline per rect,
-/// and one glyph run per label.
-/// The rects are answered directly, so the document round trip survives only for
-/// the labels, which ride the host fonts through it until the glyph path lands.
-/// The three passes are the document's own, and the outlines are second because
-/// half of each lands on the neighbour's tile (see [`outline`]).
+/// This is the list the window draws, and the same three passes [`painted`]
+/// writes as pixels: the paper, one rect per tile, the darker band of a group,
+/// one outline per rect, and one glyph run per label.
+/// The outlines are second because half of each lands on the neighbour's tile
+/// (see [`outline`]).
 fn primitives(layout: &[Placed], frame: Size, labels: f32) -> Vec<Primitive> {
     let mut out = Vec::with_capacity(layout.len() * 3 + 1);
     // The paper fills first, so the plane never holds the window color behind
@@ -1156,33 +1324,38 @@ fn primitives(layout: &[Placed], frame: Size, labels: f32) -> Vec<Primitive> {
         }
     }
     for placed in layout {
-        match placed.ink {
-            Ink::Leaf => {
-                if let Some((center, baseline, font)) = leaf_label(placed, labels)
-                    && let Some(run) =
-                        label_run(&placed.node.label, Anchor::Center(center), baseline, font)
-                {
-                    out.push(run);
-                }
-            }
-            Ink::Group { band, font } => {
-                let baseline = band.min_y() + band.height() / 2.0 + font * 0.35;
-                // The header starts at the band's pad, which is the x the
-                // document writes for it: the estimate decides the size of a
-                // label and never where it sits.
-                if let Some(run) = label_run(
-                    &placed.node.label,
-                    Anchor::Left(band.min_x() + BAND_PAD),
-                    baseline,
-                    font,
-                ) {
-                    out.push(run);
-                }
-            }
-            Ink::Bare => {}
+        let Some((anchor, baseline, size)) = label_at(placed, labels) else {
+            continue;
+        };
+        if let Some(run) = label_run(&placed.node.label, anchor, baseline, size) {
+            out.push(run);
         }
     }
     out
+}
+
+/// What a placed rect writes: the anchor its pen starts from, the baseline it
+/// sits on, and the size of its label.
+///
+/// One placement per label, read by both painters: the list of primitives the
+/// window draws and the pixels a cell or a settled plane gets. A header's pen
+/// starts at its band's pad and a caption centers on its rect's middle, because
+/// the estimate decides a label's *size* and never where a word starts — two
+/// painters that measured the same word for its position put a header nine to
+/// twelve units off the other one.
+fn label_at(placed: &Placed, labels: f32) -> Option<(Anchor, f32, f32)> {
+    match placed.ink {
+        Ink::Leaf => {
+            let (center, baseline, font) = leaf_label(placed, labels)?;
+            Some((Anchor::Center(center), baseline, font))
+        }
+        Ink::Group { band, font } => Some((
+            Anchor::Left(band.min_x() + BAND_PAD),
+            band.min_y() + band.height() / 2.0 + font * 0.35,
+            font,
+        )),
+        Ink::Bare => None,
+    }
 }
 
 /// The outline of one placed rect, in the paper color, or `None` for a rect
@@ -1203,9 +1376,9 @@ fn outline(placed: &Placed) -> Option<Primitive> {
         fill: None,
         fill_rule: scene::FillRule::NonZero,
         stroke: Some(scene::Stroke {
-            // A square corner and a butt cap, which is what the document's own
-            // stroke is: a rounded join would round the outer corner of a level
-            // by half its line, and the two painters would disagree there.
+            // A square corner and a butt cap, which is what the raster half
+            // strokes too: a rounded join would round the outer corner of a
+            // level by half its line, and the two painters would disagree there.
             style: kurbo::Stroke::new(f64::from(width))
                 .with_join(kurbo::Join::Miter)
                 .with_caps(kurbo::Cap::Butt),
@@ -1217,12 +1390,12 @@ fn outline(placed: &Placed) -> Option<Primitive> {
 /// Where a run of a label sits: where its pen starts, or the middle of its
 /// advance width.
 ///
-/// The two are what `text-anchor` `start` and `middle` mean, and neither is the
-/// ink: a glyph's first pixel sits right of its pen by its left side bearing.
-/// [`svg`] writes the same two placements, and the document is what the raster
-/// path paints, so the list a frame draws instead of it must place its labels
-/// the same way, or every header jumps when the list arrives and the raster
-/// goes.
+/// The two are what a text renderer calls a run's start and its middle, and
+/// neither is the ink: a glyph's first pixel sits right of its pen by its left
+/// side bearing.
+/// Both painters of this module read one placement per label ([`label_at`]), so
+/// a header never rests at one x and jumps to another when the list takes the
+/// window over from the raster plane.
 #[derive(Clone, Copy)]
 enum Anchor {
     /// The pen starts here.
@@ -1273,10 +1446,22 @@ fn place_run(
     baseline: f32,
 ) -> Option<Vec<scene::PlacedGlyph>> {
     let advances = run_of(label, font, face)?;
-    let mut x = match anchor {
+    let mut x = pen_start(anchor, &advances, size);
+    let mut out = Vec::with_capacity(advances.len());
+    for &(id, advance) in advances.iter() {
+        out.push(scene::PlacedGlyph { id, x, y: baseline });
+        x += advance * size;
+    }
+    Some(out)
+}
+
+/// Where the pen of a run starts, for an anchor and a measured run.
+///
+/// An advance is a fraction of the label size and nothing else, so one run
+/// measured at one unit serves every size a frame gives it.
+fn pen_start(anchor: Anchor, advances: &[(u32, f32)], size: f32) -> f32 {
+    match anchor {
         Anchor::Left(left) => left,
-        // An advance is a fraction of the label size and nothing else, so one
-        // run measured at one unit serves every size a frame gives it.
         Anchor::Center(center) => {
             let width: f32 = advances
                 .iter()
@@ -1284,13 +1469,13 @@ fn place_run(
                 .sum::<f32>();
             center - width / 2.0
         }
-    };
-    let mut out = Vec::with_capacity(advances.len());
-    for &(id, advance) in advances.iter() {
-        out.push(scene::PlacedGlyph { id, x, y: baseline });
-        x += advance * size;
     }
-    Some(out)
+}
+
+/// The measured run of `label`, from the face this process resolved.
+fn label_run_of(label: &str) -> Option<Run> {
+    let (font, face) = crate::svg::sans_serif_face()?;
+    run_of(label, &font, face)
 }
 
 /// The glyph ids of `label` and their advances at one unit of size, or `None`
@@ -1378,9 +1563,15 @@ impl Surface for TreemapSurface {
     }
 
     fn render(&self, view: View) -> Result<DecodedImage, SurfaceError> {
+        if view.plane != 0 {
+            return Err(SurfaceError::Plane(view.plane));
+        }
+        if !(view.scale.is_finite() && view.scale > 0.0) {
+            return Err(SurfaceError::Scale(view.scale));
+        }
         // The layout anchors a region, so a patch paints only the rect the
         // window shows, at the scale it shows it.
-        self.with_surface(|surface| surface.render(view))
+        self.paint(view)
     }
 
     fn display(&self, plane: usize) -> Result<Option<Arc<[Primitive]>>, SurfaceError> {
@@ -2280,30 +2471,27 @@ mod tests {
         );
     }
 
-    /// A label of a group starts where the document writes it, and a tile's
-    /// caption centers where the document centers it.
+    /// A header's pen starts at its band's pad and a caption centers on its
+    /// rect's middle, and the list places its glyphs from the same anchor.
     ///
-    /// The first frames of a launch paint the raster plane, and that plane is
-    /// the SVG document [`svg`] writes; the frame the list arrives paints the
-    /// glyphs instead. A header the list centered on the *estimate* of its width
-    /// landed nine to twelve pixels right of the document's own x on the sample
-    /// map, so every group name jumped the moment the list took the window over.
-    /// Both painters read one placement per label — a header's pen at the band's
-    /// pad, a caption's middle at the rect's middle, and one baseline — and this
-    /// walks the two of them against it.
+    /// The first frames of a launch paint the raster plane and the frame the
+    /// list arrives paints the glyphs instead, so a placement the two painters
+    /// derived apart showed as a jump: a header the list centered on the
+    /// *estimate* of its width landed nine to twelve units right of the raster's
+    /// own x. Both now read one placement per label (`label_at`), and this walks
+    /// the list and the layout against the two anchors the map means.
     #[test]
-    fn a_label_reads_where_the_document_writes_it() {
+    fn a_header_starts_at_its_band_and_a_caption_centers_on_its_rect() {
         let Some((font, face)) = crate::svg::sans_serif_face() else {
             // A host with no fonts draws no label, so there is no placement to
-            // compare: the document still carries the text, and the list is the
-            // map without its labels.
+            // read: the map is its rectangles there.
             return;
         };
         let tree = sample_tree();
         let placed = layout(&tree, frame(), OPEN);
-        // What both painters place, in the order `primitives` walks the layout:
-        // the label, whether it centers, the x it is anchored at, and the
-        // baseline it sits on.
+        // What the map means by each label, in the order `primitives` walks the
+        // layout: the label, whether it centers, the x its pen or its middle
+        // names, and the baseline it sits on.
         let wanted: Vec<(&str, bool, f32, f32)> = placed
             .iter()
             .filter_map(|node| match node.ink {
@@ -2334,69 +2522,31 @@ mod tests {
             .filter(|primitive| matches!(primitive, Primitive::Glyphs { .. }))
             .collect();
         assert_eq!(wanted.len(), runs.len(), "one run per labelled node");
-        let document = svg(&placed, DEFAULT_FRAME, OPEN);
-        // The attributes of each text element, never its label: a label is what
-        // follows the first `>`, and a word of it could read like an attribute.
-        let written: Vec<(bool, f32, f32)> = document
-            .split("<text ")
-            .skip(1)
-            .map(|element| {
-                let attrs = element
-                    .split('>')
-                    .next()
-                    .expect("an element has attributes");
-                let number = |name: &str| -> f32 {
-                    attrs
-                        .split(&format!("{name}=\""))
-                        .nth(1)
-                        .and_then(|rest| rest.split('"').next())
-                        .and_then(|value| value.parse().ok())
-                        .expect("a text element names its x and its y")
-                };
-                (
-                    attrs.contains(r#"text-anchor="middle""#),
-                    number("x"),
-                    number("y"),
-                )
-            })
-            .collect();
-        assert_eq!(wanted.len(), written.len(), "one text per labelled node");
         let mut headers = 0;
         let mut captions = 0;
-        for index in 0..wanted.len() {
-            let (label, caption, anchor, baseline) = wanted[index];
-            let (centered, x, y) = written[index];
+        for (index, (label, caption, anchor, baseline)) in wanted.iter().enumerate() {
             let Primitive::Glyphs { run, .. } = runs[index] else {
                 continue;
             };
-            assert_eq!(
-                caption, centered,
-                "{label} is anchored the same way by both painters"
-            );
-            // The document writes an `f32` and this reads it back, so a
-            // thousandth of a pixel is the sum's own rounding and nothing else.
+            let first = run.glyphs.first().expect("a run carries a glyph");
             assert!(
-                (x - anchor).abs() < 1e-3,
-                "the document anchors {label} at {x}, and the map places it at {anchor}"
+                (first.y - baseline).abs() < 1e-3,
+                "{label} sits on {baseline}, and the list sets it on {}",
+                first.y
             );
-            assert!(
-                (y - baseline).abs() < 1e-3,
-                "the document sets {label} on {y}, and the map sets it on {baseline}"
-            );
-            let first = run.glyphs.first().expect("a run carries a glyph").x;
-            let placed_at = if caption {
+            let placed_at = if *caption {
                 captions += 1;
-                // A caption is compared by the middle of its advance width,
-                // which is the point its anchor names.
+                // A caption is read by the middle of its advance width, which is
+                // the point its anchor names.
                 let advances = run_of(label, &font, face).expect("a measured run");
                 let width: f32 = advances
                     .iter()
                     .map(|&(_, advance)| advance * run.size)
                     .sum();
-                first + width / 2.0
+                first.x + width / 2.0
             } else {
                 headers += 1;
-                first
+                first.x
             };
             assert!(
                 (placed_at - anchor).abs() < 1e-3,
@@ -2467,28 +2617,152 @@ mod tests {
         assert_eq!(image.width().raw(), (DEFAULT_FRAME.w * 0.4) as u32);
     }
 
-    #[test]
-    fn the_document_names_the_paper_and_a_group_label() {
-        let tree = sample_tree();
-        let placed = layout(&tree, frame(), OPEN);
-        let document = svg(&placed, DEFAULT_FRAME, OPEN);
-        assert!(document.starts_with("<svg "));
-        assert!(document.ends_with("</svg>"));
-        assert!(document.contains(&format!("#{:02x}{:02x}{:02x}", PAPER.r, PAPER.g, PAPER.b)));
-        assert!(document.contains("Technology"));
-        assert!(document.contains("<text "));
+    /// The pixel at (`x`, `y`) of a painted plane.
+    fn pixel(image: &DecodedImage, x: u32, y: u32) -> [u8; 3] {
+        let at = ((y * image.width().raw() + x) * 4) as usize;
+        let data = image.as_rgba();
+        [data[at], data[at + 1], data[at + 2]]
     }
 
+    /// How many pixels of `image` carry `color`.
+    fn count_of(image: &DecodedImage, color: Color) -> usize {
+        image
+            .as_rgba()
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .filter(|px| px[0] == color.r && px[1] == color.g && px[2] == color.b)
+            .count()
+    }
+
+    /// The plane carries the paper under its lines, the fills of its tiles, and
+    /// the ink of its labels.
+    ///
+    /// A document and a rasterizer stood here: the map writes its three passes
+    /// into a pixmap, so a level of the alternative zoom costs a megabyte and no
+    /// XML tree.
     #[test]
-    fn a_label_with_xml_characters_is_escaped() {
-        let tree = Node::group(
-            "Oil & <Gas>",
-            vec![Node::leaf("a&b", 1.0), Node::leaf("c<d", 1.0)],
+    fn the_painted_plane_carries_the_paper_the_tiles_and_the_ink() {
+        let tree = sample_tree();
+        let placed = layout(&tree, frame(), OPEN);
+        let image = painted(&placed, DEFAULT_FRAME.whole(), 1.0, OPEN).expect("a plane");
+        assert_eq!(
+            (image.width().raw(), image.height().raw()),
+            (DEFAULT_FRAME.w as u32, DEFAULT_FRAME.h as u32)
         );
-        let document = svg(&layout(&tree, frame(), OPEN), DEFAULT_FRAME, OPEN);
-        assert!(document.contains("a&amp;b"));
-        assert!(document.contains("c&lt;d"));
-        assert!(!document.contains("a&b"));
+        // Every rect's boundary is a paper line, and a map of this many tiles
+        // draws thousands of them.
+        assert!(
+            count_of(&image, PAPER) > 10_000,
+            "the map paints its lines: {}",
+            count_of(&image, PAPER)
+        );
+        // A label is ink, and the sample map carries hundreds of them. The
+        // sandbox resolves no system font, so a host with no face draws no label
+        // and its ink is read only where one resolves.
+        if crate::svg::sans_serif_face().is_some() {
+            assert!(
+                count_of(&image, INK) > 2_000,
+                "the map paints its labels: {}",
+                count_of(&image, INK)
+            );
+        }
+        // A tile's own corner carries its fill: its outline straddles it and its
+        // caption centers on it, so two units in is the tile and nothing else.
+        // The tile is one of the map's own captions-less ones, so no glyph can
+        // land on the pixel being read.
+        let leaf = placed
+            .iter()
+            .filter(|placed| {
+                matches!(placed.ink, Ink::Leaf)
+                    && placed.rect.width() > 6.0
+                    && placed.rect.height() > 6.0
+                    && leaf_label(placed, OPEN).is_none()
+            })
+            .max_by(|a, b| {
+                (a.rect.width() * a.rect.height()).total_cmp(&(b.rect.width() * b.rect.height()))
+            })
+            .expect("a map of this many tiles carries one too small for a caption");
+        let (x, y) = (
+            (leaf.rect.min_x() + 2.0) as u32,
+            (leaf.rect.min_y() + 2.0) as u32,
+        );
+        assert_eq!(
+            pixel(&image, x, y),
+            [leaf.fill.r, leaf.fill.g, leaf.fill.b],
+            "a tile's own corner is its fill"
+        );
+    }
+
+    /// A patch paints the rect it is asked for, and paints it exactly the way
+    /// the whole plane paints that same rect.
+    ///
+    /// The layout is the region's anchor, so a window that shows a corner of the
+    /// map pays for that corner and never for the plane it lies on.
+    #[test]
+    fn a_patch_paints_the_region_it_is_asked_for() {
+        let tree = sample_tree();
+        let placed = layout(&tree, frame(), OPEN);
+        let whole = painted(&placed, DEFAULT_FRAME.whole(), 2.0, OPEN).expect("a plane");
+        let wanted = region::crop(100.0, 80.0, 200.0, 120.0);
+        let patch = painted(&placed, wanted, 2.0, OPEN).expect("a patch");
+        assert_eq!(
+            (patch.width().raw(), patch.height().raw()),
+            (400, 240),
+            "the patch covers the rect it was asked for, at the scale it names"
+        );
+        // The box's own corner in the whole plane: 100 and 80 frame units at two
+        // pixels a unit.
+        let (left, top) = (200, 160);
+        let mut worst = 0u8;
+        let mut differing = 0usize;
+        for row in 0..240u32 {
+            for column in 0..400u32 {
+                let theirs = pixel(&whole, left + column, top + row);
+                let ours = pixel(&patch, column, row);
+                let mut differs = false;
+                for channel in 0..3 {
+                    let gap = theirs[channel].abs_diff(ours[channel]);
+                    worst = worst.max(gap);
+                    differs |= gap > 0;
+                }
+                differing += usize::from(differs);
+            }
+        }
+        // Two paints of one box can only part where a rasterizer rounds a
+        // coordinate differently: the boxes are 96,000 pixels and a level's
+        // edges land on a fraction of one, so a handful of them may differ by a
+        // shade and none by a color.
+        assert!(worst <= 16, "the patch and the plane differ by {worst}");
+        assert!(
+            differing * 1_000 <= 400 * 240,
+            "{differing} pixels of {} differ",
+            400 * 240
+        );
+    }
+
+    /// One outline serves every label and every size that names its glyph.
+    ///
+    /// Resolving one walks the face's glyph table, and a map draws four thousand
+    /// glyphs of some hundred letters, so the outline is kept at one em and the
+    /// paint scales it.
+    #[test]
+    fn a_glyph_outline_is_resolved_once() {
+        let Some(advances) = label_run_of("VERSATILE") else {
+            // A host with no fonts resolves no face, and then it outlines no
+            // glyph either.
+            return;
+        };
+        let id = advances[0].0;
+        let first = glyph_path(id).expect("the face carries its own letter");
+        let again = glyph_path(id).expect("the entry stays");
+        assert!(Arc::ptr_eq(&first, &again), "the outline is resolved once");
+        // The entry is the glyph at one em, so a caption and a header share it.
+        let bounds = first.bounds();
+        assert!(
+            (0.1..=1.0).contains(&bounds.width()),
+            "the outline is one em wide: {bounds:?}"
+        );
     }
 
     #[test]

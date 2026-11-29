@@ -52,7 +52,8 @@ resvg = { version = "0.50.0", default-features = false, features = [
   "svgz",
   "text",
 ] }
-# The rasterizer under resvg: the code paints a usvg tree into a Pixmap.
+# The rasterizer of the two vector painters: resvg walks a usvg tree into a
+# Pixmap, and `treemap::painted` writes a laid-out map into one directly.
 tiny-skia = { version = "0.12.0", default-features = false, features = ["std"] }
 # Gzip for a `.svgz` head. The code decompresses itself, so a gzip bomb hits
 # a size cap instead of the allocator.
