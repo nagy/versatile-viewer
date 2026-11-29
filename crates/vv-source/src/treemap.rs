@@ -14,8 +14,13 @@
 //! [`layout_frame`]'s grid and stretches the rects onto the plane, because a
 //! squarified layout is discontinuous in the shape it fills and a window dragged
 //! a pixel at a time would otherwise choose new rows on every pixel.
-//! The gutters are not drawn: every rect deflates before it lays its children
-//! out, so [`PAPER`] shows through the gaps and the border.
+//! No gutter is laid out. The rects tile the frame edge to edge, and each level
+//! paints its own outline over the lines it lands on: an outline straddles its
+//! line, half on each side, so the outlines of two neighbours cover the same
+//! pixels and the line shows the thicker of the two. A nesting level therefore
+//! never adds to the room another one took, and the depth still reads, because
+//! [`outline_for`] gives a containing group a heavier line than its children and
+//! a tile the finest line of the map.
 //! [`svg`] writes one layout as an SVG document, and [`crate::svg`] parses and
 //! paints it, so a label rides the host fonts through the path a `.svg` file
 //! takes, and a region paint pays only for the pixels the window shows.
@@ -52,12 +57,12 @@ const DEFAULT_FRAME: Size = Size {
     h: 800.0,
 };
 
-/// The gutter between two top-level groups, in frame pixels.
-const GUTTER_TOP: f32 = 5.0;
-/// The gutter between two inner groups, in frame pixels.
-const GUTTER_MID: f32 = 3.0;
-/// The gutter between two leaves, in frame pixels.
-const GUTTER_LEAF: f32 = 1.4;
+/// The line a top-level group draws around itself, in frame pixels.
+const OUTLINE_TOP: f32 = 5.0;
+/// The line an inner group draws around itself, in frame pixels.
+const OUTLINE_MID: f32 = 3.0;
+/// The line a leaf draws around itself, in frame pixels.
+const OUTLINE_LEAF: f32 = 1.4;
 
 /// The largest label size of a top-level group, in frame pixels.
 const FONT_TOP: f32 = 22.0;
@@ -97,7 +102,7 @@ const ADVANCE_LOWER: f32 = 0.50;
 /// The ink a run keeps beyond its advances, per unit of label size.
 const TRACKING: f32 = 0.4;
 
-/// The background, which shows through every gutter.
+/// The background: the fill of the plane, and the color of every outline.
 const PAPER: Color = Color::new(16, 16, 18, 255);
 /// The label color, which reads against every fill.
 const INK: Color = Color::new(240, 240, 240, 255);
@@ -285,7 +290,8 @@ pub enum Ink {
 /// One rect of a laid-out tree.
 #[derive(Debug, Clone, Copy)]
 pub struct Placed<'a> {
-    /// The rect the node takes, in frame units, its gutter already cut out.
+    /// The rect the node takes, in frame units, which is what its outline
+    /// straddles.
     pub rect: Crop,
     /// The node the rect shows.
     pub node: &'a Node,
@@ -341,7 +347,8 @@ fn layout_frame(frame: Size) -> Size {
         }
         let step = (side / 32.0).log2().round().exp2().max(1.0);
         // A cell is the floor and not a unit: a side shorter than half a step
-        // would round to a one-unit frame, which the gutters erase whole.
+        // would round to a one-unit frame, where a rectangle holds no label at
+        // all and its neighbors' outlines are wider than it is.
         ((side / step).round() * step).max(step)
     };
     Size {
@@ -374,29 +381,28 @@ fn stretched(mut placed: Placed<'_>, sx: f32, sy: f32) -> Placed<'_> {
     placed
 }
 
-/// Lay `root` out over `frame`, gutters and label bands included.
+/// Lay `root` out over `frame`, label bands included.
 ///
-/// The frame edge carries half a top gutter, so the map's own border is the gap
-/// between two groups and the window edge needs no second line.
+/// The rects tile the frame edge to edge: no level insets the rect it hands to
+/// its children, so the space between two tiles is the outline painted on it
+/// and never a gutter taken out of the layout (see the module docstring).
 /// A group sorts its children by weight before they lay out, so the layout
 /// never depends on the order of the tree.
 #[must_use]
 pub fn layout(root: &Node, frame: Crop) -> Vec<Placed<'_>> {
     let mut out = Vec::new();
-    let inner = deflate(frame, GUTTER_TOP / 2.0);
     if root.is_leaf() {
-        place(root, inner, 0, HUES[0], &mut out);
+        place(root, frame, 0, HUES[0], &mut out);
         return out;
     }
     let mut kids: Vec<&Node> = root.children.iter().collect();
     kids.sort_by(|a, b| b.weight.total_cmp(&a.weight));
-    let rects = squarify(&weights(&kids), inner);
+    let rects = squarify(&weights(&kids), frame);
     for (index, (kid, rect)) in kids.iter().zip(rects).enumerate() {
-        let inset = deflate(rect, GUTTER_TOP / 2.0);
-        if inset.is_empty() {
+        if rect.is_empty() {
             continue;
         }
-        place(kid, inset, 0, HUES[index % HUES.len()], &mut out);
+        place(kid, rect, 0, HUES[index % HUES.len()], &mut out);
     }
     out
 }
@@ -437,13 +443,11 @@ fn place<'a>(node: &'a Node, rect: Crop, depth: u8, hue: f32, out: &mut Vec<Plac
     let mut kids: Vec<&Node> = node.children.iter().collect();
     kids.sort_by(|a, b| b.weight.total_cmp(&a.weight));
     let rects = squarify(&weights(&kids), inner);
-    let gutter = gutter_for(depth);
     for (kid, rect) in kids.iter().zip(rects) {
-        let inset = deflate(rect, gutter / 2.0);
-        if inset.is_empty() {
+        if rect.is_empty() {
             continue;
         }
-        place(kid, inset, depth + 1, hue, out);
+        place(kid, rect, depth + 1, hue, out);
     }
 }
 
@@ -583,16 +587,6 @@ fn clip(rect: Crop, limit: Crop) -> Crop {
     rect.intersection(&limit).unwrap_or(EMPTY)
 }
 
-/// `rect` pulled in by `pad` on every side, or [`EMPTY`] when it cannot take
-/// it.
-fn deflate(rect: Crop, pad: f32) -> Crop {
-    let (width, height) = (rect.width() - pad * 2.0, rect.height() - pad * 2.0);
-    if !(width > 0.0 && height > 0.0) {
-        return EMPTY;
-    }
-    region::crop(rect.min_x() + pad, rect.min_y() + pad, width, height)
-}
-
 /// The largest label size a rect at `depth` takes.
 ///
 /// The size itself comes from the room a rect leaves (see [`band_for`] and
@@ -605,12 +599,26 @@ fn cap_for(depth: u8) -> f32 {
     }
 }
 
-/// The gutter between the children of a node at `depth`.
-fn gutter_for(depth: u8) -> f32 {
-    match depth {
-        0 => GUTTER_TOP,
-        1 => GUTTER_MID,
-        _ => GUTTER_LEAF,
+/// The line a placed node draws around its rect.
+///
+/// A group's line states how deep it is, so a sector reads heavier than an
+/// industry, and a tile is the finest thing a map draws, so a leaf carries
+/// [`OUTLINE_LEAF`] wherever it sits: a tree of one level holds its leaves
+/// directly in a sector, and a leaf there is a tile and not a group of two.
+///
+/// The line is centered on the boundary, so a line of this level and one of a
+/// deeper level that land on the same boundary cover the same pixels and the
+/// heavier one is what reads: a group's border is never halved by the tiles
+/// inside it, and two tiles of different groups are one line apart and not two
+/// lines and a gutter.
+fn outline_for(placed: &Placed) -> f32 {
+    match placed.ink {
+        Ink::Leaf => OUTLINE_LEAF,
+        Ink::Group { .. } | Ink::Bare => match placed.depth {
+            0 => OUTLINE_TOP,
+            1 => OUTLINE_MID,
+            _ => OUTLINE_LEAF,
+        },
     }
 }
 
@@ -787,8 +795,8 @@ pub fn svg(layout: &[Placed], frame: Size) -> String {
         text,
         r#"<svg xmlns="http://www.w3.org/2000/svg" width="{w}" height="{h}" viewBox="0 0 {w} {h}">"#
     );
-    // The paper fills first, so a gutter and the outer border show it and never
-    // the window color behind the plane.
+    // The paper fills first, so the plane never holds the window color behind
+    // it, and a tile left empty shows paper and not a hole.
     let _ = write!(
         text,
         r##"<rect x="0" y="0" width="{w}" height="{h}" fill="#{r:02x}{g:02x}{b:02x}"/>"##,
@@ -796,6 +804,10 @@ pub fn svg(layout: &[Placed], frame: Size) -> String {
         g = PAPER.g,
         b = PAPER.b
     );
+    // The fills, then the outlines over them, then the labels over those: an
+    // outline is drawn after every fill, because half of it lands on the
+    // neighbour's tile and that half is what makes two touching lines overlap
+    // instead of add up.
     for placed in layout {
         match placed.ink {
             Ink::Leaf => {
@@ -809,6 +821,39 @@ pub fn svg(layout: &[Placed], frame: Size) -> String {
                     g = fill.g,
                     b = fill.b
                 );
+            }
+            Ink::Group { band, .. } => {
+                let dark = dim(placed.fill);
+                let (x, y, rw, rh) = (band.min_x(), band.min_y(), band.width(), band.height());
+                let _ = write!(
+                    text,
+                    r##"<rect x="{x}" y="{y}" width="{rw}" height="{rh}" fill="#{r:02x}{g:02x}{b:02x}"/>"##,
+                    r = dark.r,
+                    g = dark.g,
+                    b = dark.b
+                );
+            }
+            Ink::Bare => {}
+        }
+    }
+    for placed in layout {
+        let rect = placed.rect;
+        if rect.is_empty() {
+            continue;
+        }
+        let (x, y, rw, rh) = (rect.min_x(), rect.min_y(), rect.width(), rect.height());
+        let width = outline_for(placed);
+        let _ = write!(
+            text,
+            r##"<rect x="{x}" y="{y}" width="{rw}" height="{rh}" fill="none" stroke="#{r:02x}{g:02x}{b:02x}" stroke-width="{width}"/>"##,
+            r = PAPER.r,
+            g = PAPER.g,
+            b = PAPER.b
+        );
+    }
+    for placed in layout {
+        match placed.ink {
+            Ink::Leaf => {
                 if let Some((x, baseline, font)) = leaf_label(placed) {
                     let label = escape(&placed.node.label);
                     let _ = write!(
@@ -821,15 +866,6 @@ pub fn svg(layout: &[Placed], frame: Size) -> String {
                 }
             }
             Ink::Group { band, font } => {
-                let dark = dim(placed.fill);
-                let (x, y, rw, rh) = (band.min_x(), band.min_y(), band.width(), band.height());
-                let _ = write!(
-                    text,
-                    r##"<rect x="{x}" y="{y}" width="{rw}" height="{rh}" fill="#{r:02x}{g:02x}{b:02x}"/>"##,
-                    r = dark.r,
-                    g = dark.g,
-                    b = dark.b
-                );
                 let label = escape(&placed.node.label);
                 let baseline = band.min_y() + band.height() / 2.0 + font * 0.35;
                 let _ = write!(
@@ -857,7 +893,7 @@ pub fn svg(layout: &[Placed], frame: Size) -> String {
 /// A label reads as a smear at [`FONT_MIN`], and the list is stated in frame
 /// units, so a tile that holds one at that size keeps it for a zoom to reveal.
 /// A tile that would need a size below it carries none: the letters would run
-/// over the gutter into the tile beside it, and one no taller than a line would
+/// over the outline into the tile beside it, and one no taller than a line would
 /// draw its label outside itself.
 fn leaf_label(placed: &Placed) -> Option<(f32, f32, f32)> {
     let rect = placed.rect;
@@ -996,14 +1032,16 @@ impl TreemapSurface {
 /// The primitives of one layout, `frame` units wide.
 ///
 /// This is what [`svg`] writes as a document and [`crate::svg`] then parses: the
-/// paper, one rect per tile, the darker band of a group, and one picture per
-/// label.
+/// paper, one rect per tile, the darker band of a group, one outline per rect,
+/// and one glyph run per label.
 /// The rects are answered directly, so the document round trip survives only for
 /// the labels, which ride the host fonts through it until the glyph path lands.
+/// The three passes are the document's own, and the outlines are second because
+/// half of each lands on the neighbour's tile (see [`outline`]).
 fn primitives(layout: &[Placed], frame: Size) -> Vec<Primitive> {
-    let mut out = Vec::with_capacity(layout.len() * 2 + 1);
-    // The paper fills first, so a gutter and the outer border show it and never
-    // the window color behind the plane.
+    let mut out = Vec::with_capacity(layout.len() * 3 + 1);
+    // The paper fills first, so the plane never holds the window color behind
+    // it, and a tile left empty shows paper and not a hole.
     out.push(Primitive::Rect {
         rect: scene::rect_of(frame.whole()),
         paint: Paint::Solid(PAPER),
@@ -1015,6 +1053,24 @@ fn primitives(layout: &[Placed], frame: Size) -> Vec<Primitive> {
                     rect: scene::rect_of(placed.rect),
                     paint: Paint::Solid(placed.fill),
                 });
+            }
+            Ink::Group { band, .. } => {
+                out.push(Primitive::Rect {
+                    rect: scene::rect_of(band),
+                    paint: Paint::Solid(dim(placed.fill)),
+                });
+            }
+            Ink::Bare => {}
+        }
+    }
+    for placed in layout {
+        if let Some(line) = outline(placed) {
+            out.push(line);
+        }
+    }
+    for placed in layout {
+        match placed.ink {
+            Ink::Leaf => {
                 if let Some((center, baseline, font)) = leaf_label(placed)
                     && let Some(run) =
                         label_run(&placed.node.label, Anchor::Center(center), baseline, font)
@@ -1023,10 +1079,6 @@ fn primitives(layout: &[Placed], frame: Size) -> Vec<Primitive> {
                 }
             }
             Ink::Group { band, font } => {
-                out.push(Primitive::Rect {
-                    rect: scene::rect_of(band),
-                    paint: Paint::Solid(dim(placed.fill)),
-                });
                 let baseline = band.min_y() + band.height() / 2.0 + font * 0.35;
                 // The header starts at the band's pad, which is the x the
                 // document writes for it: the estimate decides the size of a
@@ -1044,6 +1096,35 @@ fn primitives(layout: &[Placed], frame: Size) -> Vec<Primitive> {
         }
     }
     out
+}
+
+/// The outline of one placed rect, in the paper color, or `None` for a rect
+/// with no area.
+///
+/// The stroke straddles the rect's own boundary, so half of it lands on the
+/// neighbour's tile: two outlines on one line cover the same pixels, and the
+/// line shows the thicker of the two rather than their sum.
+fn outline(placed: &Placed) -> Option<Primitive> {
+    let rect = placed.rect;
+    if rect.is_empty() {
+        return None;
+    }
+    let width = outline_for(placed);
+    Some(Primitive::Path {
+        path: kurbo::Shape::into_path(scene::rect_of(rect), 1e-3),
+        transform: kurbo::Affine::IDENTITY,
+        fill: None,
+        fill_rule: scene::FillRule::NonZero,
+        stroke: Some(scene::Stroke {
+            // A square corner and a butt cap, which is what the document's own
+            // stroke is: a rounded join would round the outer corner of a level
+            // by half its line, and the two painters would disagree there.
+            style: kurbo::Stroke::new(f64::from(width))
+                .with_join(kurbo::Join::Miter)
+                .with_caps(kurbo::Cap::Butt),
+            paint: Paint::Solid(PAPER),
+        }),
+    })
 }
 
 /// Where a run of a label sits: where its pen starts, or the middle of its
@@ -1344,19 +1425,196 @@ mod tests {
         }
     }
 
-    /// The bands take a share a map of fixed headers did not: a header now
-    /// follows its own rect, so the floor here is a little lower than the one the
-    /// 13 and 10.5 pixel headers held (0.607), and the leaves still cover most of
-    /// the frame.
+    /// The bands take their share and the outlines take none, so the leaves
+    /// cover most of the frame: every level's line is painted over the tiles
+    /// rather than taken out of them, and only the group headers keep area for
+    /// themselves.
     #[test]
-    fn the_leaves_cover_most_of_the_frame_and_leave_the_gutters_to_the_paper() {
+    fn the_leaves_cover_most_of_the_frame_and_leave_it_only_to_the_bands() {
         let outer = frame();
         let covered: f32 = leaves(&layout(&sample_tree(), outer))
             .iter()
             .map(|rect| rect.width() * rect.height())
             .sum();
         let share = covered / (outer.width() * outer.height());
-        assert!((0.55..0.95).contains(&share), "the leaves cover {share}");
+        assert!((0.75..0.95).contains(&share), "the leaves cover {share}");
+    }
+
+    /// A containing group draws a heavier line than what it holds, so the depth
+    /// of a group still reads now that the lines overlap instead of adding up.
+    ///
+    /// A sector of the sample map draws the heaviest line and an industry the one
+    /// below it, and a tile the finest — which is the whole table, read off the
+    /// map a reader sees rather than off the three constants.
+    #[test]
+    fn a_containing_group_draws_a_heavier_line() {
+        let tree = sample_tree();
+        let placed = layout(&tree, frame());
+        let mut sectors = 0;
+        let mut industries = 0;
+        for node in &placed {
+            if !matches!(node.ink, Ink::Group { .. }) {
+                continue;
+            }
+            match node.depth {
+                0 => {
+                    assert!((outline_for(node) - OUTLINE_TOP).abs() < 1e-6);
+                    sectors += 1;
+                }
+                1 => {
+                    assert!((outline_for(node) - OUTLINE_MID).abs() < 1e-6);
+                    industries += 1;
+                }
+                _ => {}
+            }
+        }
+        assert!(
+            sectors > 0 && industries > 0,
+            "the map holds {sectors} sectors and {industries} industries"
+        );
+        // Read off the map as it draws it: the line of the heaviest placed group
+        // stands over an industry's, and an industry's over a tile's.
+        assert_eq!(placed[0].depth, 0, "the first placed node is a sector");
+        let sector = outline_for(&placed[0]);
+        assert!(
+            sector > OUTLINE_MID && OUTLINE_MID > OUTLINE_LEAF,
+            "a sector reads heavier than an industry and an industry heavier than a tile"
+        );
+    }
+
+    /// A tile is a tile wherever it sits, and never the line of a group.
+    ///
+    /// The line used to follow the node's depth alone, so a tree of two levels —
+    /// a sector whose children are leaves, which is what the public `Node` lets a
+    /// caller build — drew its tiles at an industry's weight, and a tree of one
+    /// level drew a sector's line around the whole plane.
+    #[test]
+    fn a_tile_carries_the_finest_line_wherever_it_sits() {
+        let tree = Node::group(
+            "root",
+            vec![
+                Node::group("a", vec![Node::leaf("aa", 1.0), Node::leaf("ab", 1.0)]),
+                Node::group("b", vec![Node::leaf("ba", 1.0), Node::leaf("bb", 1.0)]),
+            ],
+        );
+        let placed = layout(&tree, frame());
+        let leaves: Vec<&Placed> = placed
+            .iter()
+            .filter(|node| matches!(node.ink, Ink::Leaf))
+            .collect();
+        assert_eq!(leaves.len(), 4, "the shallow-tree map holds four tiles");
+        for leaf in leaves {
+            assert_eq!(leaf.depth, 1, "a tile of this map sits in a sector");
+            assert!(
+                (outline_for(leaf) - OUTLINE_LEAF).abs() < 1e-6,
+                "a tile draws the finest line of the map, and it drew {}",
+                outline_for(leaf)
+            );
+        }
+        // A map that is one tile alone is a tile too, and not a frame around the
+        // window.
+        let only = Node::leaf("only", 1.0);
+        let alone = layout(&only, frame());
+        assert_eq!(alone.len(), 1);
+        assert!((outline_for(&alone[0]) - OUTLINE_LEAF).abs() < 1e-6);
+    }
+
+    /// A boundary between two tiles of this map is one line of ink, and never
+    /// two lines and a gutter.
+    ///
+    /// Each rect used to deflate before it laid its children out, so a nesting
+    /// level took room out of the level below it and the black of a map was the
+    /// sum of every level it crossed: two companies of different sectors were
+    /// 13 frame pixels apart (`2.5 + 2.5 + 1.5` on each side), those of two
+    /// industries of one sector 8, and those of one industry 3. The lines
+    /// straddle their boundaries now, so nothing is taken out of the plane and
+    /// the black between two tiles is one line.
+    #[test]
+    fn a_level_takes_no_room_out_of_the_plane() {
+        let outer = frame();
+        let tree = sample_tree();
+        let placed = layout(&tree, outer);
+        let area = |rect: Crop| f64::from(rect.width()) * f64::from(rect.height());
+        // The tiles and the bands of the groups are the plane: no level keeps a
+        // margin for the line it draws.
+        let covered: f64 = placed
+            .iter()
+            .filter_map(|node| match node.ink {
+                Ink::Leaf => Some(node.rect),
+                Ink::Group { band, .. } => Some(band),
+                Ink::Bare => None,
+            })
+            .map(area)
+            .sum();
+        let whole = area(outer);
+        assert!(
+            (covered - whole).abs() < whole * 1e-3,
+            "the rects cover {covered} of {whole}: the rest is a gutter"
+        );
+        for node in &placed {
+            assert!(inside(node.rect, outer), "{:?} leaves the frame", node.rect);
+        }
+    }
+
+    /// The black across a boundary is one line, and never two lines and a
+    /// gutter.
+    ///
+    /// The gutters used to add up per level, so a map of fifteen hundred tiles
+    /// read as a wall of black frames. The outlines straddle their boundaries
+    /// now, so the lines on one boundary cover the same pixels and the black a
+    /// reader sees is the heaviest of them and never their sum.
+    #[test]
+    fn a_boundary_between_two_tiles_shows_one_line() {
+        let tree = sample_tree();
+        let placed = layout(&tree, frame());
+        let surface = TreemapSurface::from_tree(sample_tree());
+        let image = surface.render_whole(0, 1.0).expect("a plane");
+        let (width, height) = (image.width().raw() as usize, image.height().raw() as usize);
+        let rgba = image.as_rgba();
+        // The paper's own luma is 16 and the darkest fill's is 59, so a tenth of
+        // the sum separates a line from the tile beside it.
+        let ink = |x: usize, y: usize| {
+            let at = (y * width + x) * 4;
+            3 * u32::from(rgba[at]) + 6 * u32::from(rgba[at + 1]) + u32::from(rgba[at + 2]) < 300
+        };
+        let widest = OUTLINE_TOP.ceil() as usize;
+        let mut measured = 0;
+        for (index, left) in placed.iter().enumerate() {
+            if !matches!(left.ink, Ink::Leaf) {
+                continue;
+            }
+            for right in &placed[index + 1..] {
+                let (a, b) = (left.rect, right.rect);
+                if !matches!(right.ink, Ink::Leaf) || (a.max_x() - b.min_x()).abs() > 1e-3 {
+                    continue;
+                }
+                let (top, bottom) = (a.min_y().max(b.min_y()), a.max_y().min(b.max_y()));
+                if bottom - top < 6.0 {
+                    continue;
+                }
+                let x = a.max_x().round() as usize;
+                // The narrowest of a few rows of the pair, because a row that
+                // lands on the corner where a third tile begins crosses that
+                // tile's own line and says nothing about this boundary.
+                let run = (1..=5_u32)
+                    .map(|share| {
+                        let y = (top + (bottom - top) * share as f32 / 6.0) as usize;
+                        let y = y.min(height - 1);
+                        let from = (0..x).rev().find(|x| !ink(*x, y)).map_or(0, |x| x + 1);
+                        let to = (x..width).find(|x| !ink(*x, y)).unwrap_or(width - 1);
+                        to - from
+                    })
+                    .min()
+                    .expect("a handful of rows");
+                assert!(
+                    run <= widest,
+                    "the boundary at x={x} shows {run} pixels of ink, and a top-level line is \
+                     {widest}: a level is adding to it"
+                );
+                measured += 1;
+            }
+        }
+        assert!(measured > 100, "the map shares {measured} boundaries");
     }
 
     /// A placed leaf of `label` over `rect`, which is what a paint reads a
@@ -1397,7 +1655,7 @@ mod tests {
 
     /// A tile whose room runs out keeps its label at the floor and lets a zoom
     /// read it, and one that cannot hold even those letters carries none: the
-    /// run would cross the gutter into the tile beside it.
+    /// run would cross the outline into the tile beside it.
     #[test]
     fn a_tile_too_small_for_a_readable_label_still_keeps_one_it_can_hold() {
         // A tile that only holds a label below the size a reader could make out:
@@ -1623,8 +1881,9 @@ mod tests {
         let image = surface.render_whole(0, 1.0).unwrap();
         assert_eq!(image.width().raw(), plane.w as u32);
         assert_eq!(image.height().raw(), plane.h as u32);
-        // The frame edge carries half a gutter, so the first pixel is paper and
-        // never a fill: the window color has nowhere to land.
+        // The corner sits inside the outermost outline, which straddles the
+        // frame edge, so the first pixel is paper and never a fill: the window
+        // color has nowhere to land.
         let corner = &image.as_rgba()[..4];
         assert_eq!(corner, [PAPER.r, PAPER.g, PAPER.b, PAPER.a]);
     }
@@ -1666,7 +1925,7 @@ mod tests {
     }
 
     #[test]
-    fn the_display_list_is_the_layout_as_rects() {
+    fn the_display_list_is_the_layout_as_rects_and_one_outline_each() {
         let surface = TreemapSurface::from_tree(sample_tree());
         let list = surface.display(0).expect("a list").expect("some");
         let frame = surface.bounds(0).expect("a frame");
@@ -1678,12 +1937,41 @@ mod tests {
             .filter(|primitive| matches!(primitive, Primitive::Rect { .. }))
             .count();
         assert_eq!(rects, placed.len() + 1);
+        // One outline per placed rect, stroked and never filled, in the paper
+        // color, at the width of its own level.
+        let outlines: Vec<&Primitive> = list
+            .iter()
+            .filter(|primitive| matches!(primitive, Primitive::Path { .. }))
+            .collect();
+        assert_eq!(outlines.len(), placed.len(), "one outline per rect");
+        for (line, node) in outlines.iter().zip(&placed) {
+            let Primitive::Path { fill, stroke, .. } = line else {
+                unreachable!("the filter holds a path")
+            };
+            assert!(fill.is_none(), "an outline strokes and never fills");
+            let stroke = stroke.as_ref().expect("an outline carries a stroke");
+            assert_eq!(stroke.paint, Paint::Solid(PAPER));
+            let want = match node.depth {
+                0 => OUTLINE_TOP,
+                1 => OUTLINE_MID,
+                _ => OUTLINE_LEAF,
+            };
+            assert!(
+                (stroke.style.width - f64::from(want)).abs() < 1e-9,
+                "a rect at depth {} draws a line of {want}: {}",
+                node.depth,
+                stroke.style.width
+            );
+        }
         // A label is a glyph run and never a picture, so a map carries no raster
         // leaf at all.
         for primitive in list.iter() {
             assert!(
-                matches!(primitive, Primitive::Rect { .. } | Primitive::Glyphs { .. }),
-                "a map draws rects and glyphs, not {primitive:?}"
+                matches!(
+                    primitive,
+                    Primitive::Rect { .. } | Primitive::Path { .. } | Primitive::Glyphs { .. }
+                ),
+                "a map draws rects, outlines and glyphs, not {primitive:?}"
             );
         }
         // A host with no fonts answers no face, and then the map is the same map

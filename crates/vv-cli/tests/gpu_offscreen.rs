@@ -1313,6 +1313,80 @@ fn a_treemap_labels_every_tile_wide_enough_for_its_run() {
     );
 }
 
+/// A treemap's list paints the lines its own plane paints.
+///
+/// The raster path strokes each outline with `resvg` and the list strokes it
+/// with `vello`, and a hairline is where two rasterizers disagree most: a line a
+/// pixel too heavy would double the ink of every tile of the map, and the frame
+/// the list takes over from the raster would thicken under the reader. The frame
+/// is compared whole for its geometry and by its ink for the weight of the lines,
+/// which is the number a stroke of another width moves: a line a twentieth
+/// heavier still lands inside the frame comparison's per-pixel tolerance and
+/// fails the ink, and a tenth heavier fails both.
+#[test]
+#[ignore = "needs a Vulkan device"]
+fn a_listed_treemap_draws_the_lines_its_plane_does() {
+    use vv_source::{
+        surface::{Surface, View},
+        treemap::{TreemapSurface, sample_tree},
+    };
+
+    let surface = TreemapSurface::from_tree(sample_tree());
+    let plane = surface.bounds(0).expect("a plane");
+    let mut canvas = canvas!(1280, 800);
+    assert_eq!(
+        (canvas.size.0 as f32, canvas.size.1 as f32),
+        (plane.w, plane.h),
+        "the default frame is the window this canvas opens"
+    );
+    let list = surface
+        .display(0)
+        .expect("a list")
+        .expect("a treemap lists");
+    let listed = paint_list_flat(&mut canvas, &list);
+    let want = surface
+        .render(View::whole(0, 1.0))
+        .expect("the plane paints");
+
+    let off = misses_the_pixels(&listed, &want, canvas.size);
+    assert!(
+        off * 50 < 1280 * 800,
+        "{off} of 1024000 pixels miss the plane, so the list did not land on it"
+    );
+
+    // The paper-colored outlines are the ink of the frame, and a line of another
+    // width is the one thing that moves it: the labels are bright, and the fills
+    // are lighter than the lines by a third.
+    let ink = |pixels: &Pixels| -> usize {
+        (0..canvas.size.1 as usize)
+            .flat_map(|y| (0..canvas.size.0 as usize).map(move |x| (x, y)))
+            .filter(|&(x, y)| {
+                let [r, g, b, _] = pixels.at(x, y);
+                3 * u32::from(r) + 6 * u32::from(g) + u32::from(b) < 300
+            })
+            .count()
+    };
+    let width = canvas.size.0 as usize;
+    let rgba = want.as_rgba();
+    let plane_ink = (0..width * canvas.size.1 as usize)
+        .filter(|at| {
+            let i = at * 4;
+            3 * u32::from(rgba[i]) + 6 * u32::from(rgba[i + 1]) + u32::from(rgba[i + 2]) < 300
+        })
+        .count();
+    let list_ink = ink(&listed);
+    let (less, more) = if list_ink < plane_ink {
+        (list_ink, plane_ink)
+    } else {
+        (plane_ink, list_ink)
+    };
+    assert!(
+        more - less < plane_ink / 20,
+        "the list paints {list_ink} pixels of ink and the plane {plane_ink}: a line of another \
+         weight"
+    );
+}
+
 /// A launch draws the clear until it holds the picture of the window it frames.
 ///
 /// The launch renders a plane before the window exists, and a window manager
