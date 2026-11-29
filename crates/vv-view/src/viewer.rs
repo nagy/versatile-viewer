@@ -85,12 +85,12 @@ use crate::{
     texture::Texture,
     theme,
     view::{
-        BACKGROUND, CropState, EASE_TIME, ListPass, Mode, NavKeys, OpenAlign, PAN_RATE, Prefetch,
-        ROTATE_DRAG_SPAN, ROTATE_DRAG_SPEED, Ramps, SPREAD_EASE_TIME, ViewState, ZOOM_ANCHOR_DRIFT,
-        ZOOM_DRAG_SPAN, ZOOM_DRAG_SPEED, ZOOM_IN, ZOOM_OUT, ZoomMode, aim_fill_pan, attach_blur_bg,
-        draw_cell, draw_patch, draw_selection, draw_turned, keep_pivot, pan_drag_speed,
-        patch_covers, plane_drawn_at, put_back_view, read_nav_mouse, same_plane, selection_rect,
-        show_entry, view_filter,
+        ALT_ZOOM_STEP, BACKGROUND, CropState, EASE_TIME, ListPass, Mode, NavKeys, OpenAlign,
+        PAN_RATE, Prefetch, ROTATE_DRAG_SPAN, ROTATE_DRAG_SPEED, Ramps, SPREAD_EASE_TIME,
+        ViewState, ZOOM_ANCHOR_DRIFT, ZOOM_DRAG_SPAN, ZOOM_DRAG_SPEED, ZOOM_IN, ZOOM_OUT, ZoomMode,
+        aim_fill_pan, attach_blur_bg, draw_cell, draw_patch, draw_selection, draw_turned,
+        keep_pivot, pan_drag_speed, patch_covers, plane_drawn_at, put_back_view, read_nav_mouse,
+        same_plane, selection_rect, show_entry, view_filter,
     },
     zoomkeys::TypedKeys,
 };
@@ -790,6 +790,7 @@ impl Viewer {
                 pan: Vec2::ZERO,
                 target_pan: Vec2::ZERO,
                 view_scale: None,
+                alt_zoom: 1.0,
                 viewport: None,
                 zoom_anchor: None,
                 angle: 0.0,
@@ -1583,7 +1584,16 @@ impl Viewer {
                             // one patch lives at a time and a paint cannot be
                             // cancelled.
                             Some(patch) if !self.st.crop_pending => {
-                                self.st.crop = Some(CropState { texture, patch });
+                                // The loader paints the plane it opened, which
+                                // is the level a fresh open holds: a source that
+                                // states its own zoom is asked for the level the
+                                // view holds now and never lags it.
+                                let level = self.st.alt_zoom;
+                                self.st.crop = Some(CropState {
+                                    texture,
+                                    patch,
+                                    level,
+                                });
                                 // The window moved against a patch it never
                                 // saw, so the debounce starts again from here.
                                 self.st.crop_seen = None;
@@ -2366,6 +2376,24 @@ impl Viewer {
                     || self.input.is_key_down(KeyCode::ControlRight);
                 let ctrl_zoom_in = ctrl && self.input.is_key_down(KeyCode::KeyJ);
                 let ctrl_zoom_out = ctrl && self.input.is_key_down(KeyCode::KeyK);
+                // Ctrl moves the zoom keys to the source's own zoom only where
+                // the source states one (see `ViewState::states_alt_zoom`), so a
+                // picture, a document and a book keep the gesture they had.
+                let alt_zooms = ctrl && self.st.states_alt_zoom();
+                // The physical keys `+` and `-` sit on, which the typed
+                // characters above may have taught (see `zoomkeys::TypedKeys`).
+                let zoom_in_held = self.input.is_key_down(KeyCode::Equal)
+                    || self.input.is_key_down(KeyCode::NumpadAdd)
+                    || self
+                        .zoom_keys
+                        .zoom_in_key()
+                        .is_some_and(|k| self.input.is_key_down(k));
+                let zoom_out_held = self.input.is_key_down(KeyCode::Minus)
+                    || self.input.is_key_down(KeyCode::NumpadSubtract)
+                    || self
+                        .zoom_keys
+                        .zoom_out_key()
+                        .is_some_and(|k| self.input.is_key_down(k));
                 // Shift+J/K step a spread when the open surface names a
                 // spread column, so those two keys do not pan while the step
                 // can run.
@@ -2394,20 +2422,13 @@ impl Viewer {
                     // second key going down does not stop the zoom.
                     // Ctrl + j/k join them as a hold, so the ramp eases the
                     // same way.
-                    zoom_in: self.input.is_key_down(KeyCode::Equal)
-                        || self.input.is_key_down(KeyCode::NumpadAdd)
-                        || ctrl_zoom_in
-                        || self
-                            .zoom_keys
-                            .zoom_in_key()
-                            .is_some_and(|k| self.input.is_key_down(k)),
-                    zoom_out: self.input.is_key_down(KeyCode::Minus)
-                        || self.input.is_key_down(KeyCode::NumpadSubtract)
-                        || ctrl_zoom_out
-                        || self
-                            .zoom_keys
-                            .zoom_out_key()
-                            .is_some_and(|k| self.input.is_key_down(k)),
+                    // Ctrl moves the same two keys to the source's own zoom
+                    // (see `ViewState::alt_zoom`), so the picture's zoom reads
+                    // them only while Ctrl is up or the source states none.
+                    zoom_in: ctrl_zoom_in || (!alt_zooms && zoom_in_held),
+                    zoom_out: ctrl_zoom_out || (!alt_zooms && zoom_out_held),
+                    alt_zoom_in: alt_zooms && zoom_in_held,
+                    alt_zoom_out: alt_zooms && zoom_out_held,
                 };
                 // The pan cruise speed scales with the window, so the motion
                 // covers the same fraction of the view on any screen size.
@@ -2495,6 +2516,16 @@ impl Viewer {
                     // None falls back to the window center anchor.
                     self.st.zoom_anchor = None;
                 }
+                // The alternative zoom is the source's own reading of scale, so
+                // the ramped factor multiplies the level the view holds and
+                // never the picture's scale: a map's labels grow, its bands take
+                // the room, and its tiles lay themselves out again (see
+                // `ViewState::set_alt_zoom`).
+                // A source that states no level takes none of it.
+                let alt_step = motion.alt_zoom;
+                if let Some(factor) = alt_step {
+                    self.st.set_alt_zoom(self.st.alt_zoom * factor);
+                }
                 // A Shift+F or right-button drag rides the pointer, so its
                 // target moves every frame: the ease must stay out of its way,
                 // like the wheel step.
@@ -2522,13 +2553,21 @@ impl Viewer {
                 // stays put.
                 let wheel = self.input.wheel_move();
                 if wheel != 0.0 {
-                    let factor = 1.25f32.powf(wheel);
-                    self.st.zoom = ZoomMode::Free(
-                        target_scale
-                            .scaled(factor)
-                            .within(fit_scale, ZOOM_OUT, ZOOM_IN),
-                    );
-                    self.st.zoom_anchor = Some(self.input.cursor_position());
+                    if alt_zooms {
+                        // Ctrl and the wheel is the source's own zoom, one
+                        // discrete notch at a time, so the map rearranges under
+                        // the hand that scrolls it.
+                        let factor = ALT_ZOOM_STEP.powf(wheel);
+                        self.st.set_alt_zoom(self.st.alt_zoom * factor);
+                    } else {
+                        let factor = 1.25f32.powf(wheel);
+                        self.st.zoom = ZoomMode::Free(
+                            target_scale
+                                .scaled(factor)
+                                .within(fit_scale, ZOOM_OUT, ZOOM_IN),
+                        );
+                        self.st.zoom_anchor = Some(self.input.cursor_position());
+                    }
                 }
                 // A pan rides the captured pointer (the left drag, or a held
                 // `f`), and a zoom hold leaves it alone.

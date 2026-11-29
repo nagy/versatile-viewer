@@ -50,7 +50,10 @@ document through the same parsing and painting path a `.svg` file takes, so a
 label uses the host fonts and a zoom repaints the window at its own scale.
 A label takes the largest size its own rectangle leaves room for, so a wide
 group carries a big header and a small tile a small caption that a zoom makes
-readable.
+readable. `Ctrl++` and `Ctrl+-` (or `Ctrl` with the wheel) move the size the map
+allows its labels, between half and four times what it allows at rest: a group's
+band grows with its header, so the tiles below it lay themselves out again in what
+is left, and a caption grows only where its own rectangle leaves the room.
 
 A source of another format converts through an external program. The answer
 shows as one vector picture when it is an SVG document, and as the same book
@@ -350,8 +353,10 @@ container, pane).
 |`Shift+v` (hold)     |—                           |region selection with equal sides (square)|
 |`o`                  |swap visual anchor and cursor|—                             |
 |`+` / `-`            |zoom thumbnails             |free zoom (hold: eased ramp)   |
+|`Ctrl++` / `Ctrl+-`  |—                           |the source's own zoom (hold: eased ramp): a treemap's label scale, which lays its tiles out again; on a source without one, the picture's free zoom|
 |`Ctrl+j` / `Ctrl+k`  |move selection              |free zoom in / out (hold: eased ramp)|
 |mouse wheel          |scroll (when zoomed in)     |free zoom (25% steps, anchored)|
+|`Ctrl`+wheel         |—                           |the source's own zoom, one notch at a time (a treemap's label scale); on a source without one, the picture's free zoom|
 |mouse side buttons   |—                           |next / previous image          |
 |left-drag            |blockwise visual selection (`Ctrl+v` style)|pan                  |
 |click / click again  |select / open               |—                              |

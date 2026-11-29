@@ -32,6 +32,18 @@
 //! A future zoomable treemap keeps [`layout`] as it stands: the frame is an
 //! argument, so a zoom re-lays-out the sub-frame under the viewport with the
 //! same call and no change to [`TreemapSurface`].
+//!
+//! The map's *alternative zoom* ([`Surface::alt_zoom`]) is the scale of its
+//! labels: it multiplies the largest size a rect may take (see [`cap_for`] and
+//! [`leaf_label`]), and a group's band grows with the header it holds, so a step
+//! of that zoom takes room from the group's children and the tiles below lay
+//! themselves out around it. That is why the level is an argument of [`layout`]
+//! rather than a paint setting: a label's size decides the shape of the map.
+//! The scale is a ceiling and never a floor: [`FONT_MIN`] is the size a word
+//! needs to read at all, so it stays where it is, and a scale that lifted it
+//! would delete every caption a small tile could hold instead of leaving the
+//! map's text to grow where its rects leave room.
+//! A treemap opens at 1.0 and holds [`TEXT_MIN`] to [`TEXT_MAX`].
 
 use std::{
     collections::HashMap,
@@ -45,7 +57,7 @@ use crate::{
     draw::Color,
     region::{self, Crop},
     scene::{self, Paint, Primitive},
-    surface::{ChunkSource, Size, Surface, SurfaceError, VectorSurface, View},
+    surface::{AltZoom, ChunkSource, Size, Surface, SurfaceError, VectorSurface, View},
 };
 
 /// The plane a treemap takes before a window names its own frame, in pixels.
@@ -101,6 +113,44 @@ const ADVANCE_UPPER: f32 = 0.68;
 const ADVANCE_LOWER: f32 = 0.50;
 /// The ink a run keeps beyond its advances, per unit of label size.
 const TRACKING: f32 = 0.4;
+
+/// The smallest ceiling the alternative zoom puts on a label, as a multiplier on
+/// the caps of [`cap_for`] and [`leaf_label`].
+///
+/// At this scale a whole sector's header is eleven units and its band a
+/// twenty-fifth of its rect, so a sector hands its children nearly all of itself
+/// and 1,073 of the sample map's 1,622 tiles carry a caption where 758 do at 1.0.
+const TEXT_MIN: f32 = 0.5;
+/// The largest ceiling the alternative zoom puts on a label.
+///
+/// At this scale a sector's header reaches eighty-eight units and its band a
+/// third of its rect, so the tiles below it lay themselves out again in what is
+/// left: the map rearranges around its own words. A tile's caption is its own
+/// rect's to grow into, so it thins as the bands take the room and never grows
+/// past what that rect holds.
+const TEXT_MAX: f32 = 4.0;
+/// The levels the map's alternative zoom moves between.
+///
+/// The view clamps every step into this range, and so does
+/// [`Surface::set_alt_zoom`], so a caller that measures its own level cannot
+/// push a map past the text it can hold.
+const TEXT_RANGE: AltZoom = AltZoom {
+    min: TEXT_MIN,
+    max: TEXT_MAX,
+};
+
+/// Whether `a` and `b` name the same label scale.
+///
+/// The scale is a key of the paint and of the list and never a measurement: the
+/// view hands a level over and the map echoes it, so a thousandth of a step is
+/// another level and lays the map out again.
+#[allow(
+    clippy::float_cmp,
+    reason = "a label scale keys a paint, so two levels are equal or they are another layout"
+)]
+fn same_scale(a: f32, b: f32) -> bool {
+    a == b
+}
 
 /// The background: the fill of the plane, and the color of every outline.
 const PAPER: Color = Color::new(16, 16, 18, 255);
@@ -305,6 +355,10 @@ pub struct Placed<'a> {
 
 /// Lay the tree out over `frame`, on the grid a drag leaves it on.
 ///
+/// `labels` is the label scale of the map (see the module docstring): a group's
+/// band grows with the header it holds, so a step of the alternative zoom is a
+/// new layout and not a new paint of the same one.
+///
 /// A squarified layout is discontinuous in the shape it fills: the rows are
 /// chosen by comparing aspect ratios, and one pixel of aspect can put a row of
 /// tiles somewhere else — a window 1280 wide beside one 1299 wide moves a
@@ -317,9 +371,9 @@ pub struct Placed<'a> {
 /// choosing new ones, and the tree is laid out again only when the window's
 /// shape leaves that grid.
 #[must_use]
-pub fn laid_out(root: &Node, frame: Size) -> Vec<Placed<'_>> {
+pub fn laid_out(root: &Node, frame: Size, labels: f32) -> Vec<Placed<'_>> {
     let grid = layout_frame(frame);
-    let placed = layout(root, grid.whole());
+    let placed = layout(root, grid.whole(), labels);
     if grid == frame {
         return placed;
     }
@@ -381,7 +435,8 @@ fn stretched(mut placed: Placed<'_>, sx: f32, sy: f32) -> Placed<'_> {
     placed
 }
 
-/// Lay `root` out over `frame`, label bands included.
+/// Lay `root` out over `frame`, label bands included, at the label scale
+/// `labels`.
 ///
 /// The rects tile the frame edge to edge: no level insets the rect it hands to
 /// its children, so the space between two tiles is the outline painted on it
@@ -389,10 +444,10 @@ fn stretched(mut placed: Placed<'_>, sx: f32, sy: f32) -> Placed<'_> {
 /// A group sorts its children by weight before they lay out, so the layout
 /// never depends on the order of the tree.
 #[must_use]
-pub fn layout(root: &Node, frame: Crop) -> Vec<Placed<'_>> {
+pub fn layout(root: &Node, frame: Crop, labels: f32) -> Vec<Placed<'_>> {
     let mut out = Vec::new();
     if root.is_leaf() {
-        place(root, frame, 0, HUES[0], &mut out);
+        place(root, frame, 0, HUES[0], &mut out, labels);
         return out;
     }
     let mut kids: Vec<&Node> = root.children.iter().collect();
@@ -402,7 +457,7 @@ pub fn layout(root: &Node, frame: Crop) -> Vec<Placed<'_>> {
         if rect.is_empty() {
             continue;
         }
-        place(kid, rect, 0, HUES[index % HUES.len()], &mut out);
+        place(kid, rect, 0, HUES[index % HUES.len()], &mut out, labels);
     }
     out
 }
@@ -411,7 +466,17 @@ pub fn layout(root: &Node, frame: Crop) -> Vec<Placed<'_>> {
 ///
 /// `hue` is the hue of the top-level group the node belongs to, so a sector's
 /// leaves stay in one family and the shade of a rect comes from its own label.
-fn place<'a>(node: &'a Node, rect: Crop, depth: u8, hue: f32, out: &mut Vec<Placed<'a>>) {
+/// `labels` is the label scale of the map, which sizes the band this node keeps,
+/// so
+/// the room it hands its children is the rect minus that band.
+fn place<'a>(
+    node: &'a Node,
+    rect: Crop,
+    depth: u8,
+    hue: f32,
+    out: &mut Vec<Placed<'a>>,
+    labels: f32,
+) {
     let fill = shade(hue, &node.label);
     if node.is_leaf() {
         out.push(Placed {
@@ -423,7 +488,7 @@ fn place<'a>(node: &'a Node, rect: Crop, depth: u8, hue: f32, out: &mut Vec<Plac
         });
         return;
     }
-    let band = band_for(rect, depth, &node.label);
+    let band = band_for(rect, depth, &node.label, labels);
     let inner = match band {
         Some((band, _)) => region::crop(
             rect.min_x(),
@@ -447,7 +512,7 @@ fn place<'a>(node: &'a Node, rect: Crop, depth: u8, hue: f32, out: &mut Vec<Plac
         if rect.is_empty() {
             continue;
         }
-        place(kid, rect, depth + 1, hue, out);
+        place(kid, rect, depth + 1, hue, out, labels);
     }
 }
 
@@ -587,16 +652,19 @@ fn clip(rect: Crop, limit: Crop) -> Crop {
     rect.intersection(&limit).unwrap_or(EMPTY)
 }
 
-/// The largest label size a rect at `depth` takes.
+/// The largest label size a rect at `depth` takes, at the label scale `labels`.
 ///
 /// The size itself comes from the room a rect leaves (see [`band_for`] and
 /// [`leaf_label`]); this is the ceiling that keeps one huge tile from shouting.
-fn cap_for(depth: u8) -> f32 {
-    match depth {
-        0 => FONT_TOP,
-        1 => FONT_MID,
-        _ => FONT_MID * 0.9,
-    }
+/// The alternative zoom scales the ceiling, so the same rect carries a larger
+/// word at a higher level of it.
+fn cap_for(depth: u8, labels: f32) -> f32 {
+    labels
+        * match depth {
+            0 => FONT_TOP,
+            1 => FONT_MID,
+            _ => FONT_MID * 0.9,
+        }
 }
 
 /// The line a placed node draws around its rect.
@@ -633,14 +701,17 @@ fn outline_for(placed: &Placed) -> f32 {
 /// A rect too narrow for the run at [`FONT_MIN`] carries no band, and then its
 /// group carries no label either: the band is what makes a header read against
 /// the tiles below it.
-fn band_for(rect: Crop, depth: u8, text: &str) -> Option<(Crop, f32)> {
-    let by_width = fit_width(text, rect.width() - BAND_PAD * 2.0);
+/// `labels` is a ceiling on the size and never a floor, so a scale below 1.0
+/// shrinks the header of a roomy sector and leaves the smallest ones where a
+/// reader can still make them out.
+fn band_for(rect: Crop, depth: u8, label: &str, labels: f32) -> Option<(Crop, f32)> {
+    let by_width = fit_width(label, rect.width() - BAND_PAD * 2.0);
     if by_width.is_nan() || by_width < FONT_MIN {
         return None;
     }
     let font = by_width
         .min(rect.height() / (BAND_SHARE * BAND))
-        .clamp(FONT_MIN, cap_for(depth));
+        .clamp(FONT_MIN, cap_for(depth, labels));
     let height = font * BAND;
     if height * BAND_SHARE > rect.height() {
         return None;
@@ -781,14 +852,15 @@ impl Rand {
     }
 }
 
-/// The SVG document of one layout, `frame` units wide.
+/// The SVG document of one layout, `frame` units wide, at the label scale
+/// `labels`.
 ///
 /// The document is what [`crate::svg`] parses, so a label rides the host fonts
 /// through the path a `.svg` file takes.
 /// The band of a group takes a darker shade of its fill, so the label reads
 /// against it without a second color table.
 #[must_use]
-pub fn svg(layout: &[Placed], frame: Size) -> String {
+pub fn svg(layout: &[Placed], frame: Size, labels: f32) -> String {
     let mut text = String::with_capacity(layout.len() * 96 + 256);
     let (w, h) = (frame.w, frame.h);
     let _ = write!(
@@ -854,7 +926,7 @@ pub fn svg(layout: &[Placed], frame: Size) -> String {
     for placed in layout {
         match placed.ink {
             Ink::Leaf => {
-                if let Some((x, baseline, font)) = leaf_label(placed) {
+                if let Some((x, baseline, font)) = leaf_label(placed, labels) {
                     let label = escape(&placed.node.label);
                     let _ = write!(
                         text,
@@ -889,20 +961,23 @@ pub fn svg(layout: &[Placed], frame: Size) -> String {
 ///
 /// The label centers in the rect, which reads as one caption per tile, and takes
 /// the largest size that fits the rect's width and one line of its height, up to
-/// [`FONT_LEAF`].
-/// A label reads as a smear at [`FONT_MIN`], and the list is stated in frame
-/// units, so a tile that holds one at that size keeps it for a zoom to reveal.
-/// A tile that would need a size below it carries none: the letters would run
-/// over the outline into the tile beside it, and one no taller than a line would
-/// draw its label outside itself.
-fn leaf_label(placed: &Placed) -> Option<(f32, f32, f32)> {
+/// [`FONT_LEAF`] times `labels`.
+/// The scale is a ceiling: a tile whose own room decides its caption keeps that
+/// size at any level, and a scale below 1.0 never takes a word under
+/// [`FONT_MIN`], because a label that cannot be read is not a smaller label.
+/// The list is stated in frame units, so a tile that holds a label at the floor
+/// keeps it for a zoom to reveal.
+/// A tile that would need a size below the floor carries none: the letters would
+/// run over the outline into the tile beside it, and one no taller than a line
+/// would draw its label outside itself.
+fn leaf_label(placed: &Placed, labels: f32) -> Option<(f32, f32, f32)> {
     let rect = placed.rect;
     let by_width = fit_width(&placed.node.label, rect.width() - LEAF_PAD * 2.0);
     let by_height = rect.height() / LINE;
     if by_width.is_nan() || by_width < FONT_MIN || by_height < FONT_MIN {
         return None;
     }
-    let font = by_width.min(by_height).min(FONT_LEAF);
+    let font = by_width.min(by_height).min(FONT_LEAF * labels);
     let baseline = rect.min_y() + rect.height() / 2.0 + font * 0.35;
     let x = rect.min_x() + rect.width() / 2.0;
     Some((x, baseline, font))
@@ -935,21 +1010,28 @@ pub struct TreemapSurface {
     canvas: Mutex<Canvas>,
 }
 
-/// The frame a treemap paints, and the parsed tree of that frame.
+/// The frame a treemap paints, the label scale it paints it at, and the parsed
+/// tree of that frame.
 #[derive(Debug)]
 struct Canvas {
     /// The plane size the view frames, which follows the window.
     frame: Size,
-    /// The painted tree of `frame`, built by the first paint that needs it.
+    /// The scale of every label of the map, which is the map's alternative zoom
+    /// (see [`Surface::alt_zoom`]) and 1.0 until the view hands over another.
+    labels: f32,
+    /// The painted tree of `frame` at `labels`, built by the first paint that
+    /// needs it.
     ///
     /// The frame rides beside it, so a resize frame only records a size and the
     /// settled repaint pays for the parse and the rasterize.
-    painted: Option<(Size, VectorSurface)>,
-    /// The primitives of `frame`, built by the first draw that asks for them.
+    painted: Option<(Size, f32, VectorSurface)>,
+    /// The primitives of `frame` at `labels`, built by the first draw that asks
+    /// for them.
     ///
     /// The list holds no scale and no region, so it survives every zoom and pan
-    /// of the same frame and only a resize rebuilds it.
-    scene: Option<(Size, Arc<[Primitive]>)>,
+    /// of the same frame and only a resize or a step of the label scale rebuilds
+    /// it.
+    scene: Option<(Size, f32, Arc<[Primitive]>)>,
 }
 
 impl TreemapSurface {
@@ -973,6 +1055,7 @@ impl TreemapSurface {
             tree,
             canvas: Mutex::new(Canvas {
                 frame: Self::frame_for(DEFAULT_FRAME),
+                labels: 1.0,
                 painted: None,
                 scene: None,
             }),
@@ -1003,7 +1086,7 @@ impl TreemapSurface {
     }
 
     /// Run `read` against the surface of the current frame, laying the tree out
-    /// and parsing it when the frame moved.
+    /// and parsing it when the frame or the label scale moved.
     ///
     /// The paint is the expensive half, so it happens on the caller's worker and
     /// never at [`Surface::bounds`]: a resize frame only records the new frame.
@@ -1012,24 +1095,28 @@ impl TreemapSurface {
         read: impl FnOnce(&VectorSurface) -> Result<T, SurfaceError>,
     ) -> Result<T, SurfaceError> {
         let mut canvas = self.canvas.lock().map_err(|_| locked())?;
-        let stale = canvas
-            .painted
-            .as_ref()
-            .is_none_or(|(frame, _)| *frame != canvas.frame);
+        let stale = canvas.painted.as_ref().is_none_or(|(frame, labels, _)| {
+            *frame != canvas.frame || !same_scale(*labels, canvas.labels)
+        });
         if stale {
-            let placed = laid_out(&self.tree, canvas.frame);
-            let document = svg(&placed, canvas.frame);
+            let placed = laid_out(&self.tree, canvas.frame, canvas.labels);
+            let document = svg(&placed, canvas.frame, canvas.labels);
             let vector = crate::svg::from_str(&document)?;
-            canvas.painted = Some((canvas.frame, VectorSurface::from_vector(vector)));
+            canvas.painted = Some((
+                canvas.frame,
+                canvas.labels,
+                VectorSurface::from_vector(vector),
+            ));
         }
         match canvas.painted.as_ref() {
-            Some((_, surface)) => read(surface),
+            Some((_, _, surface)) => read(surface),
             None => Err(SurfaceError::Render("the treemap painted no layout".into())),
         }
     }
 }
 
-/// The primitives of one layout, `frame` units wide.
+/// The primitives of one layout, `frame` units wide, at the label scale
+/// `labels`.
 ///
 /// This is what [`svg`] writes as a document and [`crate::svg`] then parses: the
 /// paper, one rect per tile, the darker band of a group, one outline per rect,
@@ -1038,7 +1125,7 @@ impl TreemapSurface {
 /// the labels, which ride the host fonts through it until the glyph path lands.
 /// The three passes are the document's own, and the outlines are second because
 /// half of each lands on the neighbour's tile (see [`outline`]).
-fn primitives(layout: &[Placed], frame: Size) -> Vec<Primitive> {
+fn primitives(layout: &[Placed], frame: Size, labels: f32) -> Vec<Primitive> {
     let mut out = Vec::with_capacity(layout.len() * 3 + 1);
     // The paper fills first, so the plane never holds the window color behind
     // it, and a tile left empty shows paper and not a hole.
@@ -1071,7 +1158,7 @@ fn primitives(layout: &[Placed], frame: Size) -> Vec<Primitive> {
     for placed in layout {
         match placed.ink {
             Ink::Leaf => {
-                if let Some((center, baseline, font)) = leaf_label(placed)
+                if let Some((center, baseline, font)) = leaf_label(placed, labels)
                     && let Some(run) =
                         label_run(&placed.node.label, Anchor::Center(center), baseline, font)
                 {
@@ -1299,20 +1386,23 @@ impl Surface for TreemapSurface {
     fn display(&self, plane: usize) -> Result<Option<Arc<[Primitive]>>, SurfaceError> {
         // The layout *is* the list: a rect per tile, the darker band of a group,
         // and one picture per label. No scale and no region, so a zoom reuses it
-        // and only a resize of the window rebuilds it.
+        // and only a resize of the window or a step of the label scale rebuilds
+        // it.
         if plane != 0 {
             return Err(SurfaceError::Plane(plane));
         }
         let mut canvas = self.canvas.lock().map_err(|_| locked())?;
         let frame = canvas.frame;
-        if let Some((built, list)) = canvas.scene.as_ref()
+        let labels = canvas.labels;
+        if let Some((built, scale, list)) = canvas.scene.as_ref()
             && *built == frame
+            && same_scale(*scale, labels)
         {
             return Ok(Some(Arc::clone(list)));
         }
-        let placed = laid_out(&self.tree, frame);
-        let list: Arc<[Primitive]> = Arc::from(primitives(&placed, frame));
-        canvas.scene = Some((frame, Arc::clone(&list)));
+        let placed = laid_out(&self.tree, frame, labels);
+        let list: Arc<[Primitive]> = Arc::from(primitives(&placed, frame, labels));
+        canvas.scene = Some((frame, labels, Arc::clone(&list)));
         Ok(Some(list))
     }
 
@@ -1340,6 +1430,27 @@ impl Surface for TreemapSurface {
         canvas.frame = frame;
         true
     }
+
+    fn alt_zoom(&self) -> Option<AltZoom> {
+        // The scale of the map's labels: a header takes the room its band needs,
+        // so a step of it takes that room from the tiles below and the map lays
+        // itself out again.
+        Some(TEXT_RANGE)
+    }
+
+    fn set_alt_zoom(&self, level: f32) -> bool {
+        let Ok(mut canvas) = self.canvas.lock() else {
+            // A poisoned lock keeps the scale it had: a treemap that cannot lay
+            // itself out again has no new picture to answer.
+            return false;
+        };
+        let level = TEXT_RANGE.clamp(level);
+        if same_scale(canvas.labels, level) {
+            return false;
+        }
+        canvas.labels = level;
+        true
+    }
 }
 
 #[cfg(test)]
@@ -1347,6 +1458,9 @@ mod tests {
     use proptest::prelude::*;
 
     use super::*;
+
+    /// The label scale a map opens at, which is what a layout test reads.
+    const OPEN: f32 = 1.0;
 
     /// A frame of the default window.
     fn frame() -> Crop {
@@ -1399,7 +1513,7 @@ mod tests {
         let tree = sample_tree();
         assert_eq!(tree.children.len(), SECTORS.len());
         assert_eq!(tree.children[0].children.len(), 5);
-        let count = leaves(&layout(&tree, frame())).len();
+        let count = leaves(&layout(&tree, frame(), OPEN)).len();
         assert!(
             (1000..3000).contains(&count),
             "the sample tree holds {count} leaves"
@@ -1410,14 +1524,14 @@ mod tests {
     fn every_leaf_lands_inside_the_frame() {
         let tree = sample_tree();
         let outer = frame();
-        for rect in leaves(&layout(&tree, outer)) {
+        for rect in leaves(&layout(&tree, outer, OPEN)) {
             assert!(inside(rect, outer), "{rect:?} leaves the frame {outer:?}");
         }
     }
 
     #[test]
     fn two_leaves_never_share_a_pixel() {
-        let rects = leaves(&layout(&sample_tree(), frame()));
+        let rects = leaves(&layout(&sample_tree(), frame(), OPEN));
         for (i, a) in rects.iter().enumerate() {
             for b in &rects[i + 1..] {
                 assert!(!overlaps(*a, *b), "{a:?} overlaps {b:?}");
@@ -1432,7 +1546,7 @@ mod tests {
     #[test]
     fn the_leaves_cover_most_of_the_frame_and_leave_it_only_to_the_bands() {
         let outer = frame();
-        let covered: f32 = leaves(&layout(&sample_tree(), outer))
+        let covered: f32 = leaves(&layout(&sample_tree(), outer, OPEN))
             .iter()
             .map(|rect| rect.width() * rect.height())
             .sum();
@@ -1449,7 +1563,7 @@ mod tests {
     #[test]
     fn a_containing_group_draws_a_heavier_line() {
         let tree = sample_tree();
-        let placed = layout(&tree, frame());
+        let placed = layout(&tree, frame(), OPEN);
         let mut sectors = 0;
         let mut industries = 0;
         for node in &placed {
@@ -1497,7 +1611,7 @@ mod tests {
                 Node::group("b", vec![Node::leaf("ba", 1.0), Node::leaf("bb", 1.0)]),
             ],
         );
-        let placed = layout(&tree, frame());
+        let placed = layout(&tree, frame(), OPEN);
         let leaves: Vec<&Placed> = placed
             .iter()
             .filter(|node| matches!(node.ink, Ink::Leaf))
@@ -1514,7 +1628,7 @@ mod tests {
         // A map that is one tile alone is a tile too, and not a frame around the
         // window.
         let only = Node::leaf("only", 1.0);
-        let alone = layout(&only, frame());
+        let alone = layout(&only, frame(), OPEN);
         assert_eq!(alone.len(), 1);
         assert!((outline_for(&alone[0]) - OUTLINE_LEAF).abs() < 1e-6);
     }
@@ -1533,7 +1647,7 @@ mod tests {
     fn a_level_takes_no_room_out_of_the_plane() {
         let outer = frame();
         let tree = sample_tree();
-        let placed = layout(&tree, outer);
+        let placed = layout(&tree, outer, OPEN);
         let area = |rect: Crop| f64::from(rect.width()) * f64::from(rect.height());
         // The tiles and the bands of the groups are the plane: no level keeps a
         // margin for the line it draws.
@@ -1566,7 +1680,7 @@ mod tests {
     #[test]
     fn a_boundary_between_two_tiles_shows_one_line() {
         let tree = sample_tree();
-        let placed = layout(&tree, frame());
+        let placed = layout(&tree, frame(), OPEN);
         let surface = TreemapSurface::from_tree(sample_tree());
         let image = surface.render_whole(0, 1.0).expect("a plane");
         let (width, height) = (image.width().raw() as usize, image.height().raw() as usize);
@@ -1635,14 +1749,14 @@ mod tests {
     #[test]
     fn a_leaf_label_takes_the_room_its_rect_leaves() {
         let big = leaf_at("ABCD12", region::crop(0.0, 0.0, 200.0, 120.0));
-        let (_, _, big_font) = leaf_label(&big).expect("a wide tile carries its label");
+        let (_, _, big_font) = leaf_label(&big, OPEN).expect("a wide tile carries its label");
         assert!(
             (big_font - FONT_LEAF).abs() < 1e-6,
             "a tile with room takes the cap of {FONT_LEAF}: {big_font}"
         );
 
         let small = leaf_at("ABCD12", region::crop(0.0, 0.0, 40.0, 14.0));
-        let (_, _, small_font) = leaf_label(&small).expect("a small tile still carries it");
+        let (_, _, small_font) = leaf_label(&small, OPEN).expect("a small tile still carries it");
         assert!(
             small_font < big_font && small_font > FONT_MIN,
             "a smaller tile takes a smaller label: {small_font} against {big_font}"
@@ -1661,7 +1775,7 @@ mod tests {
         // A tile that only holds a label below the size a reader could make out:
         // it keeps the word the list states, and a zoom is what reads it.
         let tiny = leaf_at("ABCD12", region::crop(0.0, 0.0, 24.0, 40.0));
-        let (_, baseline, font) = leaf_label(&tiny).expect("a small tile keeps its label");
+        let (_, baseline, font) = leaf_label(&tiny, OPEN).expect("a small tile keeps its label");
         assert!(
             (FONT_MIN..7.0).contains(&font),
             "a small tile takes a size the map used to drop: {font}"
@@ -1677,12 +1791,12 @@ mod tests {
 
         let narrow = leaf_at("ABCD12", region::crop(0.0, 0.0, 12.0, 40.0));
         assert!(
-            leaf_label(&narrow).is_none(),
+            leaf_label(&narrow, OPEN).is_none(),
             "a tile narrower than its run at the floor carries no label"
         );
         let squat = leaf_at("ABCD12", region::crop(0.0, 0.0, 60.0, 4.0));
         assert!(
-            leaf_label(&squat).is_none(),
+            leaf_label(&squat, OPEN).is_none(),
             "a tile no taller than the floor's line carries no label"
         );
     }
@@ -1692,9 +1806,9 @@ mod tests {
     /// window and one in a narrow group still fits its strip.
     #[test]
     fn a_group_band_grows_with_its_rect() {
-        let wide = band_for(region::crop(0.0, 0.0, 600.0, 300.0), 0, "Technology")
+        let wide = band_for(region::crop(0.0, 0.0, 600.0, 300.0), 0, "Technology", OPEN)
             .expect("a wide group carries a band");
-        let narrow = band_for(region::crop(0.0, 0.0, 80.0, 300.0), 0, "Technology")
+        let narrow = band_for(region::crop(0.0, 0.0, 80.0, 300.0), 0, "Technology", OPEN)
             .expect("a narrow group carries a band");
         assert!(
             wide.1 > narrow.1,
@@ -1718,7 +1832,7 @@ mod tests {
             );
         }
         assert!(
-            band_for(region::crop(0.0, 0.0, 30.0, 300.0), 0, "Technology").is_none(),
+            band_for(region::crop(0.0, 0.0, 30.0, 300.0), 0, "Technology", OPEN).is_none(),
             "a group too narrow for its run carries no band"
         );
     }
@@ -1726,7 +1840,7 @@ mod tests {
     #[test]
     fn a_group_carries_a_band_exactly_when_its_label_fits() {
         let tree = sample_tree();
-        let placed = layout(&tree, frame());
+        let placed = layout(&tree, frame(), OPEN);
         let banded: Vec<&Placed> = placed
             .iter()
             .filter(|p| matches!(p.ink, Ink::Group { .. }))
@@ -1739,6 +1853,134 @@ mod tests {
             assert!(group.rect.contains_rect(&band));
             assert!(band.height() < group.rect.height() / 2.0);
         }
+    }
+
+    /// The alternative zoom is the scale of the map's labels: a group's band
+    /// grows with the header it holds, so it hands its children the rect minus a
+    /// taller band and the tiles below lay themselves out again in what is left.
+    #[test]
+    fn a_higher_label_scale_takes_its_room_from_the_children() {
+        let tree = Node::group(
+            "Market",
+            vec![Node::group(
+                "Sector",
+                vec![
+                    Node::leaf("AAA", 3.0),
+                    Node::leaf("BBB", 2.0),
+                    Node::leaf("CCC", 1.0),
+                ],
+            )],
+        );
+        let outer = region::crop(0.0, 0.0, 600.0, 400.0);
+        let read = |labels: f32| -> (f32, f32, f32) {
+            let placed = layout(&tree, outer, labels);
+            let group = placed
+                .iter()
+                .find(|placed| matches!(placed.ink, Ink::Group { .. }))
+                .expect("the sector lands first");
+            let Ink::Group { band, font } = group.ink else {
+                panic!("the sector carries a band at {labels}")
+            };
+            let child = placed
+                .iter()
+                .find(|placed| matches!(placed.ink, Ink::Leaf))
+                .expect("a tile lands under the sector");
+            (font, band.height(), child.rect.height())
+        };
+        let (open_font, open_band, open_child) = read(OPEN);
+        let (big_font, big_band, big_child) = read(2.0);
+        assert!(
+            (big_font - open_font * 2.0).abs() < 1e-3,
+            "the header doubles with the scale: {big_font} against {open_font}"
+        );
+        assert!(
+            (big_band - open_band * 2.0).abs() < 1e-3,
+            "and its band grows with it: {big_band} against {open_band}"
+        );
+        assert!(
+            big_child < open_child,
+            "so a tile under it takes the room the band left: {big_child} against {open_child}"
+        );
+    }
+
+    /// The label scale is a ceiling and never a floor: a tile with room for a
+    /// larger word takes it, and a tile whose own rect decides the size keeps
+    /// that size at every level, because a caption that cannot grow is still the
+    /// word the tile carries.
+    #[test]
+    fn a_tile_caption_grows_only_into_the_room_its_rect_leaves() {
+        let roomy = leaf_at("ABCD12", region::crop(0.0, 0.0, 200.0, 120.0));
+        let (_, _, open) = leaf_label(&roomy, OPEN).expect("a wide tile carries its label");
+        let (_, _, bigger) = leaf_label(&roomy, 2.0).expect("and a larger one at a higher scale");
+        assert!(
+            (bigger - open * 2.0).abs() < 1e-3,
+            "a tile with room doubles its caption: {bigger} against {open}"
+        );
+
+        // A tile whose width holds its run at five units and no more: the scale
+        // raises the ceiling and its own room still answers the size.
+        let cramped = leaf_at("ABCD12", region::crop(0.0, 0.0, 30.0, 20.0));
+        let (_, _, small) = leaf_label(&cramped, OPEN).expect("a small tile carries its label");
+        let (_, _, same) = leaf_label(&cramped, TEXT_MAX).expect("and keeps it at the top");
+        assert!(
+            (same - small).abs() < 1e-3,
+            "a tile with no room keeps the size its rect gives it: {same} against {small}"
+        );
+        assert!(
+            small < FONT_LEAF,
+            "which is under the cap, so the scale was never what sized it"
+        );
+    }
+
+    /// The top of the scale grows the words a map has room for and never deletes
+    /// the ones it had: a scale that lifted the floor of a readable label would
+    /// drop every caption of a small tile, and the map would keep its headers and
+    /// no tiles.
+    #[test]
+    fn a_map_at_the_top_of_the_scale_still_labels_its_tiles() {
+        let tree = sample_tree();
+        let frame = DEFAULT_FRAME;
+        let captions = |labels: f32| {
+            laid_out(&tree, frame, labels)
+                .iter()
+                .filter(|placed| matches!(placed.ink, Ink::Leaf))
+                .filter(|placed| leaf_label(placed, labels).is_some())
+                .count()
+        };
+        let open = captions(OPEN);
+        let top = captions(TEXT_MAX);
+        assert!(open > 300, "the map labels {open} tiles at its own scale");
+        assert!(
+            top > open * 3 / 4,
+            "the top of the scale keeps the captions a tile can still hold: {top} against {open}"
+        );
+    }
+
+    /// The map's alternative zoom is the scale of its labels, and a level it does
+    /// not paint yet is a new list: the level it already paints costs no rebuild.
+    #[test]
+    fn a_label_scale_rebuilds_the_list_and_a_repeat_does_not() {
+        let surface = TreemapSurface::from_tree(sample_tree());
+        assert_eq!(
+            surface.alt_zoom(),
+            Some(TEXT_RANGE),
+            "a map states the levels its labels move between"
+        );
+        let open = surface.display(0).unwrap().expect("a map lists itself");
+        assert!(!surface.set_alt_zoom(OPEN), "a map opens at 1.0");
+        assert!(surface.set_alt_zoom(2.0), "a level it never painted");
+        let zoomed = surface.display(0).unwrap().expect("a map lists itself");
+        assert!(
+            !Arc::ptr_eq(&open, &zoomed),
+            "the list of the new level is a new one"
+        );
+        assert!(!surface.set_alt_zoom(2.0), "the level it paints already");
+        assert!(Arc::ptr_eq(&zoomed, &surface.display(0).unwrap().unwrap()));
+        // The stops are the map's own, so a caller that measures its level
+        // elsewhere cannot push the text past what a rect can hold.
+        assert!(surface.set_alt_zoom(TEXT_MAX * 4.0));
+        assert!(!surface.set_alt_zoom(TEXT_MAX), "it landed on the stop");
+        assert_eq!(surface.alt_zoom(), Some(TEXT_RANGE));
     }
 
     #[test]
@@ -1794,7 +2036,7 @@ mod tests {
         let tree = sample_tree();
         let shape = |w: f32| -> Vec<(String, [f32; 4])> {
             let frame = Size { w, h: 800.0 };
-            laid_out(&tree, frame)
+            laid_out(&tree, frame, OPEN)
                 .iter()
                 .map(|placed| {
                     (
@@ -1813,7 +2055,7 @@ mod tests {
         // The map still covers the whole plane it is laid out for.
         for w in [1280.0, 1281.0, 1295.0, 1296.0, 1303.0] {
             let frame = region::crop(0.0, 0.0, w, 800.0);
-            for placed in laid_out(&tree, Size { w, h: 800.0 }) {
+            for placed in laid_out(&tree, Size { w, h: 800.0 }, OPEN) {
                 assert!(
                     inside(placed.rect, frame),
                     "{:?} leaves the frame of {w}",
@@ -1930,7 +2172,7 @@ mod tests {
         let list = surface.display(0).expect("a list").expect("some");
         let frame = surface.bounds(0).expect("a frame");
         let tree = sample_tree();
-        let placed = layout(&tree, frame.whole());
+        let placed = layout(&tree, frame.whole(), OPEN);
         // The paper, then one rect per tile: every placed node fills one.
         let rects = list
             .iter()
@@ -2058,7 +2300,7 @@ mod tests {
             return;
         };
         let tree = sample_tree();
-        let placed = layout(&tree, frame());
+        let placed = layout(&tree, frame(), OPEN);
         // What both painters place, in the order `primitives` walks the layout:
         // the label, whether it centers, the x it is anchored at, and the
         // baseline it sits on.
@@ -2074,7 +2316,7 @@ mod tests {
                 // The placement is the rect's and not `leaf_label`'s, so a
                 // caption that stopped centering in its rect would fail here
                 // even though both painters moved together.
-                Ink::Leaf => leaf_label(node).map(|(_, _, font)| {
+                Ink::Leaf => leaf_label(node, OPEN).map(|(_, _, font)| {
                     let rect = node.rect;
                     (
                         node.node.label.as_str(),
@@ -2086,13 +2328,13 @@ mod tests {
                 Ink::Bare => None,
             })
             .collect();
-        let list = primitives(&placed, DEFAULT_FRAME);
+        let list = primitives(&placed, DEFAULT_FRAME, OPEN);
         let runs: Vec<&Primitive> = list
             .iter()
             .filter(|primitive| matches!(primitive, Primitive::Glyphs { .. }))
             .collect();
         assert_eq!(wanted.len(), runs.len(), "one run per labelled node");
-        let document = svg(&placed, DEFAULT_FRAME);
+        let document = svg(&placed, DEFAULT_FRAME, OPEN);
         // The attributes of each text element, never its label: a label is what
         // follows the first `>`, and a word of it could read like an attribute.
         let written: Vec<(bool, f32, f32)> = document
@@ -2228,8 +2470,8 @@ mod tests {
     #[test]
     fn the_document_names_the_paper_and_a_group_label() {
         let tree = sample_tree();
-        let placed = layout(&tree, frame());
-        let document = svg(&placed, DEFAULT_FRAME);
+        let placed = layout(&tree, frame(), OPEN);
+        let document = svg(&placed, DEFAULT_FRAME, OPEN);
         assert!(document.starts_with("<svg "));
         assert!(document.ends_with("</svg>"));
         assert!(document.contains(&format!("#{:02x}{:02x}{:02x}", PAPER.r, PAPER.g, PAPER.b)));
@@ -2243,7 +2485,7 @@ mod tests {
             "Oil & <Gas>",
             vec![Node::leaf("a&b", 1.0), Node::leaf("c<d", 1.0)],
         );
-        let document = svg(&layout(&tree, frame()), DEFAULT_FRAME);
+        let document = svg(&layout(&tree, frame(), OPEN), DEFAULT_FRAME, OPEN);
         assert!(document.contains("a&amp;b"));
         assert!(document.contains("c&lt;d"));
         assert!(!document.contains("a&b"));
@@ -2252,8 +2494,8 @@ mod tests {
     #[test]
     fn the_shade_of_a_label_never_moves() {
         let tree = sample_tree();
-        let first = layout(&tree, frame());
-        let second = layout(&tree, frame());
+        let first = layout(&tree, frame(), OPEN);
+        let second = layout(&tree, frame(), OPEN);
         let colors: Vec<Color> = first.iter().map(|p| p.fill).collect();
         assert_eq!(colors, second.iter().map(|p| p.fill).collect::<Vec<_>>());
     }
