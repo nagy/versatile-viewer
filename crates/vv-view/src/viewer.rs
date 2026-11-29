@@ -791,6 +791,7 @@ impl Viewer {
                 target_pan: Vec2::ZERO,
                 view_scale: None,
                 alt_zoom: 1.0,
+                alt_zoom_target: 1.0,
                 viewport: None,
                 zoom_anchor: None,
                 angle: 0.0,
@@ -2554,11 +2555,14 @@ impl Viewer {
                 let wheel = self.input.wheel_move();
                 if wheel != 0.0 {
                     if alt_zooms {
-                        // Ctrl and the wheel is the source's own zoom, one
-                        // discrete notch at a time, so the map rearranges under
-                        // the hand that scrolls it.
+                        // Ctrl and the wheel names the source's own zoom, one
+                        // discrete notch at a time, and the level on screen walks
+                        // to it over the ease below: a map that laid itself out
+                        // again on the notch alone read as a jump, and the frames
+                        // between are the map rearranging under the hand that
+                        // scrolls it.
                         let factor = ALT_ZOOM_STEP.powf(wheel);
-                        self.st.set_alt_zoom(self.st.alt_zoom * factor);
+                        self.st.aim_alt_zoom(self.st.alt_zoom_target * factor);
                     } else {
                         let factor = 1.25f32.powf(wheel);
                         self.st.zoom = ZoomMode::Free(
@@ -2569,6 +2573,12 @@ impl Viewer {
                         self.st.zoom_anchor = Some(self.input.cursor_position());
                     }
                 }
+                // The source's own zoom follows the level a notch named with the
+                // same ease the picture's scale follows its own, so a wheel glide
+                // lays the map out on the frames between the two levels.
+                // A held key already moved the level itself and wrote the target
+                // beside it, so this stands still under a hold.
+                self.st.ease_alt_zoom(alpha);
                 // A pan rides the captured pointer (the left drag, or a held
                 // `f`), and a zoom hold leaves it alone.
                 // The drag delta is already per-frame, and piling the 50 ms
