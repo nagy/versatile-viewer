@@ -458,6 +458,16 @@ pub struct ViewState {
     /// Bumped on every open, every n/p step and every return to the grid, so
     /// the result of a worker for an earlier image drops instead of landing.
     pub crop_gen: u64,
+    /// How many pictures the view has taken over, so the holder of a paint for
+    /// the picture before it can tell.
+    ///
+    /// [`Self::close_crop`] bumps it, and every takeover runs that: an open, an
+    /// `n`/`p` step, a return to the grid, a pushed picture and an installed
+    /// scene.
+    /// A window that moved is not one: a source whose plane follows the window
+    /// lays itself out again and stays the same picture, so the display pass
+    /// keeps the paint it holds (see `vv_gpu::display::SceneView::forget`).
+    pub picture_gen: u64,
     /// The region and scale the window needed when the debounce last saw it
     /// move.
     pub crop_seen: Option<region::Patch>,
@@ -960,6 +970,7 @@ impl ViewState {
     /// viewport goes with it: a viewport belongs to the list it framed, and the
     /// next picture or document fits its own plane.
     pub fn close_crop(&mut self) {
+        self.picture_gen = self.picture_gen.wrapping_add(1);
         self.source = None;
         self.scene = None;
         self.scene_box = None;
@@ -2161,6 +2172,20 @@ struct Worker {
 }
 
 impl ListPass {
+    /// Forget the picture on screen, because the view took another picture over.
+    ///
+    /// The pass places the paint it holds where the next frame puts the same
+    /// surface units, which is the map of a window that moved under one source
+    /// and the file before it stretched over the plane of the file it stepped
+    /// to, and it keeps painting the encode it holds while a worker writes the
+    /// next one, which for two files of one page size is the file before it
+    /// again (see `vv_gpu::display::SceneView::forget`).
+    pub(crate) fn forget(&mut self) {
+        if let Some(view) = self.built.as_mut() {
+            view.forget();
+        }
+    }
+
     /// Draw `list` over the window, and answer whether it drew.
     ///
     /// The list is written in surface units and `frame` maps them onto the
@@ -2299,12 +2324,21 @@ impl ListPass {
         let Some(worker) = self.worker.as_ref() else {
             return;
         };
-        if self.pending.is_none() {
+        let Some(asked) = self.pending.as_ref() else {
             return;
-        }
+        };
         match worker.answers.try_recv() {
             Ok(Some(prepared)) => {
+                // An answer for another list is a stale one: the view took
+                // another picture over and forgot this encode (see
+                // [`crate::display::SceneView::forget`]), and the pass would
+                // paint the file before it for every frame of a plane the two
+                // share (see [`crate::display::SceneView::paints_held`]).
+                let answers = prepared.answers(asked);
                 self.pending = None;
+                if !answers {
+                    return;
+                }
                 if let Some(view) = self.built.as_mut() {
                     view.install(prepared);
                 }
@@ -3058,6 +3092,43 @@ mod tests {
         );
     }
 
+    /// A picture the view takes over is counted, and a window that moved is not
+    /// one.
+    ///
+    /// The display pass keeps the paint of the picture it drew last, and a
+    /// frame of another plane places that paint over the new one, so a view that
+    /// took another picture over tells the pass to drop it (see
+    /// [`crate::viewer::Viewer`] and `vv_gpu::display::SceneView::forget`).
+    /// A source whose plane follows the window lays itself out again under the
+    /// same picture, so a resize keeps the paint and the count.
+    #[test]
+    fn a_picture_taken_over_is_counted_and_a_window_that_moved_is_not() {
+        use vv_source::treemap::{TreemapSurface, sample_tree};
+
+        let mut st = view_state();
+        let map = TreemapSurface::from_tree(sample_tree());
+        let plane = map.bounds(0).expect("the plane");
+        st.img = plane;
+        st.adopt_source(Some(Arc::new(map)));
+        // The adopt itself is a takeover: the view holds another picture.
+        let counted = st.picture_gen;
+        assert!(counted > 0, "taking a source over is counted");
+        assert!(
+            st.frame_window(Vec2::new(640.0, 480.0)),
+            "a treemap answers a new plane for the window"
+        );
+        assert_eq!(
+            st.picture_gen, counted,
+            "a plane that follows the window is the same picture"
+        );
+        st.close_crop();
+        assert_eq!(
+            st.picture_gen,
+            counted + 1,
+            "a view that drops its source holds another picture"
+        );
+    }
+
     #[test]
     fn a_books_cell_picture_never_covers_its_plane() {
         // A grid cell of a document holds page 0, and the image view opens the
@@ -3558,6 +3629,7 @@ mod tests {
             crop: None,
             crop_pending: false,
             crop_gen: 0,
+            picture_gen: 0,
             crop_seen: None,
             crop_quiet_at: Instant::now(),
             crop_tx,

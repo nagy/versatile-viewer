@@ -190,6 +190,20 @@ pub struct Prepared {
     base: Base,
 }
 
+impl Prepared {
+    /// Whether this encode answers `ask`.
+    ///
+    /// A view that takes another picture over forgets the encode it asked for
+    /// (see [`SceneView::forget`]), and the answer a worker writes anyway
+    /// belongs to the file before it: [`SceneView::paints_held`] reads the plane
+    /// and never the list, so an answer installed for a picture the view left
+    /// would paint that one, sharp and in place, until the next encode landed.
+    #[must_use]
+    pub fn answers(&self, ask: &Ask) -> bool {
+        Arc::ptr_eq(&self.base.list, &ask.list)
+    }
+}
+
 /// One display-list pass: the `vello` renderer, its window-sized target and the
 /// pictures of the list it draws.
 pub struct SceneView {
@@ -340,6 +354,11 @@ pub enum Fallback {
     /// (a treemap mid-drag), or a source that holds no patch yet. The
     /// alternative is the window background or a whole-plane texture of the
     /// window before, and a paint that lags in sharpness beats both.
+    /// That paint is the picture of the plane its own frame was made for, so a
+    /// view that takes another picture over drops it before it asks
+    /// ([`SceneView::forget`]): the file before a step has no picture of the
+    /// new plane to offer, and stretching it over one shows a document the
+    /// reader left.
     LastPaint,
 }
 
@@ -955,6 +974,26 @@ impl SceneView {
     pub fn install(&mut self, prepared: Prepared) {
         self.base = prepared.scene;
         self.encoded = Some(prepared.base);
+    }
+
+    /// Forget the picture on screen, so the next frame paints the list it is
+    /// given instead of this one.
+    ///
+    /// The paint covers the plane its own frame was made for, and a frame of
+    /// another plane places it over that one (see [`paint_place`]): for a
+    /// source whose plane follows the window that is the map of the window
+    /// before it, and for a view that took another picture over it is the file
+    /// before it, stretched across the plane it stepped to.
+    /// The encode goes with the paint, because [`Self::paints_held`] keeps the
+    /// frame painting while a worker writes the next encode and it reads the
+    /// plane and never the list: two files of one page size measure one plane,
+    /// so a pass that kept its encode would paint the file the reader left,
+    /// sharp and in place, until the new encode landed.
+    /// Only the caller knows that another picture took the window over, so it
+    /// says so here rather than the pass guessing from the planes.
+    pub fn forget(&mut self) {
+        self.drawn = None;
+        self.encoded = None;
     }
 
     /// Take the encode half of the pass, so a caller can run it on a worker.
@@ -3019,6 +3058,38 @@ mod tests {
             count(&mut work, primitive, &mut faces);
         }
         work
+    }
+
+    /// An encode answers the ask it was made for, and no other.
+    ///
+    /// A view that takes another picture over forgets the encode it asked a
+    /// worker for, and the answer that worker writes anyway belongs to the file
+    /// before it: `ListPass::settle_encode` drops it instead of installing it,
+    /// because the pass paints the encode it holds for any plane that matches
+    /// and never for a list (`SceneView::paints_held`).
+    #[test]
+    fn an_encode_answers_only_the_ask_it_was_made_for() {
+        let mut encoder = Encoder::blank();
+        let ask = |x: f64| Ask {
+            list: Arc::from(vec![Primitive::Rect {
+                rect: kurbo::Rect::new(x, 10.0, x + 20.0, 30.0),
+                paint: solid(),
+            }]),
+            plane: (100.0, 100.0),
+            band: kurbo::Rect::new(0.0, 0.0, 100.0, 100.0),
+            scale: 1.0,
+            holds: false,
+        };
+        let asked = ask(0.0);
+        let prepared = asked
+            .clone()
+            .prepare(&mut encoder)
+            .expect("the list encodes");
+        assert!(prepared.answers(&asked), "an encode answers its own ask");
+        assert!(
+            !prepared.answers(&ask(0.0)),
+            "another list is another ask, however alike the primitives read"
+        );
     }
 
     /// A page of a book: a wave of curves inside its own slot of the plane.
