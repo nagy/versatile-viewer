@@ -690,6 +690,10 @@ pub struct Viewer {
     // --- frame-loop latches ---
     /// The grid entry whose title the window shows now.
     title_open_id: Option<u64>,
+    /// The picture [`ViewState::picture_gen`] counted when the display pass last
+    /// saw it, so a frame that finds another one tells the pass to drop the
+    /// paint it holds for the picture before it (see [`ListPass::forget`]).
+    painted_gen: u64,
     /// Set when the viewer exits entirely.
     quit: bool,
     /// One spread step per press: a step disarms the next one, and the release
@@ -815,6 +819,7 @@ impl Viewer {
                 crop: None,
                 crop_pending: false,
                 crop_gen: 0,
+                picture_gen: 0,
                 crop_seen: None,
                 crop_quiet_at: Instant::now(),
                 crop_tx,
@@ -830,6 +835,7 @@ impl Viewer {
             keys: true,
             input: Input::default(),
             title_open_id: None,
+            painted_gen: 0,
             recolor: false,
             quit: false,
             spread_armed: true,
@@ -2929,6 +2935,18 @@ impl Viewer {
             } else {
                 Fallback::LastPaint
             };
+            // The pass holds the paint of the picture it drew last, and a frame
+            // of another plane places that paint over this one: a step to the
+            // next file would show the file before it stretched across the file
+            // it landed on until the first encode came back (see
+            // `vv_gpu::display::Fallback`).
+            // A window that moved is not another picture, so the counter tells
+            // the two apart and the plane does not: a source whose plane follows
+            // the window lays itself out again and keeps its paint.
+            if self.st.picture_gen != self.painted_gen {
+                self.painted_gen = self.st.picture_gen;
+                self.scene_pass.forget();
+            }
             let listed = match (
                 self.st.scene.clone(),
                 self.st.frame(Vec2::new(win_w, win_h)),

@@ -4528,6 +4528,175 @@ fn a_document_opened_from_the_grid_keeps_its_page_in_its_slot() {
     assert!(landed, "the page paints in the slot it fills");
 }
 
+/// A step to the next document never shows the file before it stretched over
+/// the window.
+///
+/// The display pass keeps the paint of the picture it drew last and places it
+/// where the next frame puts the same surface units, which is the map a window
+/// that moved under one source needs (see `display::Fallback::LastPaint`).
+/// A document that is opening holds no patch of its first spread yet, so the
+/// frame that hands the pass the new list asks it to keep that paint, and the
+/// pass stretched the one-page file over the plane of the four-page book, text
+/// and all, until the spread painted.
+/// The view takes another picture over there, and only the view knows it, so it
+/// tells the pass to drop the paint (`ViewState::picture_gen`).
+/// The cover of the book carries four thousand paths, so its spread render
+/// outlasts the list workers a step starts and the frames that used to stretch
+/// are frames a test reaches.
+#[test]
+#[ignore = "needs a Vulkan device"]
+fn a_step_between_two_documents_keeps_the_file_before_it_out_of_the_window() {
+    fn frame(viewer: &mut vv_view::viewer::Viewer, canvas: &Canvas, host: &mut NullHost) -> Pixels {
+        let view = canvas
+            .target
+            .create_view(&wgpu::TextureViewDescriptor::default());
+        viewer
+            .render(host, &view, canvas.size, 0.016)
+            .expect("the frame renders");
+        std::thread::sleep(std::time::Duration::from_millis(16));
+        canvas.read()
+    }
+
+    let canvas = canvas!(800, 600);
+    let dir = tempfile::tempdir().expect("a temp dir");
+    // A one-page document: white paper with a band of ink.
+    let one = "1 1 1 rg\n0 0 64 64 re f\n0 0 0 rg\n4 4 56 8 re f\n";
+    std::fs::write(dir.path().join("a.pdf"), pdf_with(1, one, "")).expect("write the pdf");
+    // A four-page book whose cover carries many paths, so its spread render is
+    // slower than the walk of its own list.
+    let mut cover = String::from("1 1 1 rg\n");
+    for i in 0..4000 {
+        let _ = writeln!(cover, "{} {} 1 1 re f", i % 64, (i / 64) % 64);
+    }
+    let paper = "1 1 1 rg\n0 0 64 64 re f\n";
+    std::fs::write(dir.path().join("b.pdf"), pdf_with(4, &cover, paper)).expect("write the pdf");
+
+    // A directory launch lists before any decode, so it keeps the default window
+    // size and shows the grid: the one-page file opens from a cell.
+    let launch = vv_view::viewer::Launch::open(dir.path(), true).expect("the launch opens");
+    assert_eq!(launch.window_size(), (1024, 768));
+    let mut viewer = vv_view::viewer::Viewer::new(
+        canvas.device.clone(),
+        canvas.queue.clone(),
+        FORMAT,
+        canvas.device.limits().max_texture_dimension_2d,
+        launch,
+        canvas.size,
+    );
+    let mut host = NullHost;
+    // Let the grid decode both cells, then open the one-page file.
+    for _ in 0..60 {
+        let _ = frame(&mut viewer, &canvas, &mut host);
+    }
+    host.press(&mut viewer, winit::keyboard::KeyCode::Enter);
+    for _ in 0..120 {
+        let _ = frame(&mut viewer, &canvas, &mut host);
+        if viewer.listed() {
+            break;
+        }
+    }
+    assert!(
+        viewer.listed(),
+        "the one-page document draws its list before the step"
+    );
+
+    // The cover row of the book fills the window's width at this fit: its left
+    // slot is the window background and its right slot holds the cover, so a
+    // pixel of the left slot is background until a stretched page reaches it.
+    host.press(&mut viewer, winit::keyboard::KeyCode::KeyN);
+    let (left_slot, right_slot) = ((320, 100), (600, 100));
+    let background = [0x06, 0x23, 0x29, 0xff];
+    let mut landed = false;
+    for _ in 0..120 {
+        let pixels = frame(&mut viewer, &canvas, &mut host);
+        assert_eq!(
+            pixels.at(left_slot.0, left_slot.1),
+            background,
+            "the plane of the book keeps the window background in the slot beside its cover"
+        );
+        landed = landed || pixels.at(right_slot.0, right_slot.1) == [255, 255, 255, 255];
+    }
+    assert!(landed, "the cover of the book paints in its own slot");
+}
+
+/// A step between two files of one page size never shows the file before it
+/// either.
+///
+/// The pass keeps painting the encode it holds while a worker writes the next
+/// one, and `paints_held` reads the plane and never the list: two files of one
+/// page size measure one plane, so a view that dropped only the paint on screen
+/// still showed the encode of the file the reader left, sharp and in place,
+/// until the new encode landed. `SceneView::forget` drops both.
+#[test]
+#[ignore = "needs a Vulkan device"]
+fn a_step_between_two_files_of_one_plane_keeps_the_file_before_it_out_of_the_window() {
+    fn frame(viewer: &mut vv_view::viewer::Viewer, canvas: &Canvas, host: &mut NullHost) -> Pixels {
+        let view = canvas
+            .target
+            .create_view(&wgpu::TextureViewDescriptor::default());
+        viewer
+            .render(host, &view, canvas.size, 0.016)
+            .expect("the frame renders");
+        std::thread::sleep(std::time::Duration::from_millis(16));
+        canvas.read()
+    }
+
+    let canvas = canvas!(800, 600);
+    let dir = tempfile::tempdir().expect("a temp dir");
+    // One 64 by 64 page with its left half in ink, and one of the same size in
+    // white, whose many paths keep its encode off the window for a few frames.
+    let ink = "1 1 1 rg\n0 0 64 64 re f\n0 0 0 rg\n0 0 32 64 re f\n";
+    std::fs::write(dir.path().join("a.pdf"), pdf_with(1, ink, "")).expect("write the pdf");
+    let mut paper = String::from("1 1 1 rg\n0 0 64 64 re f\n");
+    for i in 0..4000 {
+        let _ = writeln!(paper, "{} {} 1 1 re f", i % 64, (i / 64) % 64);
+    }
+    std::fs::write(dir.path().join("b.pdf"), pdf_with(1, &paper, "")).expect("write the pdf");
+
+    let launch = vv_view::viewer::Launch::open(dir.path(), true).expect("the launch opens");
+    let mut viewer = vv_view::viewer::Viewer::new(
+        canvas.device.clone(),
+        canvas.queue.clone(),
+        FORMAT,
+        canvas.device.limits().max_texture_dimension_2d,
+        launch,
+        canvas.size,
+    );
+    let mut host = NullHost;
+    for _ in 0..60 {
+        let _ = frame(&mut viewer, &canvas, &mut host);
+    }
+    host.press(&mut viewer, winit::keyboard::KeyCode::Enter);
+    let mut inked = false;
+    for _ in 0..120 {
+        let pixels = frame(&mut viewer, &canvas, &mut host);
+        inked = inked || pixels.at(250, 300) == [0, 0, 0, 255];
+        if viewer.listed() && inked {
+            break;
+        }
+    }
+    assert!(
+        inked && viewer.listed(),
+        "the first document draws its ink from its list before the step"
+    );
+
+    // The page fits the window at 600 by 600 with its left half in ink, and the
+    // second file is white there, so a pixel of that half is ink only while the
+    // file the reader left is on screen.
+    host.press(&mut viewer, winit::keyboard::KeyCode::KeyN);
+    let mut white = false;
+    for _ in 0..120 {
+        let pixels = frame(&mut viewer, &canvas, &mut host);
+        assert_ne!(
+            pixels.at(250, 300),
+            [0, 0, 0, 255],
+            "the file before the step keeps off the window"
+        );
+        white = white || pixels.at(250, 300) == [255, 255, 255, 255];
+    }
+    assert!(white, "the second file paints its own page");
+}
+
 /// A `Viewer` paints into a texture its host owns.
 ///
 /// This is the stage-2 seam end to end: a device with no surface, a launch, a
