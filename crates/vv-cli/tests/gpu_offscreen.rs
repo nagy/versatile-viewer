@@ -2013,6 +2013,93 @@ fn a_treemap_opened_from_the_grid_repaints_its_fallback_picture() {
 /// A blue 16 px square, which is a grid cell beside a map.
 const SMALL_SVG: &str = r##"<svg xmlns="http://www.w3.org/2000/svg" width="16" height="16"><rect width="16" height="16" fill="#0000ff"/></svg>"##;
 
+/// The zoom a reader sets on a cell's thumbnail stays when the sharp picture
+/// lands.
+///
+/// An open whose own decode is still on its way shows the cell's thumbnail, so
+/// the view measures a plane and a reader can press `e` while the picture is
+/// still soft. The frame that swaps the decoded texture in re-enters
+/// `show_entry`, which resets the view for a fresh image, and the fit-width the
+/// reader chose jumped back to fit-all the moment the picture got sharp.
+#[test]
+#[ignore = "needs a Vulkan device"]
+fn a_landed_decode_keeps_the_zoom_set_on_the_thumbnail() {
+    let (win_w, win_h) = (800, 600);
+    let canvas = canvas!(win_w, win_h);
+    let dir = tempfile::tempdir().expect("a temp dir");
+    // A tall picture of many shapes, so its own raster lands frames after the
+    // grid's thumbnail and after the keys below.
+    std::fs::write(dir.path().join("a.svg"), tall_svg()).expect("write the svg");
+    std::fs::write(dir.path().join("b.svg"), SMALL_SVG).expect("write the svg");
+    let launch = vv_view::viewer::Launch::open(dir.path(), true).expect("the launch opens");
+    let mut viewer = vv_view::viewer::Viewer::new(
+        canvas.device.clone(),
+        canvas.queue.clone(),
+        FORMAT,
+        canvas.device.limits().max_texture_dimension_2d,
+        launch,
+        canvas.size,
+    );
+    let mut host = NullHost;
+    // Let the grid measure both cells and decode their thumbnails, so the open
+    // shows the tall one's thumbnail at once.
+    for _ in 0..40 {
+        shot_frame(&canvas, &mut viewer, &mut host, 0.016, true);
+    }
+    host.press(&mut viewer, winit::keyboard::KeyCode::Enter);
+    shot_frame(&canvas, &mut viewer, &mut host, 0.016, true);
+    // Fit width, which a portrait picture shows at a scale no fit-all gives.
+    host.press(&mut viewer, winit::keyboard::KeyCode::KeyE);
+    for _ in 0..40 {
+        shot_frame(&canvas, &mut viewer, &mut host, 0.016, true);
+    }
+    let (width, height) = viewer.image_size();
+    assert!(width > 0 && height > 0, "the plane measures the picture");
+    let want = win_w as f32 / width as f32;
+    let got = viewer.status().scale.expect("a measured scale");
+    assert!(
+        (got.x - want).abs() < 0.005,
+        "fit width is {want} and the view shows {}",
+        got.x
+    );
+    // The picture's own raster lands in one of these frames, and the view keeps
+    // the zoom the reader gave it.
+    for i in 0..240 {
+        shot_frame(&canvas, &mut viewer, &mut host, 0.016, true);
+        let got = viewer.status().scale.expect("a measured scale");
+        assert!(
+            (got.x - want).abs() < 0.005,
+            "frame {i}: the sharp picture moved the zoom to {} from {want}",
+            got.x
+        );
+    }
+}
+
+/// A tall picture of many shapes: its own raster costs more than a grid cell's
+/// thumbnail, so the takeover lands after the keys a test presses.
+fn tall_svg() -> String {
+    use std::fmt::Write as _;
+
+    let mut svg =
+        String::from(r#"<svg xmlns="http://www.w3.org/2000/svg" width="1200" height="2000">"#);
+    for row in 0..40 {
+        for col in 0..8 {
+            let (x, y) = (col * 150, row * 50);
+            let shade = if (row + col) % 2 == 0 {
+                "#202020"
+            } else {
+                "#e0e0e0"
+            };
+            let _ = write!(
+                svg,
+                r#"<rect x="{x}" y="{y}" width="140" height="40" fill="{shade}"/>"#
+            );
+        }
+    }
+    svg.push_str("</svg>");
+    svg
+}
+
 /// Run one frame of `viewer`, and optionally let the wall clock pass.
 ///
 /// The region patch waits for the view to hold still, so a settle needs the wall

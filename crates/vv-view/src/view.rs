@@ -2834,6 +2834,12 @@ pub fn put_back_view(
 /// With `set_scale_now`, the code sets the initial fit scale at once,
 /// because the caller frame skips the per-frame scale math (it ran earlier).
 /// `win` is the window size in pixels.
+///
+/// The takeover for the entry already open is the one call that keeps the
+/// view: a reader who pressed a zoom key on the thumbnail it shows had that
+/// thumbnail in front of them for the whole decode, so the sharp picture lands
+/// at the zoom, the pan and the turn they set rather than snapping back to the
+/// fit of a fresh open.
 pub fn show_entry(
     st: &mut ViewState,
     grid: &mut Grid,
@@ -2860,12 +2866,22 @@ pub fn show_entry(
             e.no_full,
         )
     };
+    // The takeover is this function run again for the entry already open, and
+    // the reader has had that entry's thumbnail in front of them since the
+    // open: their zoom, their pan and their turn stay.
+    // A fresh image starts fit-all, upright, with no selection and no patch of
+    // the one before it.
+    let takeover = st.open_id == Some(id) && st.mode == Mode::Image;
     st.open_id = Some(id);
     st.mode = Mode::Image;
     st.cell_box = None;
-    st.reset_view();
+    if !takeover {
+        st.reset_view();
+    }
     // A new image starts with no region patch: the source request names what
     // the window shows.
+    // The takeover asks again too, because a plane that moved retired the
+    // generation the open's own request named, and this is the ask that lands.
     st.request_source(&source);
     if let Some(tex) = tex {
         // A kept full-res texture is a whole plane, never a book.
