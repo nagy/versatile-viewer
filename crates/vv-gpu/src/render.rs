@@ -427,7 +427,7 @@ impl Renderer {
     ///
     /// # Errors
     ///
-    /// Returns [`SceneError`] when vello refuses the device.
+    /// Returns [`crate::display::SceneError`] when vello refuses the device.
     pub fn display_pass(
         &self,
         device: &wgpu::Device,
@@ -503,7 +503,9 @@ impl Renderer {
     /// The color the next frame clears to.
     ///
     /// The view sets it once per frame, so the window background and the grid
-    /// gaps never disagree.
+    /// gaps never disagree. The letterbox bars around a picture come from this
+    /// same color, and a source that states a paper fills that paper into its
+    /// own pixels, so no clear color ever follows a picture.
     pub fn set_clear(&mut self, color: Color) {
         self.clear = color;
     }
@@ -551,7 +553,7 @@ impl Renderer {
     ///
     /// The ring covers the outer band of the rect, so a cell ring never spills
     /// into the gap between two cells.
-    /// The four bands of [`ring`] tile the outline, so the corners close with
+    /// The four bands of `ring` tile the outline, so the corners close with
     /// no notch and take one coat.
     pub fn stroke_rect(&mut self, rect: Rect, thickness: f32, color: Color) {
         for quad in ring(rect, thickness) {
