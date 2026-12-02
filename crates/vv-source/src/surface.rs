@@ -29,7 +29,7 @@ use crate::{
     draw::Color,
     error::DecodeError,
     region,
-    scene::Primitive,
+    scene::{Paint, Primitive},
     sign::{self, SignError},
 };
 
@@ -896,6 +896,27 @@ impl VectorSurface {
     fn paper_rgba(&self) -> Option<[u8; 4]> {
         self.background.map(|c| [c.r, c.g, c.b, c.a])
     }
+
+    /// The list with the paper of the rule under it, when the rule names one.
+    ///
+    /// The raster path fills that paper into the pixels (see
+    /// [`Self::paper_rgba`]), so a list without it shows the window background
+    /// where the tree paints nothing, and a diagram loses its page on the frame
+    /// the list takes over. A `.svg` file states no paper, because it paints its
+    /// own page.
+    fn papered(&self, list: Arc<[Primitive]>) -> Arc<[Primitive]> {
+        let Some(color) = self.background else {
+            return list;
+        };
+        let (w, h) = self.vector.base_size();
+        let mut out = Vec::with_capacity(list.len() + 1);
+        out.push(Primitive::Rect {
+            rect: kurbo::Rect::new(0.0, 0.0, f64::from(w.as_f32()), f64::from(h.as_f32())),
+            paint: Paint::Solid(color),
+        });
+        out.extend_from_slice(&list);
+        Arc::from(out)
+    }
 }
 
 impl Surface for VectorSurface {
@@ -955,7 +976,7 @@ impl Surface for VectorSurface {
             return Err(SurfaceError::Plane(plane));
         }
         match self.vector.primitives() {
-            Ok(list) => Ok(Some(list)),
+            Ok(list) => Ok(Some(self.papered(list))),
             Err(why) => {
                 // The document keeps the raster path, so its picture stays
                 // exactly what it was before this source could answer a list at
@@ -1081,6 +1102,43 @@ mod tests {
         let path = dir.join(name);
         std::fs::write(&path, body).unwrap();
         path
+    }
+
+    #[test]
+    fn a_converted_picture_lists_its_paper_first() {
+        // A rule's paper rides the pixels of the raster path, so the list of the
+        // same tree carries it too: without it the window background shows where
+        // the diagram paints nothing, and the picture changes on the frame the
+        // list takes over.
+        let dir = temp_dir();
+        let svg = write_svg(dir.path(), "diagram.svg", SQUARE);
+        let paper = Color::new(0xff, 0xff, 0xff, 0xff);
+        let painted = VectorSurface::open(&svg)
+            .expect("a document opens")
+            .with_background(paper);
+        let list = painted
+            .display(0)
+            .expect("a list")
+            .expect("a diagram lists");
+        let Primitive::Rect { rect, paint } = &list[0] else {
+            panic!("the paper comes first: {list:?}");
+        };
+        assert_eq!(paint, &Paint::Solid(paper));
+        let plane = painted.bounds(0).expect("the plane measures");
+        assert_eq!(
+            (rect.x0, rect.y0, rect.x1, rect.y1),
+            (0.0, 0.0, f64::from(plane.w), f64::from(plane.h)),
+            "the paper is the whole plane"
+        );
+        // A `.svg` file states no paper: it paints its own page, and the window
+        // background shows where it paints nothing.
+        let plain = VectorSurface::open(&svg).expect("a document opens");
+        let bare = plain.display(0).expect("a list").expect("a diagram lists");
+        assert_eq!(
+            list.len(),
+            bare.len() + 1,
+            "the paper is the one primitive a rule adds"
+        );
     }
 
     #[test]
