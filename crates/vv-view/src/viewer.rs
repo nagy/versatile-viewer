@@ -412,6 +412,16 @@ const fn open_initial(shows_grid: bool, single_plane: bool, entries: usize) -> O
     Some(0)
 }
 
+/// The entry a navigation step lands on, or `None` when it stays where it is.
+///
+/// A jump to the entry already open is no navigation: running the open path
+/// again would drop its source and display list, then build both again, which
+/// reads as a blink. An out-of-range step is no navigation either.
+fn navigation_target(cur: usize, delta: i64, entries: usize) -> Option<usize> {
+    let target = cur as i128 + i128::from(delta);
+    (target >= 0 && target < entries as i128 && target != cur as i128).then_some(target as usize)
+}
+
 /// The window title pieces shared by both launch modes.
 const SEP: &str = " \u{2013} ";
 const APP: &str = "versatile-viewer";
@@ -2295,9 +2305,7 @@ impl Viewer {
                     .and_then(|id| self.grid.as_ref().and_then(|g| g.index_of(id)));
                 if let Some(cur) = cur {
                     let n = self.grid.as_ref().unwrap().entries.len();
-                    let t = cur as i64 + delta;
-                    if t >= 0 && (t as usize) < n {
-                        let j = t as usize;
+                    if let Some(j) = navigation_target(cur, delta, n) {
                         put_back_view(
                             &mut self.grid,
                             &mut self.st.view_from_grid,
@@ -3118,7 +3126,7 @@ impl Viewer {
 
 #[cfg(test)]
 mod tests {
-    use super::{Capture, Launch, open_initial};
+    use super::{Capture, Launch, navigation_target, open_initial};
     use crate::draw::Vec2;
 
     /// One capture serves every gesture, so a left drag outlives the zoom it
@@ -3197,6 +3205,20 @@ mod tests {
         };
         assert!(r_hold.holds_capture());
         assert!(!r_hold.left_pan());
+    }
+
+    /// A jump to the open entry, and a step past either end, leaves the view
+    /// alone instead of running the open path again.
+    #[test]
+    fn navigation_to_the_open_entry_is_no_navigation() {
+        assert_eq!(navigation_target(4, 0, 5), None, "already on the last");
+        assert_eq!(navigation_target(0, 0, 1), None, "the only entry");
+        assert_eq!(navigation_target(0, 0, 5), None, "already on the first");
+        assert_eq!(navigation_target(4, 1, 5), None, "past the last");
+        assert_eq!(navigation_target(0, -1, 5), None, "before the first");
+        assert_eq!(navigation_target(4, -4, 5), Some(0), "last to first");
+        assert_eq!(navigation_target(0, 4, 5), Some(4), "first to last");
+        assert_eq!(navigation_target(2, -1, 5), Some(1), "one step back");
     }
 
     /// A pane that draws no grid opens the first entry of a directory.
