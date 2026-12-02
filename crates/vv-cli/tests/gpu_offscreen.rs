@@ -26,7 +26,9 @@
 //! - the transparent gutter of a book plane;
 //! - a treemap laid out for the window, which leaves no letterbox and no
 //!   background pixel, and its fallback picture after a re-layout;
-//! - the display-list pass a worker builds, whose first frames paint the plane.
+//! - the display-list pass a worker builds, whose first frames paint the plane;
+//! - a page step, whose frame of the press paints the plane behind the list and
+//!   never the window background.
 
 // The tests read and name window pixels as whole numbers, so a float rect
 // becomes a pixel index with one cast, and a dimension becomes an `f32`.
@@ -752,6 +754,8 @@ fn a_listed_pdf_page_lands_on_its_plane() {
                 frame: &frame,
                 size: canvas.size,
                 fallback: Fallback::Nothing,
+                ahead: [None; 2],
+                list_box: None,
             },
         )
         .expect("the list draws")
@@ -843,6 +847,8 @@ fn a_nested_document_lands_in_its_box() {
                 frame: &frame,
                 size: canvas.size,
                 fallback: Fallback::Nothing,
+                ahead: [None; 2],
+                list_box: None,
             },
         )
         .expect("the list draws")
@@ -914,6 +920,8 @@ fn a_display_list_paints_its_rects_and_its_pictures() {
                 frame: &frame,
                 size: canvas.size,
                 fallback: Fallback::Nothing,
+                ahead: [None; 2],
+                list_box: None,
             },
         )
         .expect("the list draws")
@@ -981,6 +989,8 @@ fn a_zoomed_list_follows_its_frame() {
                 frame: &frame(1.0),
                 size: canvas.size,
                 fallback: Fallback::Nothing,
+                ahead: [None; 2],
+                list_box: None,
             },
         )
         .expect("the list draws")
@@ -1007,6 +1017,8 @@ fn a_zoomed_list_follows_its_frame() {
                 frame: &frame(2.0),
                 size: canvas.size,
                 fallback: Fallback::Nothing,
+                ahead: [None; 2],
+                list_box: None,
             },
         )
         .expect("the list draws")
@@ -1076,6 +1088,8 @@ fn a_listed_opacity_layer_blends_its_content() {
                 frame: &frame(2.0),
                 size: canvas.size,
                 fallback: Fallback::Nothing,
+                ahead: [None; 2],
+                list_box: None,
             },
         )
         .expect("the list draws")
@@ -1153,6 +1167,8 @@ fn a_resized_window_places_the_paint_it_has() {
                 frame: &frame((200.0, 100.0)),
                 size: (200, 100),
                 fallback: Fallback::Nothing,
+                ahead: [None; 2],
+                list_box: None,
             },
         )
         .expect("the list draws")
@@ -1169,6 +1185,8 @@ fn a_resized_window_places_the_paint_it_has() {
                 frame: &frame((400.0, 200.0)),
                 size: canvas.size,
                 fallback: Fallback::Nothing,
+                ahead: [None; 2],
+                list_box: None,
             },
         )
         .expect("the list draws")
@@ -2307,6 +2325,8 @@ fn a_listed_svg_lands_where_its_plane_does() {
                 frame: &frame,
                 size: canvas.size,
                 fallback: Fallback::Nothing,
+                ahead: [None; 2],
+                list_box: None,
             },
         )
         .expect("the list draws")
@@ -2718,6 +2738,8 @@ fn a_glyph_run_that_names_no_face_paints_nothing() {
                 frame: &frame,
                 size: canvas.size,
                 fallback: Fallback::Nothing,
+                ahead: [None; 2],
+                list_box: None,
             },
         )
         .expect("the frame draws")
@@ -3201,6 +3223,8 @@ fn a_listed_book_places_its_pages() {
                 frame: &frame,
                 size: canvas.size,
                 fallback: Fallback::Nothing,
+                ahead: [None; 2],
+                list_box: None,
             },
         )
         .expect("the list draws")
@@ -3296,6 +3320,8 @@ fn a_listed_book_places_its_pages_below_one_base_unit() {
                 frame: &frame,
                 size: canvas.size,
                 fallback: Fallback::Nothing,
+                ahead: [None; 2],
+                list_box: None,
             },
         )
         .expect("the list draws")
@@ -3543,6 +3569,8 @@ fn show_list_frame(
                 frame,
                 size: canvas.size,
                 fallback: Fallback::Nothing,
+                ahead: [None; 2],
+                list_box: None,
             },
         )
         .expect("the pass answers")?;
@@ -3600,6 +3628,8 @@ fn paint_list_at(
                 frame: &frame,
                 size: canvas.size,
                 fallback: Fallback::Nothing,
+                ahead: [None; 2],
+                list_box: None,
             },
         )
         .expect("the list draws")
@@ -5530,6 +5560,8 @@ fn a_zoom_back_in_answers_the_list_again() {
                 frame: &whole,
                 size: canvas.size,
                 fallback: Fallback::Nothing,
+                ahead: [None; 2],
+                list_box: None,
             },
         )
         .expect("the pass answers")
@@ -5549,6 +5581,8 @@ fn a_zoom_back_in_answers_the_list_again() {
                 frame: &one,
                 size: canvas.size,
                 fallback: Fallback::Nothing,
+                ahead: [None; 2],
+                list_box: None,
             },
         )
         .expect("the pass answers")
@@ -5568,6 +5602,8 @@ fn a_zoom_back_in_answers_the_list_again() {
                 frame: &whole,
                 size: canvas.size,
                 fallback: Fallback::Nothing,
+                ahead: [None; 2],
+                list_box: None,
             },
         )
         .expect("the pass answers")
@@ -5835,6 +5871,8 @@ fn a_waiting_frame_drops_another_lists_paint() {
         frame: &frame,
         size: canvas.size,
         fallback: Fallback::Nothing,
+        ahead: [None; 2],
+        list_box: None,
     };
     let mut pass = canvas
         .renderer
@@ -5918,6 +5956,8 @@ fn a_list_encoded_elsewhere_paints_the_same_frame() {
         frame: &frame,
         size: elsewhere.size,
         fallback: Fallback::Nothing,
+        ahead: [None; 2],
+        list_box: None,
     };
     let asked = pass
         .frame(&elsewhere.device, &elsewhere.queue, &list, request)
@@ -6021,6 +6061,8 @@ fn a_refused_frame_keeps_the_paint_it_has() {
                     frame,
                     size: canvas.size,
                     fallback,
+                    ahead: [None; 2],
+                    list_box: None,
                 },
             )
             .expect("the pass answers");
@@ -6145,4 +6187,173 @@ fn shot_frame_read(
     host: &mut NullHost,
 ) -> Pixels {
     shot_frame_at(canvas, viewer, host, 0.016)
+}
+/// A page step paints the spread it lands on, and no frame on its way paints
+/// the window background.
+///
+/// The paint on screen belongs to the spread before the step, so the frame that
+/// waits for the new encode would composite it a whole window up, where the
+/// window shows none of it; the view drops that paint, and the coarse plane it
+/// keeps behind the list is the picture those frames show.
+/// The window is shaped like a spread, so a step moves exactly one window and
+/// the paint that is merely placed lands entirely outside the frame.
+#[test]
+#[ignore = "needs a Vulkan device"]
+fn a_page_step_never_paints_the_window_background() {
+    /// The color the pages after the cover draw, which the spread the step
+    /// lands on shows.
+    const PAGE: Color = Color::new(0, 0, 255, 255);
+    let Some(canvas) = Canvas::new(128, 64) else {
+        skip_without_adapter();
+        return;
+    };
+    let dir = tempfile::tempdir().expect("a temp dir");
+    let path = dir.path().join("book.pdf");
+    // Four pages: a cover alone in its spread, a spread of two, and a last page.
+    let document = pdf_with_box(4, [0, 0, 64, 64], |page| {
+        if page == 0 {
+            "0 1 0 rg\n0 0 64 64 re f\n".to_owned()
+        } else {
+            "0 0 1 rg\n0 0 64 64 re f\n".to_owned()
+        }
+    });
+    std::fs::write(&path, document).expect("write the pdf");
+    let launch = vv_view::viewer::Launch::open(&path, true).expect("the launch opens");
+    let mut viewer = vv_view::viewer::Viewer::new(
+        canvas.device.clone(),
+        canvas.queue.clone(),
+        FORMAT,
+        canvas.device.limits().max_texture_dimension_2d,
+        launch,
+        canvas.size,
+    );
+    let mut host = NullHost;
+    // The cover lands, and then the spread the reader is looking at.
+    let mut cover = false;
+    for _ in 0..240 {
+        let pixels = shot_frame_read(&canvas, &mut viewer, &mut host);
+        cover |= (0..64).any(|y| {
+            (0..128).any(|x| {
+                let [r, g, b, _] = pixels.at(x, y);
+                g > 100 && r < 80 && b < 80
+            })
+        });
+        if cover {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(16));
+    }
+    assert!(cover, "the first spread lands in the host texture");
+    for _ in 0..40 {
+        shot_frame(&canvas, &mut viewer, &mut host, 0.016, true);
+    }
+
+    // The frame of the press shows a picture and not the clear color: a paint
+    // placed a window up composites nothing, so this frame is the coarse plane.
+    host.press(&mut viewer, winit::keyboard::KeyCode::PageDown);
+    let press = shot_frame_read(&canvas, &mut viewer, &mut host);
+    let clear = count(&press, CLEAR);
+    assert!(
+        clear * 2 < 128 * 64,
+        "the frame of the press is a picture, not the window background: {clear} clear pixels"
+    );
+
+    // The spread the step landed on paints, and it is the page of that spread
+    // and not the cover.
+    let mut landed = false;
+    for _ in 0..240 {
+        let pixels = shot_frame_read(&canvas, &mut viewer, &mut host);
+        landed |= count(&pixels, PAGE) * 10 > 128 * 64 * 9;
+        if landed {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(16));
+    }
+    assert!(landed, "the spread a page step lands on fills the window");
+}
+
+/// Every frame of a page step is drawn from a display list, and none of them is
+/// the coarse whole-plane picture the view keeps behind the list.
+///
+/// The pass encodes the bands of the spreads beside the window while the view
+/// holds still (see `vv_view::view::ViewState::spread_aims` and
+/// `vv_gpu::display::Request`), so the glide walks out of one encoded band and
+/// into the other without ever asking for a walk it has to wait on.
+/// The page is bars of black on paper, which is the shape that tells the two
+/// apart: the whole-plane picture is rendered at the window's long side over a
+/// plane fifteen spreads tall, so its bars arrive as grey, while the list draws
+/// them as black.
+#[test]
+#[ignore = "needs a Vulkan device"]
+fn a_page_step_paints_every_frame_from_the_display_list() {
+    /// The share of the window the bars of one spread cover, minus the edges
+    /// their antialiasing softens: a fifth of it is a picture with bars on it.
+    const BARS: usize = 128 * 64 / 5;
+    let Some(canvas) = Canvas::new(128, 64) else {
+        skip_without_adapter();
+        return;
+    };
+    let dir = tempfile::tempdir().expect("a temp dir");
+    let path = dir.path().join("manual.pdf");
+    // Fifteen spreads of two pages each: the cover, then fourteen more.
+    let document = pdf_with_box(30, [0, 0, 64, 64], |_page| {
+        let mut content = String::from("0 0 0 rg\n");
+        for bar in 0..8 {
+            let _ = writeln!(content, "{} 0 4 64 re f", bar * 8);
+        }
+        content
+    });
+    std::fs::write(&path, document).expect("write the pdf");
+    let launch = vv_view::viewer::Launch::open(&path, true).expect("the launch opens");
+    let mut viewer = vv_view::viewer::Viewer::new(
+        canvas.device.clone(),
+        canvas.queue.clone(),
+        FORMAT,
+        canvas.device.limits().max_texture_dimension_2d,
+        launch,
+        canvas.size,
+    );
+    let mut host = NullHost;
+    let ink = |pixels: &Pixels| -> usize {
+        (0..64)
+            .flat_map(|y| (0..128).map(move |x| (x, y)))
+            .filter(|&(x, y)| pixels.at(x, y)[0] < 60)
+            .count()
+    };
+    // The cover lands, then one step brings the reader to a spread of two pages,
+    // whose window holds no empty slot that would read as a missing picture.
+    let mut settled = false;
+    for _ in 0..240 {
+        let pixels = shot_frame_read(&canvas, &mut viewer, &mut host);
+        settled |= ink(&pixels) > BARS;
+        if settled {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(16));
+    }
+    assert!(settled, "the cover of the manual lands");
+    host.press(&mut viewer, winit::keyboard::KeyCode::PageDown);
+    for _ in 0..80 {
+        shot_frame(&canvas, &mut viewer, &mut host, 0.016, true);
+    }
+
+    // The step worth reading: one spread of two pages to the next, where every
+    // frame of the glide is a display list that fills the window. A paint placed
+    // a whole window up leaves a strip of the window to the clear color, and the
+    // coarse picture behind the list arrives as grey bars.
+    host.press(&mut viewer, winit::keyboard::KeyCode::PageDown);
+    for frame in 0..20 {
+        let pixels = shot_frame_read(&canvas, &mut viewer, &mut host);
+        assert!(
+            ink(&pixels) > BARS,
+            "frame {frame} of the step is drawn from a list: {} inked pixels",
+            ink(&pixels)
+        );
+        assert_eq!(
+            count(&pixels, CLEAR),
+            0,
+            "frame {frame} of the step fills the window"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(8));
+    }
 }
