@@ -13,40 +13,34 @@
     clippy::similar_names
 )]
 
-//! versatile-viewer is an image viewer with JXL as a first-class format plus
-//! PNG and JPEG.
-//! It shows a directory thumbnail grid.
-//! q quits.
-//! ESC and Enter toggle between the grid and the image view.
+//! The binary: the window, the surface, the swapchain, the command line and
+//! the frame loop that drives a [`vv_view::viewer::Viewer`].
+//!
+//! This is one of the two hosts of that seam, and `examples/viewer_host.rs` is
+//! the other. Everything that needs a window or a raw `winit` event lives here,
+//! so no view code reads one.
 //!
 //! Usage: `vv [--mcp] [--wid <id>] [--scene <file>] [<image-path-or-directory>]`
 //!
-//! `clap` prints `--help` and `--version` before the viewer starts, and the
-//! `Cli` struct below is the one place the flags are declared.
+//! `clap` derives the flags from the `Cli` struct below, which is the one place
+//! they are declared.
 //!
 //! `vv --scene <file>` shows a scene document: a plane and a display list that a
 //! producer in another process wrote (see `vv_source::scene_file`), so the
 //! viewer decodes nothing and draws the shapes at any zoom.
 //!
-//! `RUST_LOG` sets the diagnostics: `RUST_LOG=vv=debug` traces the frame and
-//! the input, `RUST_LOG=vv=trace` adds every key press, and any target reads
-//! alone (`RUST_LOG=vv_source=debug`).
-//! `VV_DEBUG=1` and `VV_TIMING=1` stay as aliases of those two levels.
-//! `VV_PRESENT` picks the swapchain present mode.
-//! `VV_SLOW_STREAM`=1 slows the JXL stream.
-//! `VV_BLUR_BG`=1 draws a blurred copy of the viewed image as the image-view
-//! background, scaled to cover the window and upscaled by the GPU.
-//! `VV_BG_DIM`=0..1 sets its brightness (default 0.6).
-//! `VV_BLUR_PX` sets the blur resolution, the long side of the tiny texture.
-//! The default is 128, and fewer pixels give a blurrier result.
-//!
-//! `vv --mcp <path>` also serves the Model Context Protocol on stdio.
-//! The viewer window stays interactive; the server owns stdin and stdout.
-//! The path is optional for that run: `vv --mcp` alone opens a blank window and
-//! shows only the pictures a tool pushes, so nothing reads the disk.
-//!
 //! `vv --wid <id> <path>` draws the image view inside a host window instead of
 //! a top-level window of its own (see `Pane`).
+//!
+//! `vv --mcp [<path>]` also serves the Model Context Protocol on stdio, and the
+//! window stays interactive: the server owns stdin and stdout, and the `Bridge`
+//! below hands its pushes to the frame loop (see `vv_mcp::mcp`).
+//!
+//! The launch modes, the key map and every environment variable live in
+//! `README.md`, which is the list a user reads first.
+//!
+//! `RUST_LOG` sets the diagnostics, and `VV_DEBUG` and `VV_TIMING` stay as
+//! aliases of `vv=trace` and `vv=debug`.
 
 use std::{
     path::PathBuf,
