@@ -175,8 +175,8 @@ launch decodes every file.
 |`Enter` / `Esc`|open selection / clear visual selection|return to grid / (inert alone)|
 |`h j k l` / arrows|move selection (auto-repeat)|pan (hold: eased speed ramp)|
 |`Shift+h/l`|move selection, double step|pan and free zoom, double speed|
-|`Shift+j` / `Shift+k`|move selection, double step|pan, double speed; in a book: ease to the next / previous spread, one spread per press|
-|`Page-down` / `Page-up`|—|in a book: ease to the next / previous spread (same step as `Shift+j` / `Shift+k`)|
+|`Shift+j` / `Shift+k`|move selection, double step|pan, double speed; in a book: one spread per press on the next / previous spread|
+|`Page-down` / `Page-up`|—|in a book: one spread per press on the next / previous spread (same step as `Shift+j` / `Shift+k`)|
 |`Space` / `Shift+Space`|—|next / previous image|
 |`Backspace`|—|previous image|
 |`n` / `p`|—|next / previous image|
@@ -258,10 +258,15 @@ The cover page sits alone, the pages then pair up, and every spread stacks in
 one figure. A zoom past a settled ease repaints the region the window shows, at
 the scale it shows it. A page then stays sharp at any zoom.
 
-`Shift+J` and `Shift+K` step one spread down or up on a book. The view eases the
-next spread to the top of the window and stops there. One press moves one
-spread, and the step ends on the first and the last spread. `Page-down` and
-`Page-up` do the same step.
+`Shift+J` and `Shift+K` step one spread down or up on a book. The view glides
+the next spread to the top of the window, and the frame keeps still between
+presses: the display pass encodes the bands of the spreads beside the window
+while nothing moves, so every frame of the glide, and the spread it lands on,
+is drawn from a display list at the window's own sharpness. The step never
+waits for a walk, and no frame shows the coarse whole-book picture. One press
+moves one spread, and the step ends on the first and the last spread.
+`Page-down` and `Page-up` do the same step. `VV_PAGE_GLIDE=0` lands a step in
+the frame of the press instead of gliding.
 
 ## Converters
 
@@ -523,6 +528,7 @@ container, pane).
 |`VV_CONVERTERS=`|path to the rule table (default `$XDG_CONFIG_HOME/vv/converters.toml`)|
 |`VV_PRESENT=`|swapchain present mode: `fifo` (default), `relaxed`, `mailbox`, `immediate`|
 |`VV_PAN_DRAG_SPEED=`|picture pixels per unit of drag travel (default 1.0, range 0.05..=16)|
+|`VV_PAGE_GLIDE=`|ease of a page step in milliseconds (default 50, range 0..=500; `0` lands the step at once)|
 
 ## Architecture
 

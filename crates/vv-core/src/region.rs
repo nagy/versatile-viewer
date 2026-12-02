@@ -459,8 +459,8 @@ pub fn patch_reaches_window(needed: Patch, painted: Patch) -> bool {
 ///
 /// This is the inverse of [`worth_painting`]: the view needs `needed` at its
 /// own scale, and the patch on screen holds `painted` at another.
-/// A spread step paints its landing patch before the glide ends, and this test
-/// tells the view when that patch has become the one on screen.
+/// A spread step paints the patch it lands on, and this test tells the view when
+/// that patch has become the one on screen.
 #[must_use]
 pub fn patch_covers_at_scale(needed: Patch, painted: Patch) -> bool {
     patch_reaches_window(needed, painted) && !mismatched_scale(needed, painted)

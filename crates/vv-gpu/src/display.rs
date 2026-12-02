@@ -208,12 +208,16 @@ impl Prepared {
 /// pictures of the list it draws.
 pub struct SceneView {
     renderer: VelloRenderer,
-    /// The installed encode, which every frame places with one [`Vello::append`].
-    base: Vello,
-    /// What `base` holds: the list, the plane and the band it was encoded for.
-    encoded: Option<Base>,
-    /// The scene of this frame: `base` placed by the frame's transform, reused
-    /// so a frame allocates no scene.
+    /// The encodes this pass holds, the newest first.
+    ///
+    /// The newest is the band the last frame asked for, and the ones behind it
+    /// are the bands a worker wrote ahead of a page step (see [`Self::ahead`]):
+    /// every frame places one of them with one [`Vello::append`], so a step to
+    /// the next spread paints from an encode the pass already holds instead of
+    /// waiting for one.
+    held: Vec<Held>,
+    /// The scene of this frame: the held encode placed by the frame's
+    /// transform, reused so a frame allocates no scene.
     framed: Vello,
     target: wgpu::Texture,
     view: wgpu::TextureView,
@@ -244,6 +248,16 @@ pub struct SceneView {
     asked: Option<(u32, u32)>,
 }
 
+/// One encode the pass holds: the scene a frame appends, and what it holds.
+struct Held {
+    scene: Vello,
+    base: Base,
+}
+
+/// How many encodes the pass keeps: the spread the window shows and the bands
+/// of the spreads a page step would land on, one each way.
+const HELD: usize = 3;
+
 /// The list, the plane and the band an [`Encoder`]'s scene holds.
 #[derive(Clone)]
 struct Base {
@@ -262,6 +276,14 @@ struct Base {
     /// It is counted once per band, and a frame only applies its own scale to it
     /// instead of walking the paths again (see [`Work`]).
     work: Work,
+    /// The box of the plane the encoded list answers, or `None` for a list of
+    /// the whole plane.
+    ///
+    /// The band says what the encode *kept*; this says what the list it kept it
+    /// from *carried*, and the two are not the same: a book lists the pages of a
+    /// box, so an encode of that list holds no ink outside it however wide the
+    /// band it was asked for (see [`list_holds`]).
+    list_box: Option<region::Crop>,
     /// The scale a primitive was flattened to the band at, or `None` while the
     /// encode kept every path whole (see [`CLIP_PX`]).
     ///
@@ -362,13 +384,13 @@ pub enum Fallback {
     LastPaint,
 }
 
-/// What one frame asks the pass for: where the list lands, at what size, and
-/// what a frame past the budget answers.
+/// What one frame asks the pass for: where the list lands, at what size, what a
+/// frame past the budget answers, and where a page step would take the window.
 ///
-/// The three travel together because a pass is asked once per frame and every
-/// one of them is a fact about that frame alone: the placement moves with the
-/// zoom, the size with the window, and the fallback with what the caller keeps
-/// behind the list.
+/// The four travel together because a pass is asked once per frame and every one
+/// of them is a fact about that frame alone: the placement moves with the zoom,
+/// the size with the window, the fallback with what the caller keeps behind the
+/// list, and the aims with the spreads beside the one the window shows.
 #[derive(Clone, Copy)]
 pub struct Request<'a> {
     /// The transform that maps surface units onto the window.
@@ -377,6 +399,27 @@ pub struct Request<'a> {
     pub size: (u32, u32),
     /// What a frame past the budget answers (see [`Fallback`]).
     pub fallback: Fallback,
+    /// The frames a page step would land on, one each way, in the same window.
+    ///
+    /// A pass whose worker is idle encodes those bands (see
+    /// [`SceneView::ahead`]), so the frame that lands there paints from an
+    /// encode it already holds: a book hands the spreads above and below the one
+    /// the window shows, and a source with no spread column hands none.
+    pub ahead: [Option<region::Frame>; 2],
+    /// The box of its plane a list answers, or `None` for a list of the whole
+    /// plane (`Surface::lists_a_box` tells the two apart).
+    ///
+    /// A book lists the pages a box reaches, so an encode of that list is the
+    /// picture of every window inside the box and of nothing outside it: the ink
+    /// of the band it kept is the ink its own list carried, and a window past
+    /// that box is ink the list never had. The pass therefore paints from a
+    /// held encode only while the box its list answers holds the window too
+    /// (see [`SceneView::holding`]), and it asks for a band only when the list
+    /// on screen answers it (see [`SceneView::ahead`]).
+    /// A list of the whole plane answers no box, and then only the list the
+    /// frame holds may paint it: a map whose own zoom lays it out again answers
+    /// a new one, and the pass must encode that.
+    pub list_box: Option<region::Crop>,
 }
 
 /// What one display pass answers: the texture to composite, the part of it the
@@ -411,6 +454,9 @@ pub struct Ask {
     band: kurbo::Rect,
     /// The largest factor the frame's transform scales by.
     scale: f64,
+    /// The box of the plane the list answers, which bounds the ink of the
+    /// encode this ask builds (see [`Request::list_box`]).
+    list_box: Option<region::Crop>,
     /// Whether the installed encode already answers this frame.
     ///
     /// A frame the encode holds asks only when the band outgrew it, and then
@@ -441,7 +487,14 @@ impl Ask {
     /// `None` answers a frame the walk cannot pay for, which
     /// [`SceneView::refusal`] then answers for its caller.
     pub fn prepare(self, encoder: &mut Encoder) -> Option<Prepared> {
-        encoder.prepare(&self.list, self.plane, self.band, self.scale, self.holds)
+        encoder.prepare(
+            &self.list,
+            self.plane,
+            self.band,
+            self.scale,
+            self.holds,
+            self.list_box,
+        )
     }
 
     /// Whether this ask is the frame `other` asks for: the same list, the same
@@ -513,21 +566,22 @@ impl Encoder {
         band: kurbo::Rect,
         scale: f64,
         holds: bool,
+        list_box: Option<region::Crop>,
     ) -> Option<Prepared> {
         if holds {
             if !self.tighten(list, band, scale) {
                 return None;
             }
-            self.keep(list, plane, band, scale);
+            self.keep(list, plane, band, scale, list_box);
         } else {
-            self.keep(list, plane, band, scale);
+            self.keep(list, plane, band, scale, list_box);
             if self
                 .encoded
                 .as_ref()
                 .is_some_and(|base| base.work.too_heavy(scale))
                 && self.tighten(list, band, scale)
             {
-                self.keep(list, plane, band, scale);
+                self.keep(list, plane, band, scale, list_box);
             }
         }
         Some(Prepared {
@@ -545,7 +599,14 @@ impl Encoder {
     ///
     /// A base is the encode of one box, so a frame that outgrew it or shrank
     /// back into it hands its own box here (see [`Self::draw`]).
-    fn keep(&mut self, list: &Arc<[Primitive]>, plane: (f32, f32), band: kurbo::Rect, scale: f64) {
+    fn keep(
+        &mut self,
+        list: &Arc<[Primitive]>,
+        plane: (f32, f32),
+        band: kurbo::Rect,
+        scale: f64,
+        list_box: Option<region::Crop>,
+    ) {
         if self
             .encoded
             .as_ref()
@@ -567,6 +628,7 @@ impl Encoder {
             list: Arc::clone(list),
             plane,
             band,
+            list_box,
             work: encoded.work,
             clip_scale: encoded.clipped.then_some(scale),
         });
@@ -953,8 +1015,7 @@ impl SceneView {
         let (target, view, texture) = target_of(device, &uploader, (1, 1));
         Ok(Self {
             renderer,
-            base: Vello::new(),
-            encoded: None,
+            held: Vec::new(),
             framed: Vello::new(),
             target,
             view,
@@ -967,13 +1028,30 @@ impl SceneView {
         })
     }
 
-    /// Install one encode: this frame and every frame after it place `prepared`.
+    /// Install one encode: this frame and the frames after it place `prepared`
+    /// when it covers what they show.
     ///
-    /// The pass keeps no other copy, so an encode a worker made is the picture
-    /// the next frame draws.
+    /// The pass keeps the encode it painted before beside the new one, because
+    /// a page step lands on a band a worker wrote while the view held still (see
+    /// [`Self::ahead`]), and the frames of the glide that follows place both: the
+    /// band the window is leaving and the one it walks into.
+    /// One encode per band, and [`HELD`] of them: the third band a view holds
+    /// drops the oldest, which is the spread it left two steps ago.
     pub fn install(&mut self, prepared: Prepared) {
-        self.base = prepared.scene;
-        self.encoded = Some(prepared.base);
+        let Prepared { scene, base } = prepared;
+        self.held.retain(|held| held.base.band != base.band);
+        self.held.insert(0, Held { scene, base });
+        // The bands nearest the one just installed are the ones a step can reach
+        // next, so a pass that holds more drops the farthest: a glide needs the
+        // band it is leaving as much as the one it walks into, and the spread it
+        // left two steps ago is the one nobody asks for.
+        let new = self.held[0].base.band.center().y;
+        self.held.sort_by(|a, b| {
+            (a.base.band.center().y - new)
+                .abs()
+                .total_cmp(&(b.base.band.center().y - new).abs())
+        });
+        self.held.truncate(HELD);
     }
 
     /// Forget the picture on screen, so the next frame paints the list it is
@@ -993,7 +1071,7 @@ impl SceneView {
     /// says so here rather than the pass guessing from the planes.
     pub fn forget(&mut self) {
         self.drawn = None;
-        self.encoded = None;
+        self.held.clear();
     }
 
     /// Take the encode half of the pass, so a caller can run it on a worker.
@@ -1111,6 +1189,10 @@ impl SceneView {
             frame,
             size,
             fallback,
+            // The aims are the caller's prefetch, read by `vv-view`'s pass once
+            // this frame is painted (see [`SceneView::ahead`]).
+            ahead: _,
+            list_box,
         } = request;
         let to_window = to_window(frame);
         let moved = self.asked != Some(size);
@@ -1154,7 +1236,7 @@ impl SceneView {
         }
         let plane = (frame.img.width, frame.img.height);
         let visible = window_hull(to_window, size);
-        let band = band_of(visible);
+        let band = band_of(visible, BAND_MARGIN);
         // What the frame asks `vello` to flatten is bounded by the largest
         // factor of the placing transform, which is its largest singular value:
         // the linear part is a turn composed with the two factors, so its two
@@ -1163,23 +1245,27 @@ impl SceneView {
         // is the answer even when the window shows more of the coarser axis.
         let [xx, yx, xy, yy, _, _] = to_window.as_coeffs();
         let scale = xx.hypot(yx).max(xy.hypot(yy));
-        let holds = self.encoded.as_ref().is_some_and(|base| {
-            base.holds(list, plane) && base.covers(visible) && base.holds_scale(scale)
-        });
-        let heavy = self
-            .encoded
-            .as_ref()
-            .is_some_and(|base| base.work.too_heavy(scale));
-        // A frame past the budget is one vello paints *nothing* of, and it says
-        // so to nobody: refuse it here, where the caller can still show the
-        // plane, and forget the paint on screen so no later frame reuses it.
-        // A band the window outgrew keeps the work of everything it covered, so
-        // this frame asks the renderer for far more than it paints and no later
-        // frame lowers that bill on its own (see [`Encoder::tighten`]): the
-        // encode of the box this frame shows is what takes that bill back, so a
-        // frame that finds a heavier bill asks for that encode.
-        let outgrew = self.encoded.as_ref().is_none_or(|base| base.band != band);
-        if !holds || (heavy && outgrew) {
+        // The encode this frame paints from, if the pass holds one: the band the
+        // window shows, or a band a worker wrote ahead of a page step.
+        let holds = self.holding(list, plane, visible, band, scale);
+        // Every question below is asked of the one encode this frame would
+        // paint: its bill is what the renderer flattens, and its band is what
+        // says whether a fresh encode of this frame's box could be lighter. A
+        // bill read from another band refuses a frame that holds a light encode
+        // of its own, and a band read from another encode keeps asking for one.
+        let heavy = holds
+            .and_then(|index| self.held.get(index))
+            .is_some_and(|held| held.base.work.too_heavy(scale));
+        let outgrew = holds.is_none_or(|index| self.held[index].base.band != band);
+        if holds.is_none() || (heavy && outgrew) {
+            // An encode of a list that does not answer this window would paint a
+            // picture with holes in it: the list behind the frame carries a box
+            // of its plane, and the band this window shows reaches past it until
+            // the view's own list catches up (see [`Request::list_box`]). The
+            // frame answers its fallback instead of asking for that picture.
+            if !list_holds(list_box, band) {
+                return Ok(Decision::Nothing);
+            }
             // A frame that cannot encode here paints the encode it has, when
             // that encode is a picture of this plane at this band and this
             // scale and nothing better waits behind it: a new list of the same
@@ -1193,42 +1279,147 @@ impl SceneView {
             // paint this pass could place was the one from before the hold — so
             // the map stood still while the key was down. The encode at hand is
             // a level behind, and the map moves.
-            if !heavy && self.paints_held(fallback, plane, visible, scale) {
-                self.paint_held(device, queue, to_window, size)?;
+            if !heavy && let Some(index) = self.paints_held(fallback, plane, visible, scale) {
+                self.paint(device, queue, to_window, size, index)?;
             }
             return Ok(Decision::Needs(Ask {
                 list: Arc::clone(list),
                 plane,
                 band,
                 scale,
-                holds,
+                holds: holds.is_some(),
+                list_box,
             }));
         }
         if heavy {
             return Ok(self.refusal(list, fallback));
         }
-        self.paint(device, queue, to_window, size, list, plane)?;
+        if let Some(index) = holds {
+            self.paint(device, queue, to_window, size, index)?;
+        }
         Ok(Decision::Fresh)
     }
 
-    /// Place the installed encode into the target under `to_window`, and record
-    /// it as the paint on screen.
+    /// The encode this frame paints from: the first one whose band the window
+    /// fits in.
     ///
-    /// `list` is the list the frame holds, or the list of the encode when the
-    /// frame paints a picture it asked past (see [`Decision::Needs`]): the
-    /// target holds that one either way.
+    /// A band a worker wrote ahead of a page step answers a frame that landed on
+    /// that spread (see [`Self::ahead`]), which is what keeps every frame of a
+    /// step on a display list instead of the coarse plane behind it.
+    /// A book lists a box of its plane, so the list of one box is not the list
+    /// of the next and the band is what states the picture: an encode is that
+    /// box's ink, and a window inside the band is inside the ink it kept. Every
+    /// other source lists its whole plane, so only the list the frame holds may
+    /// paint it.
+    fn holding(
+        &self,
+        list: &Arc<[Primitive]>,
+        plane: (f32, f32),
+        visible: kurbo::Rect,
+        band: kurbo::Rect,
+        scale: f64,
+    ) -> Option<usize> {
+        // An encode of the very band this frame asks for is the one that paints
+        // it: its bill is the frame's own, and a neighbour band that happens to
+        // cover the window is only the next best thing.
+        let exact = |base: &Base| base.band == band;
+        let paints = |base: &Base| {
+            base.plane == plane
+                && base.covers(visible)
+                && base.holds_scale(scale)
+                && match base.list_box {
+                    // The list behind the encode answers a box of the plane, so
+                    // the encode holds the ink of every window inside that box
+                    // and of nothing outside it.
+                    Some(_) => list_holds(base.list_box, visible),
+                    // A list of the whole plane is the picture only when it is
+                    // this frame's own: a source whose own zoom lays it out
+                    // again answers a new one, and the pass must encode it.
+                    None => base.holds(list, plane),
+                }
+        };
+        self.held
+            .iter()
+            .position(|held| paints(&held.base) && exact(&held.base))
+            .or_else(|| self.held.iter().position(|held| paints(&held.base)))
+    }
+
+    /// The ask a frame at `frame` needs, or `None` when the pass already holds
+    /// an encode that covers it.
+    ///
+    /// The caller states where a page step would land (see [`Request::ahead`]),
+    /// and a worker encodes that band while the view holds still: the frame that
+    /// lands there then paints from an encode the pass has, so the spread of a
+    /// page step is sharp in the frame of the press instead of waiting on a
+    /// walk.
+    /// The flattening of a band a step lands on is the one it is encoded at, so
+    /// the ask carries the scale of that frame and never this one's.
+    #[must_use]
+    pub fn ahead(
+        &self,
+        list: &Arc<[Primitive]>,
+        frame: &region::Frame,
+        size: (u32, u32),
+        list_box: Option<region::Crop>,
+    ) -> Option<Ask> {
+        let to_window = to_window(frame);
+        let plane = (frame.img.width, frame.img.height);
+        let visible = window_hull(to_window, size);
+        let [xx, yx, xy, yy, _, _] = to_window.as_coeffs();
+        let scale = xx.hypot(yx).max(xy.hypot(yy));
+        let band = band_of(visible, AHEAD_MARGIN);
+        if self.holding(list, plane, visible, band, scale).is_some() {
+            return None;
+        }
+        if !list_holds(list_box, band) {
+            return None;
+        }
+        Some(Ask {
+            list: Arc::clone(list),
+            plane,
+            band,
+            scale,
+            holds: false,
+            list_box,
+        })
+    }
+
+    /// Place the held encode `index` into the target under `to_window`, and
+    /// record it as the paint on screen.
+    ///
+    /// The paint is a frame's own encode, or the one it asked past when a worker
+    /// still writes that frame's band (see [`Decision::Needs`]): the target holds
+    /// the picture of whichever encode it placed.
     fn paint(
         &mut self,
         device: &wgpu::Device,
         queue: &wgpu::Queue,
         to_window: Affine,
         size: (u32, u32),
-        list: &Arc<[Primitive]>,
-        plane: (f32, f32),
+        index: usize,
     ) -> Result<(), SceneError> {
+        let Some((list, plane)) = self
+            .held
+            .get(index)
+            .map(|held| (Arc::clone(&held.base.list), held.base.plane))
+        else {
+            return Ok(());
+        };
+        // The target already holds a paint of this list under this very
+        // transform at this size, which every frame that waits on the worker
+        // with no answer back finds: the frame composites it again and paints
+        // nothing, so a hold costs one render per encode that lands and not one
+        // per frame. Two encodes of one list cover the same window with the same
+        // geometry, so either one draws the picture already on the wall.
+        let holds_this = self.drawn.as_ref().is_some_and(|drawn| {
+            Arc::ptr_eq(&drawn.list, &list) && drawn.to_window == to_window && drawn.size == size
+        });
+        if holds_this {
+            return Ok(());
+        }
         self.resize(device, size);
         self.framed.reset();
-        self.framed.append(&self.base, Some(to_window));
+        self.framed.append(&self.held[index].scene, Some(to_window));
         self.renderer.render_to_texture(
             device,
             queue,
@@ -1245,7 +1436,7 @@ impl SceneView {
             },
         )?;
         self.drawn = Some(Drawn {
-            list: Arc::clone(list),
+            list,
             to_window,
             plane,
             size: self.size,
@@ -1253,7 +1444,7 @@ impl SceneView {
         Ok(())
     }
 
-    /// Whether the encode on hand is a picture this frame could show: the same
+    /// The encode this frame could paint instead of nothing: one of the same
     /// plane, a band that covers the window, and a flattening that still reads
     /// sharp at this scale.
     ///
@@ -1273,45 +1464,16 @@ impl SceneView {
         plane: (f32, f32),
         visible: kurbo::Rect,
         scale: f64,
-    ) -> bool {
+    ) -> Option<usize> {
         // A pass that still holds its encoder encodes this frame in place, so
         // the picture it has is replaced in the same call and painting it first
         // would only cost a render.
-        fallback == Fallback::LastPaint
-            && self.encoder.is_none()
-            && self.encoded.as_ref().is_some_and(|base| {
-                base.plane == plane && base.covers(visible) && base.holds_scale(scale)
-            })
-    }
-
-    /// Paint the encode on hand for a frame that asks past it, so the picture
-    /// follows the work instead of standing still.
-    ///
-    /// The size is the one this frame asked for, so a frame whose window moved
-    /// paints the encode it has, placed where this window puts the same surface
-    /// units.
-    fn paint_held(
-        &mut self,
-        device: &wgpu::Device,
-        queue: &wgpu::Queue,
-        to_window: Affine,
-        size: (u32, u32),
-    ) -> Result<(), SceneError> {
-        let Some(base) = self.encoded.as_ref() else {
-            return Ok(());
-        };
-        let (list, plane) = (Arc::clone(&base.list), base.plane);
-        // The target already holds this very encode under this very transform,
-        // which is every frame that waits on the worker with no answer back: the
-        // frame composites it again and paints nothing, so a hold costs one
-        // render per encode that lands and not one per frame.
-        let holds_this = self.drawn.as_ref().is_some_and(|drawn| {
-            Arc::ptr_eq(&drawn.list, &list) && drawn.to_window == to_window && drawn.size == size
-        });
-        if holds_this {
-            return Ok(());
+        if fallback != Fallback::LastPaint || self.encoder.is_some() {
+            return None;
         }
-        self.paint(device, queue, to_window, size, &list, plane)
+        self.held.iter().position(|held| {
+            held.base.plane == plane && held.base.covers(visible) && held.base.holds_scale(scale)
+        })
     }
 
     /// What a frame past the budget answers.
@@ -1345,13 +1507,18 @@ impl SceneView {
     /// A frame waiting for its encode shows the paint on screen placed where
     /// this frame puts the same surface units, which is the picture the drag
     /// before it already showed: it lags in sharpness and lands nowhere else.
+    /// A paint that lands off the window is no picture at all — a page step that
+    /// lands at once moves it a whole window up — so that frame answers `None`
+    /// and the caller shows the raster it keeps behind the list instead of the
+    /// window background.
     #[must_use]
     pub fn painted(&self, decision: &Decision, frame: &region::Frame) -> Option<Painted<'_>> {
         match decision {
             Decision::Fresh => Some(self.painted_whole()),
             Decision::Stale | Decision::Needs(_) => {
                 let drawn = self.drawn.as_ref()?;
-                Some(self.place_stale(drawn, frame))
+                let painted = self.place_stale(drawn, frame);
+                paint_reaches_window(painted.quad, frame.win).then_some(painted)
             }
             Decision::Nothing => None,
         }
@@ -1461,6 +1628,16 @@ pub fn to_window(frame: &region::Frame) -> Affine {
 /// show next, and never grows past the work of one and a half windows per side.
 const BAND_MARGIN: f64 = 0.5;
 
+/// How much of the window each side adds to a band encoded ahead of a page step.
+///
+/// Two bands of a page step have to cover every frame of the glide between them,
+/// so they overlap by more than one window: the step is one window, and a band
+/// padded by one window on each side still holds the frame that lands on the
+/// spread beside it even when the fit puts the two a hair apart.
+/// It is a worked band and not the band a frame asks for, so the extra is only
+/// paid while the view holds still, once per spread beside the window.
+const AHEAD_MARGIN: f64 = 1.0;
+
 /// The surface box the window `to_window` names.
 ///
 /// The window's four corners mapped back through the frame, so a turn and a pan
@@ -1492,11 +1669,30 @@ fn window_hull(to_window: Affine, size: (u32, u32)) -> kurbo::Rect {
 /// The frame names its own window, so the caller needs nothing beside it.
 #[must_use]
 pub fn band_for(frame: &region::Frame) -> Option<region::Crop> {
+    box_of(frame, BAND_MARGIN)
+}
+
+/// The box a band encoded ahead of a page step keeps, or `None` for a frame
+/// whose window maps onto no box.
+///
+/// This is [`band_for`] widened by [`AHEAD_MARGIN`], and it is the box a source
+/// that lists one part of its plane is asked for beside the box the window
+/// shows: the list has to hold the ink of the spreads a step can reach, or the
+/// encode of that band would paint the half of them its own list happened to
+/// keep.
+#[must_use]
+pub fn ahead_band(frame: &region::Frame) -> Option<region::Crop> {
+    box_of(frame, AHEAD_MARGIN)
+}
+
+/// The surface box `frame` shows, padded by `margin` times its size on each
+/// side, as a [`region::Crop`].
+fn box_of(frame: &region::Frame, margin: f64) -> Option<region::Crop> {
     let size = (
         frame.win.width.max(0.0).round() as u32,
         frame.win.height.max(0.0).round() as u32,
     );
-    let band = band_of(window_hull(to_window(frame), size));
+    let band = band_of(window_hull(to_window(frame), size), margin);
     let finite =
         band.x0.is_finite() && band.y0.is_finite() && band.x1.is_finite() && band.y1.is_finite();
     finite.then(|| {
@@ -1515,13 +1711,14 @@ pub fn band_for(frame: &region::Frame) -> Option<region::Crop> {
 }
 
 /// The band an encode keeps for the window `visible` names: that box, padded by
-/// [`BAND_MARGIN`] of its size on each side.
+/// `margin` times its size on each side ([`BAND_MARGIN`] for a frame's own band
+/// and [`AHEAD_MARGIN`] for one encoded ahead of a page step).
 ///
 /// A box that is not finite (a frame whose scale is zero or NaN) answers a band
 /// that holds everything, because the frame is already unusable and dropping
 /// primitives would only add a second failure to it.
 #[must_use]
-fn band_of(visible: kurbo::Rect) -> kurbo::Rect {
+fn band_of(visible: kurbo::Rect, margin: f64) -> kurbo::Rect {
     let finite = visible.x0.is_finite()
         && visible.y0.is_finite()
         && visible.x1.is_finite()
@@ -1534,10 +1731,36 @@ fn band_of(visible: kurbo::Rect) -> kurbo::Rect {
             f64::INFINITY,
         );
     }
-    visible.inflate(
-        visible.width() * BAND_MARGIN,
-        visible.height() * BAND_MARGIN,
-    )
+    visible.inflate(visible.width() * margin, visible.height() * margin)
+}
+
+/// Whether a list that answers `list_box` carries the ink of the box `visible`
+/// names.
+///
+/// A box of `None` is a list of the whole plane, which holds every box.
+/// A book answers one list per box (see `Surface::lists_a_box`), and that list
+/// carries the pages its box reaches and nothing else: an encode of it holds the
+/// ink inside that box, however wide a band the encode was asked for. A window
+/// past the box is ink the list never had, and a picture painted from it would
+/// be missing whatever lies there.
+/// A box that is not finite answers `true`, the way [`band_of`] keeps everything
+/// for a frame that maps onto no box: the frame is unusable either way.
+#[must_use]
+fn list_holds(list_box: Option<region::Crop>, visible: kurbo::Rect) -> bool {
+    let Some(list_box) = list_box else {
+        return true;
+    };
+    let (x0, y0, x1, y1) = (visible.x0, visible.y0, visible.x1, visible.y1);
+    if !(x0.is_finite() && y0.is_finite() && x1.is_finite() && y1.is_finite()) {
+        return true;
+    }
+    #[allow(
+        clippy::cast_possible_truncation,
+        reason = "a surface box is f32 everywhere else in the tree, and a box that does not fit \
+                  an f32 is a frame no source can list"
+    )]
+    let asked = region::crop(x0 as f32, y0 as f32, (x1 - x0) as f32, (y1 - y0) as f32);
+    list_box.contains_rect(&asked)
 }
 
 /// Whether a primitive of `bounds` must enter the encode for `band`.
@@ -2508,6 +2731,31 @@ fn paint_place(drawn: &Drawn, frame: &region::Frame) -> (Rect, Quad) {
     )
 }
 
+/// Whether a placed paint lands on any part of the window.
+///
+/// The quad is the window the paint drew, moved and scaled by the transform
+/// between the two frames, so its own box is the picture it composites: a box
+/// that meets none of the window draws no pixel of it. A drag moves the paint a
+/// fraction of a window and meets it, while a page step that lands at once moves
+/// it a whole window and leaves the frame empty, which is the case this test is
+/// for.
+///
+/// The test reads the box of the four corners, so a turned paint whose box meets
+/// the window is drawn: over-reporting costs one stale picture, and
+/// under-reporting drops a paint the frame could have shown.
+#[must_use]
+fn paint_reaches_window(quad: Quad, win: dim::WindowSize) -> bool {
+    let mut min = Vec2::new(f32::INFINITY, f32::INFINITY);
+    let mut max = Vec2::new(f32::NEG_INFINITY, f32::NEG_INFINITY);
+    for corner in quad.p {
+        min.x = min.x.min(corner.x);
+        min.y = min.y.min(corner.y);
+        max.x = max.x.max(corner.x);
+        max.y = max.y.max(corner.y);
+    }
+    min.x < win.width && max.x > 0.0 && min.y < win.height && max.y > 0.0
+}
+
 /// The paint of `drawn_size` pixels placed by `delta`.
 ///
 /// The whole texture fills the quad `delta` names for it: its corners are the
@@ -2617,7 +2865,8 @@ mod tests {
         let base = Base {
             list: Arc::from(Vec::<Primitive>::new()),
             plane,
-            band: band_of(visible),
+            band: band_of(visible, BAND_MARGIN),
+            list_box: None,
             work: Work::default(),
             clip_scale: None,
         };
@@ -3079,6 +3328,7 @@ mod tests {
             band: kurbo::Rect::new(0.0, 0.0, 100.0, 100.0),
             scale: 1.0,
             holds: false,
+            list_box: None,
         };
         let asked = ask(0.0);
         let prepared = asked
@@ -3219,6 +3469,45 @@ mod tests {
         );
     }
 
+    /// A list answers a box of its plane, and an encode of it holds that box.
+    ///
+    /// A book lists the pages a box reaches, so a window inside the box is a
+    /// picture the list carries and a window outside it is ink the list never
+    /// had. The pass reads that before it paints from an encode or builds one:
+    /// a band built from a list that does not answer it is a picture with holes
+    /// in it, however wide the band is.
+    #[test]
+    fn a_list_answers_its_own_box() {
+        let whole = kurbo::Rect::new(0.0, 0.0, 100.0, 200.0);
+        let box_ = region::crop(0.0, 50.0, 100.0, 100.0);
+        // A list of the whole plane holds every box.
+        assert!(list_holds(None, whole));
+        // A box holds what it reaches, and the window has to be inside it, down
+        // to the last unit: a spread one unit past the box is a page the list
+        // never carried.
+        assert!(list_holds(
+            Some(box_),
+            kurbo::Rect::new(0.0, 50.0, 100.0, 150.0)
+        ));
+        assert!(list_holds(
+            Some(box_),
+            kurbo::Rect::new(10.0, 60.0, 90.0, 140.0)
+        ));
+        assert!(!list_holds(
+            Some(box_),
+            kurbo::Rect::new(0.0, 49.0, 100.0, 150.0)
+        ));
+        assert!(!list_holds(
+            Some(box_),
+            kurbo::Rect::new(0.0, 50.0, 100.0, 151.0)
+        ));
+        // A frame that maps onto no box keeps everything, the way `band_of` does.
+        assert!(list_holds(
+            Some(box_),
+            kurbo::Rect::new(f64::NEG_INFINITY, 0.0, f64::INFINITY, 1.0)
+        ));
+    }
+
     /// The band of a flattened encode is encoded again when a zoom doubles the
     /// scale it was flattened for, and not before.
     #[test]
@@ -3227,6 +3516,7 @@ mod tests {
             list: Arc::from(Vec::<Primitive>::new()),
             plane: (400.0, 8000.0),
             band: kurbo::Rect::new(0.0, 0.0, 100.0, 75.0),
+            list_box: None,
             work: Work::default(),
             clip_scale,
         };
@@ -3384,7 +3674,7 @@ mod tests {
             to_window(&frame((400.0, 800.0), (800.0, 600.0), (0.0, 0.0), 0.0)),
             (800, 600),
         );
-        let band = band_of(hull);
+        let band = band_of(hull, BAND_MARGIN);
         let far = Primitive::Rect {
             rect: kurbo::Rect::new(1e6, 1e6, 2e6, 2e6),
             paint: solid(),

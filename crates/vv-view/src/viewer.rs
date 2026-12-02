@@ -86,11 +86,11 @@ use crate::{
     theme,
     view::{
         ALT_ZOOM_STEP, BACKGROUND, CropState, EASE_TIME, ListPass, Mode, NavKeys, OpenAlign,
-        PAN_RATE, Prefetch, ROTATE_DRAG_SPAN, ROTATE_DRAG_SPEED, Ramps, SPREAD_EASE_TIME,
-        ViewState, ZOOM_ANCHOR_DRIFT, ZOOM_DRAG_SPAN, ZOOM_DRAG_SPEED, ZOOM_IN, ZOOM_OUT, ZoomMode,
+        PAN_RATE, Prefetch, ROTATE_DRAG_SPAN, ROTATE_DRAG_SPEED, Ramps, ViewState,
+        ZOOM_ANCHOR_DRIFT, ZOOM_DRAG_SPAN, ZOOM_DRAG_SPEED, ZOOM_IN, ZOOM_OUT, ZoomMode,
         aim_fill_pan, attach_blur_bg, draw_cell, draw_patch, draw_selection, draw_turned,
-        keep_pivot, pan_drag_speed, patch_covers, plane_drawn_at, put_back_view, read_nav_mouse,
-        same_plane, selection_rect, show_entry, view_filter,
+        keep_pivot, page_glide, pan_drag_speed, patch_covers, plane_drawn_at, put_back_view,
+        read_nav_mouse, same_plane, selection_rect, show_entry, view_filter,
     },
     zoomkeys::TypedKeys,
 };
@@ -719,6 +719,10 @@ pub struct Viewer {
     ///
     /// `VV_PAN_DRAG_SPEED` sets it once at launch (see [`pan_drag_speed`]).
     pan_drag_speed: f32,
+    /// The ease of a page step, or `None` for a step that lands at once.
+    ///
+    /// `VV_PAGE_GLIDE` sets it once at launch (see [`page_glide`]).
+    page_glide: Option<f32>,
     /// Every gesture that holds the captured pointer.
     ///
     /// The group is one field so a method on it borrows the drag state alone:
@@ -826,6 +830,7 @@ impl Viewer {
                 crop_rx,
                 scene: None,
                 scene_box: None,
+                asked_box: None,
                 scene_wanted: false,
                 scene_pending: false,
             },
@@ -842,6 +847,7 @@ impl Viewer {
             last_win: None,
             opening: true,
             pan_drag_speed: pan_drag_speed(),
+            page_glide: page_glide(),
             capture: Capture::default(),
             region_drag: None,
             zoom_keys: TypedKeys::default(),
@@ -2723,7 +2729,7 @@ impl Viewer {
                 // A fresh open shows the top of the plane: the fit frames
                 // the opening box, and that box starts at the top.
                 self.st.align_open_box(win_h);
-                // Shift+J/K or Page-down/Page-up: one spread per press, eased
+                // Shift+J/K or Page-down/Page-up: one spread per press, glided
                 // to the top of the window.
                 // The step runs after the align, and the align then sees a
                 // target that it did not write, so it stays out of the way and
@@ -2731,8 +2737,15 @@ impl Viewer {
                 if let Some(step) = spread_step
                     && self.st.step_spread(step, win_h)
                 {
-                    // The landing spread is known now, so its patch paints on a
-                    // worker while the glide runs.
+                    // `VV_PAGE_GLIDE=0` asks for the step to land in the frame
+                    // of the press instead of gliding, so the pan and its target
+                    // are written together.
+                    if self.page_glide.is_none() {
+                        self.st.pan = self.st.target_pan;
+                        self.st.spread_glide = None;
+                    }
+                    // The landing spread is known now, so its raster patch
+                    // paints on a worker for a source whose list cannot draw it.
                     self.st
                         .prefetch_spread(Vec2::new(win_w, win_h), &r.uploader());
                 }
@@ -2746,9 +2759,9 @@ impl Viewer {
                 if dragging {
                     self.st.pan = self.st.target_pan;
                 }
-                // A spread step glides at [`SPREAD_EASE_TIME`].
-                // Any other motion of the target ends the glide, and the
-                // ordinary ease takes over again.
+                // A page step glides at the ease it was given at launch
+                // (`VV_PAGE_GLIDE`), and any other motion of the target ends the
+                // glide and takes the ordinary ease.
                 let gliding = self
                     .st
                     .spread_glide
@@ -2756,7 +2769,11 @@ impl Viewer {
                 if !gliding {
                     self.st.spread_glide = None;
                 }
-                let ease_time = if gliding { SPREAD_EASE_TIME } else { EASE_TIME };
+                let ease_time = if gliding {
+                    self.page_glide.unwrap_or(EASE_TIME)
+                } else {
+                    EASE_TIME
+                };
                 let pan_alpha = 1.0 - (-dt / ease_time).exp();
                 self.st.pan.x += (self.st.target_pan.x - self.st.pan.x) * pan_alpha;
                 self.st.pan.y += (self.st.target_pan.y - self.st.pan.y) * pan_alpha;
@@ -2767,7 +2784,7 @@ impl Viewer {
                 if (self.st.target_pan.y - self.st.pan.y).abs() < 0.25 {
                     self.st.pan.y = self.st.target_pan.y;
                 }
-                // The step stops once the pan lands on the spread.
+                // The step ends once the pan lands on the spread.
                 if self.st.pan == self.st.target_pan {
                     self.st.spread_glide = None;
                 }
@@ -2960,6 +2977,10 @@ impl Viewer {
                         frame: &frame,
                         size,
                         fallback,
+                        ahead: self.st.spread_aims(Vec2::new(win_w, win_h)),
+                        // The box the list on screen answers, so the pass knows
+                        // how wide its ink reaches.
+                        list_box: self.st.scene_box,
                     },
                 ),
                 _ => false,
@@ -3032,9 +3053,9 @@ impl Viewer {
             }
             // The region patches draw turned and scaled like the image, so
             // their pixels land where the whole-image texture would put them.
-            // A spread step paints the spread it lands on before the glide
-            // ends, so that patch draws here while it arrives and the whole
-            // image loses its blur where the patch already reached.
+            // A spread step paints the spread it lands on at the press edge, so
+            // that patch draws here while it arrives and the whole image loses
+            // its blur where the patch already reached.
             // A patch that still matches the view scale lands on whole
             // window pixels (see `draw_patch`), so its text stays sharp.
             if !self.opening

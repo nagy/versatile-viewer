@@ -170,12 +170,42 @@ pub const ROTATE_DRAG_SPEED: f32 = 1.0;
 /// at the pace a picture zooms.
 pub const EASE_TIME: f32 = 0.05;
 
-/// The exponential ease time constant of a spread step, in seconds.
+/// The exponential ease time constant of a page step, in seconds.
 ///
-/// A Shift+J/K step moves the view by a whole spread, so it glides at its own
-/// pace instead of jumping: five time constants land the spread after a
-/// twentieth of a second, and the motion reads as a scroll.
-pub const SPREAD_EASE_TIME: f32 = 0.05 * 1.0;
+/// A Shift+J/K step moves the view a whole spread, so it glides at its own pace
+/// instead of jumping: five time constants land the spread after a twentieth of
+/// a second, and the motion reads as a scroll.
+/// Every frame of it paints from a display list, because the pass encodes the
+/// bands of the spreads beside the window while the view holds still (see
+/// [`ViewState::spread_aims`]).
+/// `VV_PAGE_GLIDE` overrides it in milliseconds, and `0` drops the glide so the
+/// step lands in the frame of the press.
+pub const PAGE_GLIDE: f32 = 0.05;
+
+/// The accepted `VV_PAGE_GLIDE` range, in milliseconds.
+///
+/// Zero asks for no glide at all, and a slow value reads as a broken key, so the
+/// parser clamps instead of trusting the value.
+pub const PAGE_GLIDE_RANGE: std::ops::RangeInclusive<f32> = 0.0..=500.0;
+
+/// The ease of a page step for this run, from `VV_PAGE_GLIDE` or the default.
+///
+/// The answer is the time constant in seconds, or `None` for a step that lands
+/// at once.
+/// The environment is read here, once, at the boundary, and the app carries the
+/// value afterwards.
+#[must_use]
+pub fn page_glide() -> Option<f32> {
+    let Some(ms) = std::env::var("VV_PAGE_GLIDE")
+        .ok()
+        .and_then(|value| value.parse::<f32>().ok())
+        .filter(|value| value.is_finite())
+    else {
+        return Some(PAGE_GLIDE);
+    };
+    let ms = ms.clamp(*PAGE_GLIDE_RANGE.start(), *PAGE_GLIDE_RANGE.end());
+    (ms > 0.0).then_some(ms / 1000.0)
+}
 
 /// How long a spread step waits for its prefetched patch before the view
 /// paints the region itself.
@@ -430,19 +460,21 @@ pub struct ViewState {
     /// resize re-fits the scale, so the align repeats every frame instead of
     /// running once.
     pub open_align: OpenAlign,
-    /// The pan a Shift+J/K spread step glides to.
-    /// A step eases at [`SPREAD_EASE_TIME`], which now matches the ordinary
-    /// pan ease, so the glide reads as a scroll of one spread.
-    /// The field clears itself when the pan lands or the target moves away
-    /// from it, so any other motion uses the ordinary ease again.
+    /// The pan a page step glides to.
+    ///
+    /// A step eases at [`PAGE_GLIDE`], or lands at once when `VV_PAGE_GLIDE` is
+    /// 0, so the motion reads as a scroll of one spread.
+    /// The field clears itself when the pan lands or the target moves away from
+    /// it, so any other motion uses the ordinary ease again.
     pub spread_glide: Option<Vec2>,
     /// The prefetch of a spread step: the patch a worker paints, or the patch
-    /// that landed and draws in place until the glide does.
+    /// that landed and is adopted as [`ViewState::crop`].
     ///
-    /// The step knows where it lands, so the patch of the target spread is on
-    /// its way before the glide ends, and the view then holds a sharp spread
-    /// the moment the pan arrives instead of a stretched one.
-    /// A patch replaces [`ViewState::crop`] once it covers the window.
+    /// A step lands on its spread at once, and a source that lists paints the
+    /// spread itself; a source that answers a raster (the fallback of a page the
+    /// list cannot express) would show the stretched region of the whole-plane
+    /// texture until a worker painted it, so the step paints the spread it
+    /// lands on at the press edge, where it knows the box.
     pub prefetch: Prefetch,
     /// The newest prefetch token, so a result of an earlier aim drops.
     /// The counter stays beside the state, because it only ever grows.
@@ -494,6 +526,15 @@ pub struct ViewState {
     /// that lists a whole plane answers the same list for every box, so this
     /// stays `None` and one build serves the plane.
     pub scene_box: Option<Crop>,
+    /// The box the worker is building a list for, or `None` for a list of the
+    /// whole plane.
+    ///
+    /// [`Self::scene_box`] says what the list *on screen* answers, which is what
+    /// the display pass may paint from; this one says what the answer still on
+    /// its way will answer, so the next frame does not ask for it twice. The two
+    /// differ for the frames between the ask and the answer, and a pass handed
+    /// the box being asked for would paint a list that is not there yet.
+    pub asked_box: Option<Crop>,
     /// Whether the next frame should ask for a list with the box it shows.
     ///
     /// A list of one box needs the window, which a caller that adopts a source
@@ -551,7 +592,7 @@ pub enum Prefetch {
     Idle,
     /// A worker still paints the aim.
     Painting(Painting),
-    /// The patch of a step, drawn in place until the glide lands.
+    /// The patch a step aimed at, drawn in place until it is adopted.
     Ready(CropState),
 }
 
@@ -573,6 +614,19 @@ impl Prefetch {
         match self {
             Self::Ready(state) => Some(state),
             Self::Idle | Self::Painting(_) => None,
+        }
+    }
+
+    /// The box and the scale of the patch this state is for, painted or not.
+    ///
+    /// The view reads it to tell a patch of the spread the window shows from one
+    /// of a spread the reader has left.
+    #[must_use]
+    fn patch(&self) -> Option<region::Patch> {
+        match self {
+            Self::Painting(painting) => Some(painting.patch),
+            Self::Ready(state) => Some(state.patch),
+            Self::Idle => None,
         }
     }
 
@@ -677,8 +731,8 @@ impl ViewState {
     /// The window mapping of the open plane at `pan` and `scale`.
     ///
     /// [`Self::frame`] answers the same mapping for the pan and the scale on
-    /// screen; a caller that aims elsewhere (the target pan of a glide) asks
-    /// here, so it never assembles the six numbers itself.
+    /// screen; a caller that aims elsewhere (the pan a spread step lands on)
+    /// asks here, so it never assembles the six numbers itself.
     /// `pan` is the user's offset: the placement of a stated viewport is added
     /// here (see [`Self::view_pan`]).
     #[must_use]
@@ -820,14 +874,19 @@ impl ViewState {
         self.open_align = OpenAlign::Holding { pan: top };
     }
 
-    /// Ease the view to the spread `step` spreads away from the one the window
+    /// Glide the view to the spread `step` spreads away from the one the window
     /// shows now.
     ///
     /// A document shows as a book: every spread spans the plane and stacks one
     /// page high, so a step moves the pan by one spread and leaves the scale
     /// alone.
-    /// The target spread lands at the top of the window, which is where the
-    /// open framing put the first one.
+    /// The spread lands at the top of the window, which is where the open
+    /// framing put the first one.
+    /// The step writes the target pan and glides the pan to it at
+    /// [`PAGE_GLIDE`], so the motion reads as a scroll of one spread, and the
+    /// pass encodes the bands of the spreads beside the window while the view
+    /// holds still ([`Self::spread_aims`]), so every frame of the glide paints
+    /// from a display list instead of a raster of the plane.
     /// The row comes from the pan the view aims at, so a step pressed at any
     /// point of the document counts from the spread the reader looks at.
     /// A step past either end does nothing, so the view stops on the first and
@@ -835,18 +894,53 @@ impl ViewState {
     ///
     /// The function returns whether it aimed at a spread.
     pub fn step_spread(&mut self, step: isize, win_h: f32) -> bool {
-        let (Some(scale), Some(source)) = (self.view_scale, self.source.as_ref()) else {
+        let Some(pan) = self.spread_pan(step, win_h) else {
             return false;
+        };
+        self.target_pan = pan;
+        self.spread_glide = Some(pan);
+        true
+    }
+
+    /// The frames a page step would land on, one each way.
+    ///
+    /// The pass encodes their bands while the view holds still, so a step paints
+    /// from an encode it already has in the frame of the press (see
+    /// `vv_gpu::display::Request::ahead`): the spread is sharp from the first
+    /// frame of the glide to the last.
+    /// A spread past either end answers `None`, because a step there moves
+    /// nothing.
+    #[must_use]
+    pub fn spread_aims(&self, win: Vec2) -> [Option<region::Frame>; 2] {
+        let Some(scale) = self.view_scale else {
+            return [None, None];
         };
         if !scale.is_drawable() {
-            return false;
+            return [None, None];
+        }
+        let aim = |step: isize| {
+            self.spread_pan(step, win.y)
+                .map(|pan| self.frame_at(win, pan, scale))
+        };
+        [aim(-1), aim(1)]
+    }
+
+    /// The pan a step of `step` spreads lands on, or `None` when the book holds
+    /// no such spread.
+    ///
+    /// One function states the row a step counts from and where it lands, so the
+    /// step and the bands encoded ahead of it read the same geometry.
+    fn spread_pan(&self, step: isize, win_h: f32) -> Option<Vec2> {
+        let (Some(scale), Some(source)) = (self.view_scale, self.source.as_ref()) else {
+            return None;
+        };
+        if !scale.is_drawable() {
+            return None;
         }
         let count = source.spread_count();
-        let Some(first) = source.spread_box(0) else {
-            return false;
-        };
+        let first = source.spread_box(0)?;
         if count < 2 || !(first.height().is_finite() && first.height() > 0.0) {
-            return false;
+            return None;
         }
         let column = Column::new(self.img, scale.y, win_h);
         let row = column
@@ -854,22 +948,19 @@ impl ViewState {
             .min(count - 1);
         let next = row as isize + step;
         if next < 0 || next as usize >= count {
-            return false;
+            return None;
         }
-        let Some(target) = source.spread_box(next as usize) else {
-            return false;
-        };
-        self.target_pan = Vec2::new(0.0, column.pan_of(target.min_y()));
-        self.spread_glide = Some(self.target_pan);
-        true
+        let target = source.spread_box(next as usize)?;
+        Some(Vec2::new(0.0, column.pan_of(target.min_y())))
     }
 
     /// Whether the view paints region patches, or the display list draws the
     /// picture itself.
     ///
     /// While the list draws, a spread step paints nothing on a worker and a
-    /// settle repaints no patch, which keeps a glide off the raster path — the
-    /// one moment the main thread is encoding the list for the band it left.
+    /// settle repaints no patch, which is what keeps a page step off the raster
+    /// path — the one frame the main thread is walking a list for the band it
+    /// left.
     /// The raster is the fallback of a frame the list refuses, and it resumes as
     /// soon as one clears the flag (see [`ViewState::list_drawn`]).
     #[must_use]
@@ -877,14 +968,14 @@ impl ViewState {
         !self.list_drawn
     }
 
-    /// Paint the region a spread step lands on, so the sharp patch is ready
-    /// when the glide arrives.
+    /// Paint the region a spread step lands on, so the spread shows sharp the
+    /// moment the step lands.
     ///
     /// The step knows its target pan at the press edge, so the paint needs no
     /// guess.
-    /// The work runs on a decode worker (`rayon`), so the glide never waits on
-    /// it, and the result lands in [`ViewState::prefetch`] instead of replacing
-    /// the patch on screen.
+    /// The work runs on a decode worker (`rayon`), so the frame of the press
+    /// never waits on it, and the result lands in [`ViewState::prefetch`]
+    /// instead of replacing the patch on screen.
     /// A step that misses a spread calls nothing, because it moves nothing, and
     /// a document whose display list drew the frame before paints no patch here
     /// at all (see [`Self::wants_patch`]).
@@ -916,8 +1007,8 @@ impl ViewState {
                         scale,
                         "spread prefetch"
                     );
-                    // The patch uploads on this worker, so the glide never
-                    // waits on a pixel copy.
+                    // The patch uploads on this worker, so the frame of the
+                    // press never waits on a pixel copy.
                     let Ok(texture) = uploader.image(&image) else {
                         let _ = tx.send(CropMsg::PrefetchFailed { generation, id });
                         return;
@@ -932,7 +1023,7 @@ impl ViewState {
                 }
                 Err(err) => {
                     // A step that cannot paint early keeps the ordinary path:
-                    // the quiet window paints after the glide.
+                    // the quiet window paints once the view holds still.
                     tracing::warn!(err = %err, "spread prefetch");
                     let _ = tx.send(CropMsg::PrefetchFailed { generation, id });
                 }
@@ -974,6 +1065,7 @@ impl ViewState {
         self.source = None;
         self.scene = None;
         self.scene_box = None;
+        self.asked_box = None;
         self.scene_wanted = false;
         self.scene_pending = false;
         self.list_drawn = false;
@@ -1266,11 +1358,12 @@ impl ViewState {
     /// Whether the view holds a raster of the plane it frames at the window's
     /// own scale.
     ///
-    /// That is the region patch on screen, and the spread a step is on its way
-    /// to, which the draw paints in the patch's place. A view that holds one asks
-    /// a display list for no paint while the list cannot draw yet, because the
-    /// patch is the window's own picture of the plane and a paint of the frame
-    /// before it would only delay it (see `vv_gpu::display::Fallback`).
+    /// That is the region patch on screen, and the spread a step painted at its
+    /// press, which the draw paints in the patch's place. A view that holds one
+    /// asks a display list for no paint while the list cannot draw yet, because
+    /// the patch is the window's own picture of the plane and a paint of the
+    /// frame before it would only delay it (see
+    /// `vv_gpu::display::Fallback`).
     ///
     /// A patch painted at another level of the source's own zoom is not one: it
     /// is a picture of a map the view has left, so the pass is given its
@@ -1292,6 +1385,33 @@ impl ViewState {
     pub fn close_prefetch(&mut self) {
         self.prefetch = Prefetch::Idle;
         self.prefetch_seq = self.prefetch_seq.wrapping_add(1);
+    }
+
+    /// Whether the prefetch of a spread step is spent on this frame, whose box
+    /// and scale `needed` names.
+    ///
+    /// The patch a step fires at the press is the spread it *lands* on, so a
+    /// glide is the one frame on which it does not cover the window: the window
+    /// walks toward it, and the aim is kept until the pan arrives, which is what
+    /// the prefetch is for. Every other frame keeps a patch only while it still
+    /// covers the window.
+    #[must_use]
+    fn prefetch_spent(&self, needed: region::Patch) -> bool {
+        self.spread_glide.is_none() && !self.prefetch_aimed_here(needed)
+    }
+
+    /// Whether the prefetch of a spread step still concerns the window, whose
+    /// box and scale `needed` names.
+    ///
+    /// A step lands on its spread in the frame of the press, so the patch it
+    /// asked for is the window's own from the start: one that no longer reaches
+    /// the window, at the scale it shows, belongs to a spread the reader has
+    /// left.
+    #[must_use]
+    fn prefetch_aimed_here(&self, needed: region::Patch) -> bool {
+        self.prefetch
+            .patch()
+            .is_some_and(|patch| region::patch_covers_at_scale(needed, patch))
     }
 
     /// The token of a fresh prefetch, so a result of an earlier aim drops.
@@ -1352,7 +1472,7 @@ impl ViewState {
         };
         self.scene_pending = true;
         self.scene_wanted = false;
-        self.scene_box = part;
+        self.asked_box = part;
         let (generation, tx) = (self.crop_gen, self.crop_tx.clone());
         let plane = self.source_plane;
         let size = self.img;
@@ -1416,15 +1536,29 @@ impl ViewState {
         let Some(band) = crate::display::band_for(&frame) else {
             return;
         };
+        // The list covers the box of the window and the boxes a page step can
+        // reach, because the pass encodes those bands ahead of the press (see
+        // [`Self::spread_aims`]): a list of the window's box alone holds half of
+        // the spread beside it, and the frame that lands there would show that
+        // much picture and the window background under it.
+        let band = self
+            .spread_aims(win)
+            .into_iter()
+            .flatten()
+            .filter_map(|aim| crate::display::ahead_band(&aim))
+            .fold(band, |asked, ahead| asked.union(&ahead));
         // The box the last answer was asked for, whether that answer was a list
         // or a source that lists nothing: a book whose page cannot list keeps the
         // raster path for that box instead of asking for it every frame.
         if self
-            .scene_box
+            .asked_box
             .is_some_and(|asked| asked.contains_rect(&band))
             && !self.scene_wanted
         {
             return;
+        }
+        if std::env::var_os("VV_PROBE").is_some() {
+            eprintln!("PROBE ask box {:.1}..{:.1}", band.min_y(), band.max_y());
         }
         self.ask_scene(Some(band));
     }
@@ -1467,9 +1601,9 @@ impl ViewState {
     /// The source is also the truth about the plane: a document's cell measures
     /// one page of it, so a patch of the pair the view holds would land in the
     /// wrong place until the plane the source answers agrees with it.
-    /// A spread step paints its landing region before the glide ends, so a
-    /// patch that already covers the window replaces the one on screen here and
-    /// skips the debounce and the paint.
+    /// A spread step paints its landing region at the press edge, so a patch
+    /// that already covers the window replaces the one on screen here and skips
+    /// the debounce and the paint.
     pub fn tick_crop(&mut self, now: Instant, win: Vec2, uploader: &Uploader) {
         // A display list draws the whole picture, so no worker paints this one
         // (see [`Self::wants_patch`]).
@@ -1512,11 +1646,10 @@ impl ViewState {
             self.crop_quiet_at = now;
             return;
         }
-        // A patch of a step that ended without holding the window (a resize, a
-        // pan away) would only linger as a stretched texture over the whole
-        // image, so it drops.
-        // A patch still in flight lands and then drops the same way.
-        if self.spread_glide.is_none() {
+        // A patch of a spread the window left (a pan away, a resize) would only
+        // linger as a stretched texture over the whole picture, so it drops.
+        // A patch still in flight lands and drops the same way.
+        if self.prefetch_spent(needed) {
             self.prefetch = Prefetch::Idle;
         }
         // The debounce: any movement of the seen region restarts the timer, so
@@ -1654,9 +1787,10 @@ impl ViewState {
                     // release.
                     if generation == self.crop_gen
                         && same_plane(plane, self.img)
-                        && part == self.scene_box
+                        && part == self.asked_box
                     {
                         self.scene = list;
+                        self.scene_box = part;
                         if !same_level(alt, self.alt_zoom) {
                             self.request_scene();
                         }
@@ -1733,7 +1867,7 @@ impl ViewState {
                         Prefetch::Painting(Painting { id: want, .. }) if want == id
                     );
                     if generation == self.crop_gen && aimed {
-                        // The ordinary path paints after the glide instead.
+                        // The ordinary path paints once the view holds still.
                         self.prefetch = Prefetch::Idle;
                     }
                 }
@@ -1981,9 +2115,9 @@ impl Column {
     /// The spread a pan shows at the top of the window, rounded to the
     /// nearest.
     ///
-    /// The code reads the row from the pan the view aims at, so a step pressed
-    /// while an earlier step still glides counts from the spread that step
-    /// aims at, never from the pixels on the way.
+    /// The code reads the row from the pan the view aims at, so a second step
+    /// counts from the spread the first one landed on and never from the pixels
+    /// on the way.
     #[must_use]
     pub fn spread_at_top(self, pan_y: f32, spread_h: f32) -> usize {
         if !(spread_h > 0.0 && self.scale.is_finite() && self.scale > 0.0) {
@@ -2273,10 +2407,47 @@ impl ListPass {
                 }
             }
         }
-        match view.painted(&decision, request.frame) {
+        if std::env::var_os("VV_PROBE").is_some() {
+            let n = list.len();
+            eprintln!(
+                "PROBE draw list {n} decision {decision:?} pan {:.1} scale {:.3}",
+                request.frame.pan.y, request.frame.scale.y
+            );
+        }
+        let listed = match view.painted(&decision, request.frame) {
             Some(painted) => composite(r, painted),
             None => false,
+        };
+        // Where a page step would land is a band the pass may not hold yet, so
+        // the worker encodes it while the view holds still: the frame that lands
+        // there then paints from an encode it already has, and the glide of a
+        // page step stays on a display list from its first frame to its last
+        // (see [`crate::display::SceneView::ahead`]).
+        // One encode is in flight at a time, so this waits its turn behind a
+        // frame that needs its own band.
+        if self.pending.is_none() && matches!(decision, Decision::Fresh) {
+            let ahead = request
+                .ahead
+                .iter()
+                .flatten()
+                .find_map(|frame| view.ahead(list, frame, request.size, request.list_box));
+            if let Some(ask) = ahead {
+                match self
+                    .worker
+                    .as_ref()
+                    .map(|worker| worker.asks.send(ask.clone()))
+                {
+                    Some(Ok(())) => self.pending = Some(ask),
+                    Some(Err(err)) => {
+                        tracing::warn!(err = %err, "display list worker gone");
+                        self.failed = true;
+                        self.worker = None;
+                    }
+                    None => {}
+                }
+            }
         }
+        listed
     }
 
     /// Settle the build and the encode a worker finished, and ask for the pass
@@ -3267,7 +3438,7 @@ mod tests {
     #[test]
     fn a_row_reads_from_the_aimed_pan_not_the_pixels() {
         // Half a spread of travel still names the spread the pan aims at, so a
-        // step pressed while an earlier step glides never stalls.
+        // second step never stalls on the row the pixels show.
         let (h, scale, win_h, row_h) = (4000.0f32, 0.5f32, 768.0f32, 800.0f32);
         let col = column(h, scale, win_h);
         let row = 2;
@@ -3447,6 +3618,46 @@ mod tests {
 
         fn can_refine(&self) -> bool {
             true
+        }
+    }
+
+    /// A book of two spreads, so a test can watch a page step land.
+    struct Book;
+
+    impl Surface for Book {
+        fn plane_count(&self) -> usize {
+            1
+        }
+
+        fn bounds(&self, plane: usize) -> Result<Size, SurfaceError> {
+            if plane != 0 {
+                return Err(SurfaceError::Plane(plane));
+            }
+            Ok(Size { w: 100.0, h: 200.0 })
+        }
+
+        fn render_whole(&self, _plane: usize, _scale: f32) -> Result<DecodedImage, SurfaceError> {
+            Err(SurfaceError::Unsupported(
+                "a book of spreads rasterizes no whole plane here".into(),
+            ))
+        }
+
+        fn progressive(
+            &self,
+        ) -> Result<Option<Box<dyn crate::surface::ChunkSource>>, SurfaceError> {
+            Ok(None)
+        }
+
+        fn open_box(&self, _plane: usize) -> Option<Size> {
+            Some(Size { w: 100.0, h: 100.0 })
+        }
+
+        fn spread_count(&self) -> usize {
+            2
+        }
+
+        fn spread_box(&self, spread: usize) -> Option<Crop> {
+            (spread < 2).then(|| region::crop(0.0, spread as f32 * 100.0, 100.0, 100.0))
         }
     }
 
@@ -3652,6 +3863,7 @@ mod tests {
             crop_rx,
             scene: None,
             scene_box: None,
+            asked_box: None,
             scene_wanted: false,
             scene_pending: false,
         }
@@ -3783,6 +3995,133 @@ mod tests {
         assert!(st.wants_patch(), "an open source has drawn no list yet");
     }
 
+    /// A page step aims at the spread beside the window, glides there, and
+    /// names both aims so the pass can encode them ahead of the press.
+    ///
+    /// The display list draws a spread at any pan, so every frame of the glide
+    /// paints from an encode the pass already holds: the aim of each direction is
+    /// what a worker encodes while the view holds still.
+    #[test]
+    fn a_page_step_aims_at_the_spread_beside_the_window() {
+        let mut st = view_state();
+        st.img = Size { w: 100.0, h: 200.0 };
+        st.view_scale = Some(region::Scale::uniform(1.0));
+        st.source = Some(Arc::new(Book));
+        let win = Vec2::new(100.0, 100.0);
+        // An open frames the first spread, which the align scrolls to the top of
+        // the window.
+        let column = column(200.0, 1.0, win.y);
+        st.pan = Vec2::new(0.0, column.top_pan());
+        st.target_pan = st.pan;
+        // The spread below is the one a step forward lands on, and the first
+        // spread has none behind it.
+        let aims = st.spread_aims(win);
+        assert!(aims[0].is_none(), "the first spread is the first one");
+        assert_eq!(
+            aims[1].map(|frame| frame.pan.y),
+            Some(column.pan_of(100.0)),
+            "the aim upward is the spread a step lands on"
+        );
+
+        assert!(
+            st.step_spread(1, win.y),
+            "the book holds a second spread to land on"
+        );
+        assert_eq!(
+            st.target_pan.y,
+            column.pan_of(100.0),
+            "the second spread lands at the top of the window"
+        );
+        assert_eq!(
+            st.pan,
+            Vec2::new(0.0, column.top_pan()),
+            "the step leaves the pan where the window is, for the glide"
+        );
+        assert_eq!(
+            st.spread_glide,
+            Some(st.target_pan),
+            "the step glides to the pan it aims at"
+        );
+        // The second spread is the last one, so the only aim left is the one a
+        // step back lands on.
+        let aims = st.spread_aims(win);
+        assert_eq!(
+            aims[0].map(|frame| frame.pan.y),
+            Some(column.pan_of(0.0)),
+            "the aim back is the spread the window left"
+        );
+        assert!(
+            aims[1].is_none(),
+            "a book of two spreads ends on the second"
+        );
+        // The last spread is the last one: a step past it moves nothing.
+        assert!(
+            !st.step_spread(1, win.y),
+            "a book of two spreads stops on the second"
+        );
+    }
+
+    /// A step's patch lives while the spread it paints is shown, and through the
+    /// glide that walks to it.
+    ///
+    /// A patch of a spread the reader has panned off would only land as a
+    /// stretched texture over the picture on screen, so the frame that finds it
+    /// gone drops it instead of waiting for it. The glide is the exception: the
+    /// patch of a step is the spread it lands on, so it does not cover the
+    /// window until the pan arrives, and dropping it mid-glide would throw away
+    /// the paint the press fired.
+    #[test]
+    fn a_step_patch_lives_while_its_spread_is_shown() {
+        let mut st = view_state();
+        let painted = region::Patch::new(region::crop(0.0, 100.0, 100.0, 50.0), 1.0);
+        let aimed = region::Patch::new(region::crop(10.0, 110.0, 40.0, 20.0), 1.0);
+        st.prefetch = Prefetch::Painting(Painting {
+            patch: painted,
+            id: 1,
+            started: Instant::now(),
+        });
+        assert!(
+            st.prefetch_aimed_here(aimed),
+            "the window still shows the spread the step landed on"
+        );
+        assert!(
+            !st.prefetch_aimed_here(region::Patch::new(
+                region::crop(10.0, 160.0, 40.0, 40.0),
+                1.0
+            )),
+            "a pan onto the next spread leaves the patch behind"
+        );
+        assert!(
+            !st.prefetch_aimed_here(region::Patch::new(
+                region::crop(10.0, 110.0, 40.0, 20.0),
+                2.0
+            )),
+            "a zoom paints the same box at another scale"
+        );
+        // The frame of the press and every frame of the glide keep the aim: the
+        // window is a spread away from the box the patch answers.
+        let mid_glide = region::Patch::new(region::crop(10.0, 40.0, 40.0, 20.0), 1.0);
+        assert!(
+            !st.prefetch_aimed_here(mid_glide),
+            "the window has not arrived yet"
+        );
+        st.spread_glide = Some(Vec2::new(0.0, 20.0));
+        assert!(
+            !st.prefetch_spent(mid_glide),
+            "a glide keeps the paint of the spread it walks to"
+        );
+        st.spread_glide = None;
+        assert!(
+            st.prefetch_spent(mid_glide),
+            "a landed step drops the paint of a window it no longer shows"
+        );
+        st.prefetch = Prefetch::Idle;
+        assert!(
+            !st.prefetch_aimed_here(aimed),
+            "a view that prefetched nothing holds nothing"
+        );
+    }
+
     #[test]
     fn a_list_lands_once_the_plane_is_measured() {
         // The launch measures the plane and then adopts the source; a list asked
@@ -3836,7 +4175,7 @@ mod tests {
         );
 
         // A pan inside the box asks nothing: the box is padded by half the
-        // window, which is what a glide over one spread costs.
+        // window, which is what a page step into the next spread costs.
         st.pan = Vec2::new(0.0, 200.0);
         st.request_box_scene(win);
         assert!(st.scene.is_some(), "the list on screen still holds");
