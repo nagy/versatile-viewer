@@ -151,14 +151,29 @@ That covers the grid thumbnail, the texture cap, the progressive preview and
 the blurred background.
 
 The grid thumbnails cache in `$XDG_CACHE_HOME/vv/thumbnails/`, so a second
-launch of a directory fills the grid from the cache without a decode.
+launch of a directory reads its thumbnails from the disk instead of decoding the
+files.
 
-An entry holds a lossy JPEG XL codestream (quality 95, exact alpha). A 512 px
-thumb costs tens of kilobytes instead of a megabyte of raw RGBA8. The entry
-header also carries a [ThumbHash] of the thumb (at most 32 bytes). A warm
-launch then paints every cell from a header read of about 200 bytes, before any
-decode starts. The cached thumbnail is 512 px and the grid thumb is the same
-size, so a warm cell matches a fresh one.
+A file keeps two entries. The preview is a lossy JPEG XL codestream (quality 95,
+exact alpha) at 512 px: tens of kilobytes instead of the megabyte of raw RGBA8,
+and the image view draws it as a full-frame placeholder while the real decode
+catches up. A codestream still costs one decode per read, about 15 ms, so a cell
+the window draws at 128 px or less reads the cell entry instead: the same
+thumbnail as plain pixels, RGB8 when no pixel is transparent and RGBA8 when one
+is, which costs the file read and nothing else.
+
+The grid decodes and keeps only the cells the window shows, one row above and
+below included, and a cell that scrolls away drops its texture back to its
+ThumbHash. A cell the window later draws past what the sidecar covers decodes
+the preview once, so a zoomed-in grid keeps its detail.
+
+Opening a cell shows the thumbnail that cell holds while the source decodes, so
+a small cell starts a little soft until the decode lands and leaves the preview
+in the cell.
+
+An entry's header carries a [ThumbHash] of the thumbnail (at most 32 bytes), so a
+warm launch paints every cell from a header read of about 200 bytes, before any
+entry loads.
 
 The cache keeps its entries after the viewer exits, so the next launch starts
 warm. A stale entry re-decodes, and a deleted image leaves its thumbnail to the

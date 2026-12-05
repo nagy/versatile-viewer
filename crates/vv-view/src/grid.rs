@@ -34,9 +34,14 @@
 //! The main thread only drains finished decodes.
 //! A decode worker uploads its own texture through `texture::Uploader`, because
 //! `wgpu::Queue` is `Send + Sync`, so no pixel copy lands on the main thread.
-//! The code dispatches jobs priority-first.
+//! The code dispatches jobs priority-first, and only for the cells the window
+//! shows.
 //! The neighbors of whatever is on screen (grid selection, or the open image
-//! in image view) decode before the rest.
+//! in image view) decode first, then the rows of the window, prefetched one row
+//! above and below.
+//! A cell that leaves that span drops its thumbnail (see
+//! [`Grid::visible_range`]), so the grid follows the window and not the
+//! directory.
 //! While the open image still decodes in image view, the code pauses
 //! everything else, so the open image gets all the cores.
 //! This keeps frame times short.
@@ -47,6 +52,14 @@
 //! its neighbors.
 //! The grid view keeps none, so a grid-only session never uploads a source
 //! texture of hundreds of megabytes.
+//!
+//! A cell reads its thumbnail from one of two cache entries: the raw sidecar at
+//! [`CELL_LONG_SIDE`] when that covers the square the cell draws, and the
+//! codestream at [`THUMB_LONG_SIDE`] when the cell needs more than the sidecar's
+//! short side holds.
+//! A codestream costs one decode per read, and a grid of a thousand cells pays
+//! that a thousand times for pictures drawn at 50 px, so the small cells read
+//! pixels and an upscaled sidecar never has to be sharp.
 //!
 //! Beside the decodes, one cheap worker per entry reads only the header of
 //! its cache entry and renders the [`crate::placeholder::Placeholder`] it
@@ -59,6 +72,7 @@
 use std::{
     cell::RefCell,
     collections::HashSet,
+    ops::Range,
     path::{Path, PathBuf},
     sync::{
         Arc,
@@ -186,12 +200,27 @@ fn max_inflight() -> usize {
 /// square crop for a grid cell happens at draw time.
 /// The decode worker downscales the full-resolution decode to this size, and
 /// the cache keeps the same size, so a warm cell and a cold one match.
-/// One size serves both, so a decode resizes once and a cache write copies
-/// nothing.
 /// The image view also shows the thumb as a full-frame placeholder while a
 /// decode catches up.
 /// The thumbnail must cover the whole image, not only its center square.
+/// One entry is about a megabyte of VRAM, so the grid holds only the cells the
+/// window shows (see [`Grid::visible_range`]).
 const THUMB_LONG_SIDE: LongSide = LongSide::new(512);
+
+/// Long side of the raw sidecar a cell reads when the cell draws no bigger
+/// than this.
+///
+/// A codestream costs one decode per read (about 15 ms for
+/// [`THUMB_LONG_SIDE`]), and a warm grid of a thousand files pays that once per
+/// cell, so the cell reads the pixels instead: the same thumbnail stored as raw
+/// RGB8 or RGBA8 (`Cache::store_raw`), which a read hands back without a
+/// decoder.
+/// The cell falls back to [`THUMB_LONG_SIDE`] past this size, where the pixels
+/// would be upscaled on screen and the codestream's detail earns its decode.
+/// The image view draws an entry's thumbnail as its full-frame stand-in while
+/// the source decodes, so a small cell hands it the sidecar for that first
+/// moment, and the decode that follows leaves the preview in the cell.
+const CELL_LONG_SIDE: LongSide = LongSide::new(128);
 
 /// Whether the startup report of the cache has been said.
 ///
@@ -233,9 +262,13 @@ struct PlaceholderResult {
 /// `max_inflight()`.
 #[derive(Debug)]
 struct DecodeOk {
-    /// The whole image with the aspect preserved, long side
-    /// [`THUMB_LONG_SIDE`].
+    /// The whole image with the aspect preserved, at the long side the job was
+    /// asked for ([`Job::thumb`]).
     thumb: Ready,
+    /// The long side the thumb landed at, so the grid learns whether the cell
+    /// holds the small sidecar and can ask for the preview once the cell grows
+    /// past it.
+    thumb_side: LongSide,
     /// The source dimensions, as [`crate::surface::Surface::bounds`] reports
     /// them (capped at [`crate::MAX_TEXTURE_SIDE`]).
     /// The entry keeps them as the image size, not the thumb size, so the
@@ -263,6 +296,11 @@ struct DecodeOk {
 struct Job {
     id: u64,
     source: EntrySource,
+    /// The long side the cell draws, so the job reads and renders that size:
+    /// [`CELL_LONG_SIDE`] for a cell the window draws small, which the cache
+    /// holds as raw pixels, and [`THUMB_LONG_SIDE`] for a large cell, which
+    /// needs the codestream's detail.
+    thumb: LongSide,
     /// The job must return the full-resolution image, because the entry holds
     /// a full-res texture: it belongs to the keep set of the image view (the
     /// open entry and its prefetched neighbors).
@@ -411,7 +449,18 @@ pub enum Cell {
         placeholder: Option<Texture>,
     },
     /// The decoded thumbnail.
-    Thumb(Texture),
+    Thumb {
+        /// The uploaded thumbnail.
+        tex: Texture,
+        /// The thumbnail is the raw sidecar ([`CELL_LONG_SIDE`]) and not the
+        /// preview, so a window that draws the cell bigger decodes the preview
+        /// once (see `Grid::dispatch`).
+        sidecar: bool,
+        /// The placeholder this thumbnail replaced.
+        /// The cell keeps it, so a cell that leaves the window falls back to
+        /// its `ThumbHash` instead of a grey square (see `Cell::release_thumb`).
+        placeholder: Option<Texture>,
+    },
     /// The decode or the texture upload failed.
     /// The cell stays visible as a dimmed error square instead of vanishing,
     /// so the grid count never lies.
@@ -435,17 +484,41 @@ impl Cell {
     #[must_use]
     pub fn thumb(&self) -> Option<&Texture> {
         match self {
-            Self::Thumb(tex) => Some(tex),
+            Self::Thumb { tex, .. } => Some(tex),
             Self::Pending { .. } | Self::Failed(_) => None,
         }
     }
 
-    /// The placeholder of a cell that has not decoded yet.
+    /// Whether the cell holds the raw sidecar and not the preview.
+    #[must_use]
+    pub fn holds_sidecar(&self) -> bool {
+        matches!(self, Self::Thumb { sidecar: true, .. })
+    }
+
+    /// The placeholder of a cell that has not decoded yet, or the one its
+    /// thumbnail replaced.
     #[must_use]
     pub fn placeholder(&self) -> Option<&Texture> {
         match self {
-            Self::Pending { placeholder } => placeholder.as_ref(),
-            Self::Thumb(_) | Self::Failed(_) => None,
+            Self::Pending { placeholder } | Self::Thumb { placeholder, .. } => placeholder.as_ref(),
+            Self::Failed(_) => None,
+        }
+    }
+
+    /// Take the placeholder out of the cell, leaving the rest as it was.
+    fn take_placeholder(&mut self) -> Option<Texture> {
+        match self {
+            Self::Pending { placeholder } | Self::Thumb { placeholder, .. } => placeholder.take(),
+            Self::Failed(_) => None,
+        }
+    }
+
+    /// Fall back from the thumbnail to the placeholder it replaced, for a cell
+    /// that left the window.
+    /// A cell without a thumbnail keeps what it shows.
+    fn release_thumb(&mut self) {
+        if let Self::Thumb { placeholder, .. } = std::mem::replace(self, Self::cold()) {
+            *self = Self::Pending { placeholder };
         }
     }
 
@@ -466,7 +539,7 @@ impl Cell {
     pub fn failure(&self) -> Option<DecodeFailure> {
         match self {
             Self::Failed(err) => Some(*err),
-            Self::Pending { .. } | Self::Thumb(_) => None,
+            Self::Pending { .. } | Self::Thumb { .. } => None,
         }
     }
 }
@@ -490,8 +563,10 @@ pub struct GridEntry {
     /// square.
     /// The thumbnail covers the whole image with the aspect preserved, long
     /// side `THUMB_LONG_SIDE`, and the grid cell draws it center-cropped.
+    /// The cell drops it once it leaves the window, so VRAM stays bounded on
+    /// large directories.
     /// Full-resolution textures live in `full` only for the image-view keep
-    /// set, so VRAM stays bounded on large directories.
+    /// set.
     pub cell: Cell,
     /// The full-resolution texture.
     /// The code keeps it only for the open image and its prefetched neighbors
@@ -528,8 +603,9 @@ pub enum GridAction {
     Quit,
 }
 
-/// One frame's decode policy: where the wraparound scan starts, whether it
-/// runs, and what the keep set holds.
+/// One frame's decode policy: which entry the keep set holds, whether the
+/// window's cells decode, and whether that set holds full-resolution
+/// textures.
 ///
 /// The three facts travel together because they answer one question, so a
 /// caller names them instead of passing a bool beside a bool that compiles
@@ -538,12 +614,14 @@ pub enum GridAction {
 /// the one fact with a computed length, and a `Copy` value carries no buffer.
 #[derive(Debug, Clone, Copy, Default)]
 pub struct Plan {
-    /// The index the wraparound scan starts at (the open image, or the
-    /// selection).
+    /// The index of the open image in the image view, and of the selection in
+    /// the grid.
+    /// It is the entry the keep set holds even when the window scrolled away
+    /// from it, so the image view opens what the reader last saw.
     pub scan_start: usize,
-    /// Whether the wraparound scan runs at all.
+    /// Whether the cells of the window decode at all.
     /// False dispatches only the priority entries and pauses the rest of the
-    /// queue: the image view sets it while the open image still decodes, so
+    /// window: the image view sets it while the open image still decodes, so
     /// the visible image gets all the cores.
     pub scan: bool,
     /// Whether the keep set holds full-resolution textures: the entry at
@@ -612,14 +690,15 @@ fn run_job(
     // An open file is sniffed at decode time, and its path keys the cache.
     let path = job.source.path();
     if !job.want_full
-        && let Some(hit) = cache.load(path, THUMB_LONG_SIDE).ok()
+        && let Some(hit) = cache.load(path, job.thumb).ok()
     {
-        // The cached thumb already measures [`THUMB_LONG_SIDE`], so the code
-        // uploads it as is and the GPU scales it in the cell.
+        // The cached thumb already measures the side the job asked for, so the
+        // code uploads it as is and the GPU scales it in the cell.
         // A resample here would copy the buffer for nothing.
         let blur = job.blur.map(|config| config.blur(&hit.thumb));
         return Ok(DecodeOk {
             thumb: ready(hit.thumb, uploader),
+            thumb_side: job.thumb,
             image: hit.image,
             blur,
             full: None,
@@ -645,11 +724,14 @@ fn run_job(
         // A vector file paints the thumbnail size directly; a raster format
         // decodes in full and downscales inside the surface render, on the
         // worker.
-        let thumb = surface.render(View::whole(plane, thumb_scale(bounds)))?;
-        let blur = job.blur.map(|config| config.blur(&thumb));
-        store_thumb(cache, path, &thumb, image.0, image.1);
+        let preview = surface.render(View::whole(plane, thumb_scale(bounds)))?;
+        let blur = job.blur.map(|config| config.blur(&preview));
+        // One decode fills both entries, so the next launch reads whichever
+        // size its cells draw and decodes nothing.
+        let thumb = store_thumbs(cache, path, preview, image, job.thumb);
         return Ok(DecodeOk {
             thumb: ready(thumb, uploader),
+            thumb_side: job.thumb,
             image,
             blur,
             full: None,
@@ -660,19 +742,40 @@ fn run_job(
     let blur = job.blur.map(|config| config.blur(&full));
     // Borrow the decoded buffer for the thumb: a clone of a large image costs
     // hundreds of megabytes.
-    let thumb =
+    let preview =
         crate::downscale_rgba_ref(full.as_rgba(), full.width(), full.height(), THUMB_LONG_SIDE);
-    store_thumb(cache, path, &thumb, image.0, image.1);
+    let thumb = store_thumbs(cache, path, preview, image, job.thumb);
     // The keep-set refill is the only job that carries the full image to the
     // main thread; otherwise the large buffer drops here.
     let full = job.want_full.then(|| ready(full, uploader));
     Ok(DecodeOk {
         thumb: ready(thumb, uploader),
+        thumb_side: job.thumb,
         image,
         blur,
         full,
         no_full,
     })
+}
+
+/// Whether the cell at index `i` keeps its thumbnail this frame.
+///
+/// It keeps it while the window (or its prefetch row) shows it, and while the
+/// image view holds its full-resolution texture: the open entry and its
+/// neighbors (see [`Plan::preload_full`]).
+/// The open entry keeps its thumbnail even after the grid scrolled away from it,
+/// because the image view draws that thumbnail while the full image decodes.
+fn keeps_thumb(i: usize, id: u64, visible: &Range<usize>, keep: &HashSet<u64>) -> bool {
+    visible.contains(&i) || keep.contains(&id)
+}
+
+/// Whether the cell of `id` keeps its full-resolution texture this frame.
+///
+/// Only the image view's keep set holds one: nothing outside the image view
+/// draws a whole plane, so a cell the window shows still drops it once it
+/// leaves that set.
+fn keeps_full(id: u64, keep: &HashSet<u64>) -> bool {
+    keep.contains(&id)
 }
 
 /// The render scale that lands the long side of `bounds` on
@@ -684,13 +787,58 @@ fn thumb_scale(bounds: crate::surface::Size) -> f32 {
     (THUMB_LONG_SIDE.raw() as f32 / bounds.w.max(bounds.h).max(1.0)).min(1.0)
 }
 
-/// Put the thumbnail of a fresh decode into the cache.
+/// Put both entries of a fresh decode into the cache, and answer the thumbnail
+/// at `want`.
+///
+/// `preview` measures [`THUMB_LONG_SIDE`], because that is the size a decode
+/// stops at: the vector backend paints it and a raster backend downscales to
+/// it.
+/// The preview goes into the cache as a codestream, which the image view reads
+/// as its full-frame placeholder, and the cell sidecar goes in as raw pixels,
+/// downscaled from the same buffer.
 /// A cache failure stays silent: the grid already holds the thumbnail, and a
 /// missing cache home is a normal setup.
-fn store_thumb(cache: &Cache, path: &Path, thumb: &DecodedImage, width: ImgW, height: ImgH) {
-    // The thumb already measures [`THUMB_LONG_SIDE`], which is the entry size,
-    // so the store copies no pixels.
-    let _ = cache.store(path, THUMB_LONG_SIDE, thumb, (width, height));
+fn store_thumbs(
+    cache: &Cache,
+    path: &Path,
+    preview: DecodedImage,
+    image: (ImgW, ImgH),
+    want: LongSide,
+) -> DecodedImage {
+    let cell = crate::downscale_rgba_ref(
+        preview.as_rgba(),
+        preview.width(),
+        preview.height(),
+        CELL_LONG_SIDE,
+    );
+    // The preview already measures [`THUMB_LONG_SIDE`], which is the entry
+    // size, so this store copies no pixels.
+    let _ = cache.store(path, THUMB_LONG_SIDE, &preview, image);
+    let _ = cache.store_raw(path, CELL_LONG_SIDE, &cell, image);
+    if want == CELL_LONG_SIDE {
+        cell
+    } else {
+        preview
+    }
+}
+
+/// The entry long side a cell of `draws` window pixels reads, for an image of
+/// `image` source pixels.
+///
+/// The cell draws a center square cropped from a thumbnail that keeps the
+/// image's aspect, so the pixels it can draw are the thumbnail's *short* side.
+/// Covering `draws` therefore asks for a long side of `draws` times the aspect
+/// ratio, and a cell that knows no size yet (a header that has not landed) is
+/// taken as square, which the later decode corrects.
+/// A [`CELL_LONG_SIDE`] entry covers a small cell, and [`THUMB_LONG_SIDE`]
+/// covers the rest.
+fn wanted_side(draws: f32, image: (ImgW, ImgH)) -> LongSide {
+    let (w, h) = (image.0.raw().max(1) as f32, image.1.raw().max(1) as f32);
+    if draws * (w.max(h) / w.min(h)) > CELL_LONG_SIDE.raw() as f32 {
+        THUMB_LONG_SIDE
+    } else {
+        CELL_LONG_SIDE
+    }
 }
 
 /// Run one placeholder job on a worker: the cache header, then the DCT
@@ -852,9 +1000,11 @@ impl Grid {
     /// thread, and hand out new jobs for one [`Plan`].
     /// `priority` names the indices to decode first: the selection, or the
     /// neighbors of the open image.
+    /// `win` sizes the span of cells that decodes at all (see
+    /// [`Self::visible_range`]).
     /// The function runs every frame and never blocks.
     /// It skips entries whose texture the image view holds now.
-    pub fn load_pending(&mut self, plan: Plan, priority: &[usize]) {
+    pub fn load_pending(&mut self, plan: Plan, priority: &[usize], win: (WinW, WinH)) {
         // Ids that hold a full-resolution texture: the entry the
         // scan starts at (the open image) plus the prefetch priorities (its
         // neighbors).
@@ -873,9 +1023,11 @@ impl Grid {
             HashSet::new()
         };
 
+        let visible = self.visible_range(win.0, win.1);
+        let draws = self.layout(win.0, win.1).side;
         let placeholders = self.drain_placeholders();
-        let decodes = self.drain_results(&keep);
-        self.dispatch(plan, priority, &keep);
+        let decodes = self.drain_results(&keep, &visible);
+        self.dispatch(plan, priority, &keep, visible, draws);
         // The directory, not the frame: a placeholder read and a decode both
         // feed the cache counters and neither lands with the other, so the
         // report waits for a frame that drained nothing and started nothing.
@@ -945,6 +1097,7 @@ impl Grid {
     fn land_thumb(&mut self, i: usize, ok: DecodeOk, keep: &HashSet<u64>) {
         let DecodeOk {
             thumb,
+            thumb_side,
             image,
             blur,
             full,
@@ -953,9 +1106,14 @@ impl Grid {
         let texture = thumb.into_texture();
         let e = &mut self.entries[i];
         if let Some(tex) = texture {
-            // The decoded thumb replaces the placeholder, so its texture drops
-            // now.
-            e.cell = Cell::Thumb(tex);
+            // The decoded thumb replaces the placeholder, and keeps it, so a
+            // cell that leaves the window falls back to it.
+            let placeholder = e.cell.take_placeholder();
+            e.cell = Cell::Thumb {
+                tex,
+                sidecar: thumb_side == CELL_LONG_SIDE,
+                placeholder,
+            };
         } else {
             // No device (a test): the decode still carries its dimensions.
             e.cell = Cell::Failed(DecodeFailure::TextureUpload);
@@ -980,7 +1138,7 @@ impl Grid {
     /// device.
     /// The answer says whether anything landed, like
     /// [`Self::drain_placeholders`].
-    fn drain_results(&mut self, keep: &HashSet<u64>) -> bool {
+    fn drain_results(&mut self, keep: &HashSet<u64>, visible: &Range<usize>) -> bool {
         let mut landed = false;
         while let Ok(res) = self.result_rx.try_recv() {
             landed = true;
@@ -993,44 +1151,68 @@ impl Grid {
                     self.land_thumb(i, ok, keep);
                 }
                 Ok(DecodeOk {
+                    thumb,
+                    thumb_side,
                     image,
                     full: Some(full),
                     ..
                 }) => {
-                    // Re-decode of a thumb-only entry (keep-set refill).
-                    // The thumb already exists, so the code wants only the
-                    // full-res texture, and only if the entry still stays
+                    // Re-decode of an entry that already shows a thumb
+                    // (keep-set refill).
+                    // The cell keeps its thumb, and takes the sharper one a
+                    // preview carries, because the image view draws that thumb
+                    // as its stand-in while the full image decodes.
+                    // The full-res texture lands only if the entry still stays
                     // in the keep set (the selection possibly moved on
-                    // meanwhile).
-                    // The dimensions land with a cache hit too, and they
-                    // decide how the image view fits the picture.
-                    self.entries[i].queued = false;
-                    // The source dimensions land even when the entry left the
-                    // keep set, because the image view reads them either way.
-                    self.entries[i].width = image.0;
-                    self.entries[i].height = image.1;
-                    if keep.contains(&res.id)
-                        && let Some(e) = self.entries.get_mut(i)
-                        && e.full.is_none()
+                    // meanwhile), and the dimensions land either way, because
+                    // the image view fits the picture with them.
+                    let e = &mut self.entries[i];
+                    e.queued = false;
+                    e.width = image.0;
+                    e.height = image.1;
+                    if thumb_side == THUMB_LONG_SIDE
+                        && let Some(tex) = thumb.into_texture()
                     {
+                        let placeholder = e.cell.take_placeholder();
+                        e.cell = Cell::Thumb {
+                            tex,
+                            sidecar: false,
+                            placeholder,
+                        };
+                    }
+                    if keep.contains(&res.id) && e.full.is_none() {
                         e.full = full.into_texture();
                     }
                 }
                 Ok(DecodeOk {
+                    thumb,
+                    thumb_side,
                     image,
                     full: None,
                     no_full,
                     ..
                 }) => {
-                    // A cache hit for an entry that already shows a thumb:
-                    // nothing is left to upload, but the source dimensions
-                    // land, because the cached thumb carries them.
+                    // A cell that already shows a thumb: nothing is left to
+                    // upload, but the source dimensions land, because the
+                    // cached thumb carries them, and a preview that landed
+                    // over a small sidecar replaces it, because the cell now
+                    // draws past that sidecar.
                     // The image view then fits the picture, not its thumb.
                     let e = &mut self.entries[i];
                     e.queued = false;
                     e.width = image.0;
                     e.height = image.1;
                     e.no_full |= no_full;
+                    if thumb_side == THUMB_LONG_SIDE
+                        && let Some(tex) = thumb.into_texture()
+                    {
+                        let placeholder = e.cell.take_placeholder();
+                        e.cell = Cell::Thumb {
+                            tex,
+                            sidecar: false,
+                            placeholder,
+                        };
+                    }
                 }
                 Err(err) => {
                     tracing::warn!(
@@ -1046,13 +1228,23 @@ impl Grid {
         }
         self.selected = self.selected.min(self.entries.len().saturating_sub(1));
 
-        // Evict full-res textures from entries that left the keep set (the
-        // open entry and its neighbors moved on).
-        // Thumb textures stay.
+        // Evict the full-res textures that dropped out of the keep set (the
+        // open entry and its neighbors moved on), and the thumbnails of the
+        // cells that left the window.
+        // The two rules stay apart: the window keeps a thumbnail, and nothing
+        // outside the image view draws a full-resolution plane, so a cell in
+        // the window never holds one.
+        // A warm thumbnail still cost one decode and its pixels of VRAM, so
+        // VRAM follows the window and the directory no longer pays for it.
         // The GPU context lives on this thread, so unloading is safe.
-        for e in &mut self.entries {
-            if e.full.is_some() && !keep.contains(&e.id) {
+        for (i, e) in self.entries.iter_mut().enumerate() {
+            if e.full.is_some() && !keeps_full(e.id, keep) {
                 drop(e.full.take());
+            }
+            if !keeps_thumb(i, e.id, visible, keep) {
+                // The cell falls back to the placeholder its thumb replaced,
+                // so a scroll back paints a ThumbHash and not a grey square.
+                e.cell.release_thumb();
             }
         }
         landed
@@ -1060,23 +1252,43 @@ impl Grid {
 
     /// Step 2 of [`Self::load_pending`]: dispatch new jobs.
     /// The code dispatches the `priority` indices first (the selection or the
-    /// open image neighbors), then its wraparound scan.
+    /// open image neighbors), then the cells of `visible`, then the keep set,
+    /// because the image view decodes the open entry and its neighbors even
+    /// when the grid scrolled them away.
+    /// A cell outside that span never decodes: a directory of a thousand files
+    /// costs the window, not the directory.
     /// Jobs run on the shared rayon pool, so several decodes proceed in
     /// parallel.
     /// Each job sends its result back over the channel for `drain_results` to
     /// upload.
     /// The per-entry checks below (texture present, queued, viewing) make
-    /// revisiting a priority index in the wraparound harmless.
-    /// The code needs no extra dedup bookkeeping: O(1) per entry.
-    fn dispatch(&mut self, plan: Plan, priority: &[usize], keep: &HashSet<u64>) {
+    /// revisiting an index from two sources harmless, so the code needs no
+    /// extra dedup bookkeeping: O(1) per entry.
+    fn dispatch(
+        &mut self,
+        plan: Plan,
+        priority: &[usize],
+        keep: &HashSet<u64>,
+        visible: Range<usize>,
+        draws: f32,
+    ) {
         let n = self.entries.len();
-        let start = plan.scan_start.min(n);
-        let order = priority.iter().copied().filter(|&i| i < n).chain(
-            plan.scan
-                .then(|| (start..n).chain(0..start))
-                .into_iter()
-                .flatten(),
-        );
+        let kept: Vec<usize> = if keep.is_empty() {
+            Vec::new()
+        } else {
+            self.entries
+                .iter()
+                .enumerate()
+                .filter(|(_, e)| keep.contains(&e.id))
+                .map(|(i, _)| i)
+                .collect()
+        };
+        let order = priority
+            .iter()
+            .copied()
+            .chain(if plan.scan { visible } else { 0..0 })
+            .chain(kept)
+            .filter(|&i| i < n);
 
         for i in order {
             if self.inflight >= max_inflight() {
@@ -1095,7 +1307,12 @@ impl Grid {
             // The code never re-decodes thumb-only entries outside the keep
             // set.
             let wants_full = keep.contains(&e.id) && !e.no_full && e.full.is_none();
-            if e.cell.thumb().is_some() && !wants_full {
+            // The cell holds the small sidecar and the window now draws it
+            // bigger: the preview carries the detail an upscaled sidecar
+            // cannot, so it decodes once.
+            let wanted = wanted_side(draws, (e.width, e.height));
+            let wants_preview = e.cell.holds_sidecar() && wanted == THUMB_LONG_SIDE;
+            if e.cell.thumb().is_some() && !wants_full && !wants_preview {
                 continue;
             }
             e.queued = true;
@@ -1103,6 +1320,14 @@ impl Grid {
             let job = Job {
                 id: e.id,
                 source: e.source.clone(),
+                // A keep-set entry feeds the image view's full-frame
+                // placeholder, so it reads the preview even when its grid cell
+                // draws small.
+                thumb: if keep.contains(&e.id) {
+                    THUMB_LONG_SIDE
+                } else {
+                    wanted
+                },
                 // Only a keep-set entry needs the full texture. A cold entry
                 // outside it decodes for its thumbnail only.
                 want_full: keep.contains(&e.id),
@@ -1119,6 +1344,37 @@ impl Grid {
                 let _ = tx.send(DecodeResult { id, res });
             });
         }
+    }
+
+    /// The index range of the cells the window shows, one row above and one
+    /// row below included.
+    ///
+    /// The window shows whole rows, so one range names every cell it draws,
+    /// and the two rows beside it are the prefetch: a scroll of one row lands
+    /// on thumbs that already decoded.
+    /// At the default zoom the whole directory fits the window, so the range is
+    /// every entry.
+    /// The span is what [`Self::load_pending`] decodes and what `drain_results`
+    /// keeps, so VRAM follows the window and not the directory.
+    #[must_use]
+    fn visible_range(&self, win_w: WinW, win_h: WinH) -> Range<usize> {
+        let n = self.entries.len();
+        if n == 0 {
+            return 0..0;
+        }
+        let l = self.layout(win_w, win_h);
+        let pitch = l.cell_h + GAP;
+        let win_h = win_h.raw();
+        // The same test `draw` applies to one cell's band: the top of row `r`
+        // is `MARGIN + r * pitch - scroll`, so the row still reaches the window
+        // when that top plus one cell is at or past zero, and it starts before
+        // the bottom edge when that top is at or before `win_h`.
+        let first = ((self.scroll - MARGIN - l.cell_h) / pitch).ceil().max(0.0) as usize;
+        let first = first.saturating_sub(1);
+        let last = ((self.scroll + win_h - MARGIN) / pitch).floor().max(0.0) as usize;
+        let start = (first * l.cols).min(n);
+        let end = ((last + 2) * l.cols).min(n);
+        start..end.max(start)
     }
 
     /// Layout for the current state, via the cache (see `layout_cache`).
@@ -1782,6 +2038,7 @@ mod tests {
         let job = Job {
             id: 0,
             source: EntrySource::new(png.clone()),
+            thumb: THUMB_LONG_SIDE,
             want_full: false,
             blur: None,
         };
@@ -1815,6 +2072,95 @@ mod tests {
         assert_eq!(refill.image, miss.image);
     }
 
+    /// A cold decode fills both entries, and a cell that draws small reads the
+    /// raw sidecar while a big one reads the codestream.
+    #[test]
+    fn a_cell_reads_the_raw_sidecar_and_a_big_cell_the_preview() {
+        let dir = TempDir::new().unwrap();
+        let png = dir.path().join("big.png");
+        image::RgbaImage::from_pixel(512, 512, image::Rgba([12, 34, 56, 255]))
+            .save(&png)
+            .expect("png");
+        let cache = Cache::in_dir(dir.path().join("cache"));
+        let job = Job {
+            id: 0,
+            source: EntrySource::new(png.clone()),
+            thumb: CELL_LONG_SIDE,
+            want_full: false,
+            blur: None,
+        };
+        // The cold cell decodes once and fills both entries, then answers the
+        // side it was asked for.
+        let miss = run_job(&job, &cache, None).expect("decode");
+        assert_eq!(miss.thumb.dims(), (128, 128), "a small cell takes 128 px");
+        assert_eq!(miss.thumb_side, CELL_LONG_SIDE);
+        assert_eq!(miss.image, (ImgW::new(512), ImgH::new(512)));
+        assert!(
+            cache.load(&png, CELL_LONG_SIDE).is_ok(),
+            "the decode stores the raw sidecar"
+        );
+        assert!(
+            cache.load(&png, THUMB_LONG_SIDE).is_ok(),
+            "the decode stores the preview as well"
+        );
+        // Both sizes then read from the cache, and the raw one is exact.
+        let _ = cache.take_counts();
+        let raw = run_job(&job, &cache, None).expect("cache hit");
+        assert_eq!(raw.thumb.dims(), (128, 128));
+        assert_eq!(raw.thumb_side, CELL_LONG_SIDE);
+        assert_eq!(
+            raw.thumb.pixels().unwrap().as_rgba()[..4],
+            [12, 34, 56, 255]
+        );
+        // A cell the window draws past the sidecar asks for the preview.
+        let big = Job {
+            thumb: THUMB_LONG_SIDE,
+            ..job
+        };
+        let preview = run_job(&big, &cache, None).expect("cache hit");
+        assert_eq!(preview.thumb.dims(), (512, 512));
+        assert_eq!(preview.thumb_side, THUMB_LONG_SIDE);
+        let counts = cache.take_counts();
+        assert_eq!(counts.hits, 2, "neither read decodes the file");
+        assert_eq!(counts.stored, 0);
+    }
+
+    /// The entry size a cell reads follows the square it draws and the aspect
+    /// of the image it crops that square from.
+    #[test]
+    fn an_entry_size_follows_the_cell_and_the_aspect() {
+        let square = (ImgW::new(1000), ImgH::new(1000));
+        let photo = (ImgW::new(3000), ImgH::new(2000));
+        let panorama = (ImgW::new(10000), ImgH::new(1000));
+        // A many-file grid draws small cells, which the sidecar covers for a
+        // square or a 3:2 image.
+        assert_eq!(wanted_side(48.0, square), CELL_LONG_SIDE);
+        assert_eq!(wanted_side(48.0, photo), CELL_LONG_SIDE);
+        // A square image spends the whole long side on the cell, so the
+        // sidecar covers a cell up to its own size.
+        assert_eq!(
+            wanted_side(CELL_LONG_SIDE.raw() as f32, square),
+            CELL_LONG_SIDE
+        );
+        assert_eq!(
+            wanted_side(CELL_LONG_SIDE.raw() as f32 + 1.0, square),
+            THUMB_LONG_SIDE
+        );
+        // A 3:2 photo crops a square of 85 px out of a 128 px sidecar, so the
+        // cell needs the preview before a square image does.
+        assert_eq!(wanted_side(80.0, photo), CELL_LONG_SIDE);
+        assert_eq!(wanted_side(100.0, photo), THUMB_LONG_SIDE);
+        // A panorama never has enough short side, so it takes the preview
+        // even in a small cell.
+        assert_eq!(wanted_side(48.0, panorama), THUMB_LONG_SIDE);
+        // A cell whose header has not landed yet counts as square, which the
+        // decode corrects.
+        assert_eq!(
+            wanted_side(100.0, (ImgW::new(0), ImgH::new(0))),
+            CELL_LONG_SIDE
+        );
+    }
+
     /// A vector entry measures its base raster, not its thumbnail.
     #[test]
     fn a_vector_entry_measures_its_base_raster() {
@@ -1831,6 +2177,7 @@ mod tests {
         let job = Job {
             id: 0,
             source: EntrySource::new(svg),
+            thumb: THUMB_LONG_SIDE,
             want_full: false,
             blur: None,
         };
@@ -2087,6 +2434,150 @@ mod tests {
             grid.prefetch_neighbors(0, WinW::new(640.0), WinH::new(640.0)),
             vec![1, 3]
         );
+    }
+
+    /// A grid over `n` paths that no test opens, with its own cache directory.
+    ///
+    /// The paths do not exist, so a job this test dispatches fails on a worker
+    /// and the grid never writes an entry.
+    fn grid_of(n: usize, dir: &Path) -> Grid {
+        let entries = (0..n)
+            .map(|i| GridEntry {
+                source: EntrySource::new(dir.join(format!("{i:03}.png"))),
+                width: ImgW::new(0),
+                height: ImgH::new(0),
+                cell: Cell::cold(),
+                full: None,
+                id: i as u64,
+                queued: false,
+                viewing: false,
+                blur: None,
+                no_full: false,
+            })
+            .collect();
+        let (result_tx, result_rx) = channel::<DecodeResult>();
+        let (placeholder_tx, placeholder_rx) = channel::<PlaceholderResult>();
+        Grid::from_parts(
+            entries,
+            Arc::new(Cache::in_dir(dir.join("cache"))),
+            result_tx,
+            result_rx,
+            placeholder_tx,
+            placeholder_rx,
+        )
+    }
+
+    /// The span names every cell the window draws, plus one row each side.
+    ///
+    /// The grid walks a whole directory only when the window holds it: zoomed
+    /// in, a cell nobody can see waits for the scroll instead of decoding.
+    #[test]
+    fn visible_range_covers_the_window_and_one_row_each_side() {
+        let n = 100;
+        let dir = TempDir::new().unwrap();
+        let mut grid = grid_of(n, dir.path());
+        let (w, h) = (WinW::new(800.0), WinH::new(600.0));
+        // The default zoom fills the window with the whole directory, so every
+        // cell is on screen and every cell decodes.
+        assert_eq!(grid.visible_range(w, h), 0..n, "the default zoom fits");
+        for (zoom, scrolled) in [(2.0f32, 0.0f32), (2.0, 0.35), (2.0, 1.0), (3.0, 0.6)] {
+            grid.zoom = zoom;
+            let l = grid.layout(w, h);
+            let pitch = l.cell_h + GAP;
+            grid.scroll = (l.content_h - h.raw()).max(0.0) * scrolled;
+            let span = grid.visible_range(w, h);
+            let rows = n.div_ceil(l.cols);
+            // The rows whose band meets the window, the test the draw applies.
+            let shown: Vec<usize> = (0..rows)
+                .filter(|&r| {
+                    let top = MARGIN + r as f32 * pitch - grid.scroll;
+                    top + l.cell_h >= 0.0 && top <= h.raw()
+                })
+                .collect();
+            assert!(!shown.is_empty(), "zoom {zoom} shows no row");
+            for r in &shown {
+                for i in (r * l.cols)..((r + 1) * l.cols).min(n) {
+                    assert!(
+                        span.contains(&i),
+                        "zoom {zoom} scroll {}: row {r} cell {i} is drawn but outside {span:?}",
+                        grid.scroll
+                    );
+                }
+            }
+            // And never more than one row beyond them, so a scroll of one row
+            // lands on thumbs that already decoded.
+            let first = shown.first().unwrap() * l.cols;
+            let last = ((shown.last().unwrap() + 2) * l.cols).min(n);
+            assert_eq!(span, first.saturating_sub(l.cols)..last, "zoom {zoom}");
+        }
+    }
+
+    /// Only the cells of the window decode, unless the image view holds one.
+    #[test]
+    fn dispatch_decodes_only_the_cells_in_view() {
+        let dir = TempDir::new().unwrap();
+        let mut grid = grid_of(20, dir.path());
+        let plan = Plan {
+            scan: true,
+            ..Plan::default()
+        };
+        // One cell on screen: the rest of the directory waits for the scroll.
+        grid.dispatch(
+            plan,
+            &[],
+            &HashSet::new(),
+            0..1,
+            CELL_LONG_SIDE.raw() as f32,
+        );
+        assert!(grid.entries[0].queued, "the cell in view decodes");
+        assert_eq!(grid.inflight, 1);
+        assert!(
+            grid.entries[1..].iter().all(|e| !e.queued),
+            "no cell outside the window decodes"
+        );
+        // A priority index decodes even outside the window, because the image
+        // view names its own entry there.
+        grid.dispatch(
+            plan,
+            &[7],
+            &HashSet::new(),
+            0..1,
+            CELL_LONG_SIDE.raw() as f32,
+        );
+        assert!(grid.entries[7].queued);
+        // Without a scan (the image view still decoding), the window waits.
+        let paused = Plan {
+            scan: false,
+            ..Plan::default()
+        };
+        let mut fresh = grid_of(20, dir.path());
+        fresh.dispatch(paused, &[], &HashSet::new(), 0..20, 1000.0);
+        assert_eq!(fresh.inflight, 0, "a paused scan dispatches nothing");
+    }
+
+    /// A thumbnail stays while the window shows it, and while the image view
+    /// holds its full-resolution texture.
+    #[test]
+    fn keeps_thumb_holds_the_window_and_the_image_view() {
+        let none = HashSet::new();
+        let keep: HashSet<u64> = [9].into_iter().collect();
+        // In the window: kept.
+        assert!(keeps_thumb(3, 3, &(0..5), &none));
+        // Scrolled out, and holding nothing for the image view: dropped.
+        assert!(!keeps_thumb(3, 3, &(6..9), &none));
+        // The open entry keeps its thumbnail after the grid scrolled away,
+        // because the image view draws it while the full image decodes.
+        assert!(keeps_thumb(3, 9, &(6..9), &keep));
+    }
+
+    /// A full-resolution plane belongs to the keep set alone: the window shows
+    /// thumbnails, so a cell in view drops a plane nothing draws.
+    #[test]
+    fn a_full_texture_belongs_to_the_keep_set_alone() {
+        let keep: HashSet<u64> = [9].into_iter().collect();
+        assert!(keeps_full(9, &keep));
+        assert!(!keeps_full(3, &keep));
+        assert!(!keeps_full(3, &HashSet::new()));
     }
 
     #[test]

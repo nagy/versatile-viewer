@@ -35,14 +35,20 @@
 //! of at most 32 bytes.
 //! A launch reads that header only (see [`Cache::load_placeholder`]), so a
 //! warm grid paints every cell from a 200 byte read per file, before any
-//! JPEG XL decode.
-//! A JPEG XL codestream follows the header: lossy at `QUALITY`, with an
-//! exact alpha channel.
-//! A 512 px entry therefore costs tens of kilobytes, not the megabyte of raw
-//! RGBA8.
+//! decode.
+//!
+//! A thumbnail follows the header as one of three [`Codec`]s.
+//! The JPEG XL one is lossy at `QUALITY` with an exact alpha channel, and a
+//! 512 px entry costs tens of kilobytes instead of the megabyte of raw RGBA8.
 //! The encoder is `jixel`, pure Rust, and the decoder is the same `jxl-oxide`
 //! the viewer uses for a JPEG XL file.
 //! Both run on a decode worker, so the main thread never encodes.
+//! A codestream still costs one decode per read, and that decode dominates a
+//! warm grid cell, so [`Cache::store_raw`] writes the small sidecar a grid cell
+//! draws as plain pixels: RGB8 when the thumbnail has no transparent pixel and
+//! RGBA8 when it does, which a read hands back without touching a decoder.
+//! Raw pixels take their size on disk, so they serve the small sidecar and the
+//! codestream serves the large preview.
 //!
 //! The cache lives in `$XDG_CACHE_HOME/vv/thumbnails`, which is `~/.cache`
 //! when the variable is unset.
@@ -101,7 +107,7 @@ const MAGIC: [u8; 4] = *b"VVTH";
 /// load.
 /// A file of another format never matches the magic, so a change of the
 /// payload needs a version bump only for a build that reads the same magic.
-const FORMAT: u32 = 3;
+const FORMAT: u32 = 4;
 /// The JPEG XL quality of an entry, on the `jixel` 0..100 scale
 /// (`distance_from_quality`).
 /// 95 is distance 0.1.
@@ -124,6 +130,44 @@ const WRITE_BUDGET: u64 = 256 * 1024 * 1024;
 /// A half-written temporary file older than this is dead, and the next write
 /// of its key removes it.
 const TMP_MAX_AGE: Duration = Duration::from_secs(3600);
+
+/// How an entry carries its thumbnail.
+///
+/// The kind belongs to the entry and not to the reader, so [`Cache::load`]
+/// answers every one without asking which it is.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Codec {
+    /// A lossy JPEG XL codestream: tens of kilobytes on disk, and one decode
+    /// per read.
+    /// This is the entry a fresh decode writes for the image view.
+    Jxl,
+    /// Raw RGBA8, straight alpha: no codestream, so a read costs the file read
+    /// and nothing else.
+    /// The pixels take four bytes each on disk, so this serves the small
+    /// sidecar a grid cell reads by the hundred, and never the large preview.
+    Rgba,
+    /// Raw RGB8, for a thumbnail with no transparent pixel.
+    /// A photograph has no alpha plane to keep, and three bytes per pixel is
+    /// a quarter less disk and a quarter less upload than [`Self::Rgba`].
+    Rgb,
+}
+
+impl Codec {
+    /// The codec an entry's header byte names.
+    ///
+    /// # Errors
+    ///
+    /// The function errors with [`CacheError::Corrupt`] on a byte no codec
+    /// wrote, so a damaged header never decodes as a codec it is not.
+    fn from_u8(byte: u8) -> Result<Self, CacheError> {
+        match byte {
+            0 => Ok(Self::Jxl),
+            1 => Ok(Self::Rgba),
+            2 => Ok(Self::Rgb),
+            _ => Err(CacheError::Corrupt),
+        }
+    }
+}
 
 /// Why a cache file did not load or store.
 ///
@@ -445,7 +489,34 @@ impl Cache {
         thumb: &DecodedImage,
         image: (ImgW, ImgH),
     ) -> Result<(), CacheError> {
-        self.counted_store(self.write_thumb(path, long_side, thumb, image))
+        self.counted_store(self.write_thumb(path, long_side, Codec::Jxl, thumb, image))
+    }
+
+    /// Store `thumb` as raw pixels, so a later read decodes nothing.
+    ///
+    /// The entry carries RGB8 when no pixel is transparent and RGBA8 when one
+    /// is (`Codec::Rgb` and `Codec::Rgba`), so a photograph pays three bytes a
+    /// pixel and a transparent PNG keeps its alpha plane.
+    /// Raw pixels take their size on disk, so the grid stores this for the
+    /// small sidecar a cell draws and keeps [`Self::store`] for the preview.
+    /// Run this on a decode worker.
+    ///
+    /// # Errors
+    ///
+    /// The function errors like [`Self::store`].
+    pub fn store_raw(
+        &self,
+        path: &Path,
+        long_side: LongSide,
+        thumb: &DecodedImage,
+        image: (ImgW, ImgH),
+    ) -> Result<(), CacheError> {
+        let codec = if is_opaque(thumb) {
+            Codec::Rgb
+        } else {
+            Codec::Rgba
+        };
+        self.counted_store(self.write_thumb(path, long_side, codec, thumb, image))
     }
 
     /// The body of [`Self::store`], which the wrapper counts.
@@ -453,12 +524,13 @@ impl Cache {
         &self,
         path: &Path,
         long_side: LongSide,
+        codec: Codec,
         thumb: &DecodedImage,
         image: (ImgW, ImgH),
     ) -> Result<(), CacheError> {
         let canonical = Self::canonical_source(path)?;
         let file = self.entry_file(&canonical, long_side)?;
-        let bytes = encode_entry(&Stamp::of(&canonical)?, &canonical, thumb, image)?;
+        let bytes = encode_entry(&Stamp::of(&canonical)?, &canonical, codec, thumb, image)?;
         let len = bytes.len() as u64;
         // One atomic add owns the budget, so two workers never overshoot it.
         let mut used = self.written.fetch_add(len, Ordering::Relaxed);
@@ -683,10 +755,11 @@ impl Stamp {
     }
 }
 
-/// The cache file bytes: header and a lossy JPEG XL codestream.
+/// The cache file bytes: header, source path and the thumbnail payload.
 fn encode_entry(
     stamp: &Stamp,
     path: &Path,
+    codec: Codec,
     thumb: &DecodedImage,
     image: (ImgW, ImgH),
 ) -> Result<Vec<u8>, CacheError> {
@@ -700,29 +773,53 @@ fn encode_entry(
     if thumb.width().raw() == 0 || thumb.height().raw() == 0 {
         return Err(CacheError::Corrupt);
     }
-    let codestream = jixel::encode_image_with_alpha(
-        thumb.as_rgba(),
-        usize::try_from(thumb.width().raw()).map_err(|_| CacheError::Corrupt)?,
-        usize::try_from(thumb.height().raw()).map_err(|_| CacheError::Corrupt)?,
-        &jixel::EncodeConfig::default()
-            .with_quality(QUALITY)
-            .with_alpha_distance(ALPHA_DISTANCE),
-    )?;
+    let payload = match codec {
+        Codec::Jxl => jixel::encode_image_with_alpha(
+            thumb.as_rgba(),
+            usize::try_from(thumb.width().raw()).map_err(|_| CacheError::Corrupt)?,
+            usize::try_from(thumb.height().raw()).map_err(|_| CacheError::Corrupt)?,
+            &jixel::EncodeConfig::default()
+                .with_quality(QUALITY)
+                .with_alpha_distance(ALPHA_DISTANCE),
+        )?,
+        // The alpha plane of an RGB entry is 255 everywhere, so this writes
+        // the three colour bytes and drops the fourth.
+        Codec::Rgba => thumb.as_rgba().to_vec(),
+        Codec::Rgb => thumb
+            .as_rgba()
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .flat_map(|px| [px[0], px[1], px[2]])
+            .collect(),
+    };
     // The placeholder is a hint, so a payload the encoder cannot fit writes a
     // zero length and the entry still loads.
     let hash = Placeholder::encode(thumb);
     let header = Header::new(
         stamp,
         u32::try_from(src.len()).map_err(|_| CacheError::Corrupt)?,
+        codec,
         (thumb.width(), thumb.height()),
         image,
         hash.as_ref(),
     )?;
-    let mut out = Vec::with_capacity(HEADER + src.len() + codestream.len());
+    let mut out = Vec::with_capacity(HEADER + src.len() + payload.len());
     out.extend_from_slice(bytemuck::bytes_of(&header));
     out.extend_from_slice(src);
-    out.extend_from_slice(&codestream);
+    out.extend_from_slice(&payload);
     Ok(out)
+}
+
+/// Whether no pixel of `thumb` is transparent, so an entry can drop its alpha
+/// plane.
+fn is_opaque(thumb: &DecodedImage) -> bool {
+    thumb
+        .as_rgba()
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .all(|px| px[3] == 255)
 }
 
 /// The fixed header of an entry, laid out as the file carries it.
@@ -756,6 +853,9 @@ struct Header {
     path_len: u32,
     /// The length of the placeholder payload, or zero for none.
     hash_len: u8,
+    /// How the payload after the source path carries the thumbnail
+    /// ([`Codec`]).
+    codec: u8,
     /// The placeholder payload, padded to its maximum.
     payload: [u8; placeholder::MAX_BYTES],
 }
@@ -770,6 +870,7 @@ impl Header {
     fn new(
         stamp: &Stamp,
         path_len: u32,
+        codec: Codec,
         thumb: (ImgW, ImgH),
         image: (ImgW, ImgH),
         hash: Option<&Placeholder>,
@@ -792,6 +893,7 @@ impl Header {
             src_nanos: stamp.nanos.to_le(),
             path_len: path_len.to_le(),
             hash_len: u8::try_from(bytes.len()).map_err(|_| CacheError::Corrupt)?,
+            codec: codec as u8,
             payload,
         })
     }
@@ -830,6 +932,7 @@ impl Header {
                 nanos: u32::from_le(self.src_nanos),
             },
             path_len,
+            codec: Codec::from_u8(self.codec)?,
             hash: Placeholder::from_bytes(payload).filter(|_| hash_len > 0),
         })
     }
@@ -849,6 +952,8 @@ struct Head {
     stamp: Stamp,
     /// The length of the source path that follows the header.
     path_len: usize,
+    /// How the payload after that path carries the thumbnail.
+    codec: Codec,
     /// The placeholder payload, or None when the entry carries none.
     hash: Option<Placeholder>,
 }
@@ -866,14 +971,18 @@ fn parse_head(bytes: &[u8]) -> Result<Head, CacheError> {
 fn decode_entry(bytes: &[u8], stamp: &Stamp, path: &Path) -> Result<CachedThumb, CacheError> {
     use std::os::unix::ffi::OsStrExt;
     let head = parse_head(bytes)?;
-    let (stored_path, codestream) = bytes
+    let (stored_path, payload) = bytes
         .get(HEADER..HEADER + head.path_len)
         .zip(bytes.get(HEADER + head.path_len..))
         .ok_or(CacheError::Corrupt)?;
     if head.stamp != *stamp || stored_path != path.as_os_str().as_bytes() {
         return Err(CacheError::Stale);
     }
-    let thumb = decode_codestream(codestream)?;
+    let thumb = match head.codec {
+        Codec::Jxl => decode_codestream(payload)?,
+        Codec::Rgba => decode_raw(payload, head.thumb, 4)?,
+        Codec::Rgb => decode_raw(payload, head.thumb, 3)?,
+    };
     if (thumb.width(), thumb.height()) != head.thumb {
         return Err(CacheError::Corrupt);
     }
@@ -881,6 +990,36 @@ fn decode_entry(bytes: &[u8], stamp: &Stamp, path: &Path) -> Result<CachedThumb,
         thumb,
         image: head.image,
     })
+}
+
+/// The pixels of a raw entry of `width` bytes per pixel, which needs no
+/// decoder: the buffer is the pixels.
+fn decode_raw(
+    payload: &[u8],
+    (w, h): (ImgW, ImgH),
+    width: usize,
+) -> Result<DecodedImage, CacheError> {
+    let dims = (w.raw() as usize, h.raw() as usize);
+    // The dimensions come from the header, so a damaged entry can name any
+    // size: the product is checked, never allowed to wrap into a short read.
+    let expect = dims
+        .0
+        .checked_mul(dims.1)
+        .and_then(|px| px.checked_mul(width))
+        .ok_or(CacheError::Corrupt)?;
+    if payload.len() != expect {
+        return Err(CacheError::Corrupt);
+    }
+    if width == 4 {
+        // The payload already is the buffer the type holds, so it passes
+        // straight through.
+        return DecodedImage::new(w, h, payload.to_vec()).map_err(|_| CacheError::Corrupt);
+    }
+    let mut rgba = Vec::with_capacity(dims.0 * dims.1 * 4);
+    for px in payload.as_chunks::<3>().0 {
+        rgba.extend_from_slice(&[px[0], px[1], px[2], 255]);
+    }
+    DecodedImage::new(w, h, rgba).map_err(|_| CacheError::Corrupt)
 }
 
 /// Decode the JPEG XL codestream of an entry into RGBA8.
@@ -1016,6 +1155,76 @@ mod tests {
         }
     }
 
+    /// A raw entry hands back exactly the pixels it stored, and it drops the
+    /// alpha plane only when no pixel needs it.
+    #[test]
+    fn a_raw_entry_is_exact_and_drops_an_opaque_alpha_plane() {
+        let (dir, cache) = temp_cache();
+        let long = LongSide::new(128);
+        let image = (ImgW::new(64), ImgH::new(32));
+        // A photograph: no transparent pixel, so the entry is three bytes a
+        // pixel and the load restores alpha 255.
+        let opaque = varied_thumb(16, 8);
+        let opaque = DecodedImage::from_exact(
+            opaque.width(),
+            opaque.height(),
+            opaque
+                .as_rgba()
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .flat_map(|px| [px[0], px[1], px[2], 255])
+                .collect(),
+        );
+        let photo = dir.path().join("photo.jpg");
+        fs::write(&photo, b"bytes").expect("write");
+        cache
+            .store_raw(&photo, long, &opaque, image)
+            .expect("store raw");
+        let file = cache.file(&photo, long).expect("cache on");
+        let rgb = fs::metadata(&file).expect("entry").len();
+        let out = cache.load(&photo, long).expect("load").thumb;
+        assert_eq!(out.as_rgba(), opaque.as_rgba(), "raw pixels stay exact");
+
+        // A transparent PNG keeps its alpha plane, so the same thumbnail costs
+        // one byte a pixel more and still comes back exact.
+        let alpha = varied_thumb(16, 8);
+        let png = dir.path().join("alpha.png");
+        fs::write(&png, b"bytes").expect("write");
+        cache
+            .store_raw(&png, long, &alpha, image)
+            .expect("store raw");
+        let file = cache.file(&png, long).expect("cache on");
+        let rgba = fs::metadata(&file).expect("entry").len();
+        let out = cache.load(&png, long).expect("load").thumb;
+        assert_eq!(out.as_rgba(), alpha.as_rgba(), "raw pixels stay exact");
+        assert!(
+            rgba > rgb,
+            "a transparent thumb keeps four bytes a pixel: {rgba} against {rgb}"
+        );
+    }
+
+    /// A raw entry of the wrong size is corrupt, never a stretched picture.
+    #[test]
+    fn a_short_raw_entry_is_corrupt() {
+        let (dir, cache) = temp_cache();
+        let long = LongSide::new(128);
+        let src = dir.path().join("img.png");
+        fs::write(&src, b"bytes").expect("write");
+        let bytes = encode_entry(
+            &Stamp::of(&src).expect("stamp"),
+            &src,
+            Codec::Rgb,
+            &thumb(4, 4, 7),
+            (ImgW::new(4), ImgH::new(4)),
+        )
+        .expect("encode");
+        let file = cache.file(&src, long).expect("cache on");
+        fs::create_dir_all(file.parent().expect("parent")).expect("mkdir");
+        fs::write(&file, &bytes[..bytes.len() - 2]).expect("write");
+        assert!(matches!(cache.load(&src, long), Err(CacheError::Corrupt)));
+    }
+
     #[test]
     fn the_placeholder_reads_before_the_decode() {
         let (dir, cache) = temp_cache();
@@ -1126,8 +1335,8 @@ mod tests {
     /// version must move with it.
     #[test]
     fn the_header_keeps_its_bytes() {
-        assert_eq!(HEADER, 81);
-        assert_eq!(size_of::<Header>(), 81);
+        assert_eq!(HEADER, 82);
+        assert_eq!(size_of::<Header>(), 82);
     }
 
     #[test]
@@ -1157,6 +1366,7 @@ mod tests {
         let valid = encode_entry(
             &Stamp::of(&src).expect("stamp"),
             &src,
+            Codec::Jxl,
             &varied_thumb(8, 4),
             (ImgW::new(8), ImgH::new(4)),
         )
@@ -1180,8 +1390,10 @@ mod tests {
         // A matching path, so the header-only payload reaches the decoder.
         let src_bytes = src.as_os_str().as_bytes();
         bad.extend_from_slice(&(src_bytes.len() as u32).to_le_bytes());
-        // No placeholder payload, then the path and a stub codestream.
+        // No placeholder payload, then the codec, the path and a stub
+        // codestream.
         bad.push(0);
+        bad.push(Codec::Jxl as u8);
         bad.extend_from_slice(&[0; crate::placeholder::MAX_BYTES]);
         bad.extend_from_slice(src_bytes);
         bad.extend_from_slice(&[0; 3]);
@@ -1202,6 +1414,7 @@ mod tests {
         let bytes = encode_entry(
             &Stamp::of(&other).expect("stamp"),
             &other,
+            Codec::Jxl,
             &thumb(2, 2, 1),
             (ImgW::new(2), ImgH::new(2)),
         )

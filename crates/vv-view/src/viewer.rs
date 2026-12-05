@@ -1516,7 +1516,7 @@ impl Viewer {
             )
         };
         if let Some(g) = self.grid.as_mut() {
-            g.load_pending(plan, &priority);
+            g.load_pending(plan, &priority, (WinW::new(win_w), WinH::new(win_h)));
         }
 
         // Image mode: drain the streaming loader first.
