@@ -70,6 +70,7 @@ A format this viewer does not parse arrives only as a converter's answer, which 
 - One `Pane` carries the `--wid` policy, and no view code tests whether the pane is embedded.
 - A captured drag grabs the pointer and reads raw device deltas. A free pointer reads the platform position. `Input::capture` owns that swap.
 - A lost focus forgets every held key and button and drops the grab, because the releases never arrive.
+- The grid decodes and keeps only the cells the window shows, one row above and below included, and a cell that leaves that span drops its thumbnail (`Grid::visible_range`). A cell the window draws small reads the raw sidecar entry (`Cache::store_raw`) and a bigger one the codestream, so the decode work and VRAM follow the window and not the directory.
 
 ### Protocol
 
@@ -89,7 +90,7 @@ A format this viewer does not parse arrives only as a converter's answer, which 
 - A lost device stops the frame loop with the driver's reason. A recovery path is not written.
 - A window that is off screen paints nothing. Read the X map state, never wait for it: no event reports a hide, and a Vulkan surface reports no occlusion either.
 - The viewer carries no text layer.
-- The thumbnail cache is not optional, because no feature guards the crate. A payload change of an entry bumps `FORMAT`, which rejects every old entry and needs no migration.
+- The thumbnail cache is not optional, because no feature guards the crate. A payload change of an entry bumps `FORMAT`, which rejects every old entry and needs no migration. The entry records its own `Codec`, so a reader never asks which one an entry carries.
 
 ## Conventions
 
