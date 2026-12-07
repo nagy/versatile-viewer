@@ -1291,15 +1291,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "3bd1574e617a9a6c1f8f8181bd7e841e1f20e4277607ef28945765188d6284d4"
 
 [[package]]
-name = "jixel"
-version = "0.5.10"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "383a2d19cc880bb7b7dab5ca79e91a0d1c0b3ae58bdd6e579538c02421b73f89"
-dependencies = [
- "msssim-lite",
-]
-
-[[package]]
 name = "jni"
 version = "0.22.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1712,12 +1703,6 @@ dependencies = [
  "num-traits",
  "pxfm",
 ]
-
-[[package]]
-name = "msssim-lite"
-version = "0.1.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "8d263eaaf8ffe950431edabf34ca3fdf9739f72c026b7fe5f6fb16ba75329d25"
 
 [[package]]
 name = "naga"
@@ -3483,8 +3468,6 @@ version = "0.1.0"
 dependencies = [
  "bytemuck",
  "derive_more",
- "jixel",
- "jxl-oxide",
  "sha2",
  "tempfile",
  "tracing",

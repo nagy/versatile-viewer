@@ -54,12 +54,13 @@
 //! texture of hundreds of megabytes.
 //!
 //! A cell reads its thumbnail from one of two cache entries: the raw sidecar at
-//! [`CELL_LONG_SIDE`] when that covers the square the cell draws, and the
-//! codestream at [`THUMB_LONG_SIDE`] when the cell needs more than the sidecar's
+//! [`CELL_LONG_SIDE`] when that covers the square the cell draws, and the raw
+//! preview at [`THUMB_LONG_SIDE`] when the cell needs more than the sidecar's
 //! short side holds.
-//! A codestream costs one decode per read, and a grid of a thousand cells pays
-//! that a thousand times for pictures drawn at 50 px, so the small cells read
-//! pixels and an upscaled sidecar never has to be sharp.
+//! Both are plain pixels, so a read costs the bytes and nothing else, and the
+//! two sizes are what keep a warm grid inside the write budget: a directory of
+//! a thousand cells reads and writes the sidecar, and only a cell the window
+//! draws big pays for the preview.
 //!
 //! Beside the decodes, one cheap worker per entry reads only the header of
 //! its cache entry and renders the [`crate::placeholder::Placeholder`] it
@@ -203,20 +204,21 @@ fn max_inflight() -> usize {
 /// The image view also shows the thumb as a full-frame placeholder while a
 /// decode catches up.
 /// The thumbnail must cover the whole image, not only its center square.
-/// One entry is about a megabyte of VRAM, so the grid holds only the cells the
+/// The cache holds it as plain pixels, so one entry costs 128 to 256 KiB on
+/// disk and the same again once uploaded, and the grid keeps only the cells the
 /// window shows (see [`Grid::visible_range`]).
-const THUMB_LONG_SIDE: LongSide = LongSide::new(512);
+const THUMB_LONG_SIDE: LongSide = LongSide::new(256);
 
-/// Long side of the raw sidecar a cell reads when the cell draws no bigger
-/// than this.
+/// Long side of the sidecar a cell reads when the cell draws no bigger than
+/// this.
 ///
-/// A codestream costs one decode per read (about 15 ms for
-/// [`THUMB_LONG_SIDE`]), and a warm grid of a thousand files pays that once per
-/// cell, so the cell reads the pixels instead: the same thumbnail stored as raw
-/// RGB8 or RGBA8 (`Cache::store_raw`), which a read hands back without a
-/// decoder.
-/// The cell falls back to [`THUMB_LONG_SIDE`] past this size, where the pixels
-/// would be upscaled on screen and the codestream's detail earns its decode.
+/// A [`THUMB_LONG_SIDE`] entry covers a cell the window draws past 128 px, and
+/// a grid of a thousand files mostly draws cells below that, so those cells
+/// read the same thumbnail at this size instead
+/// ([`Cache::store`], RGB8 or RGBA8): a quarter of the bytes and a quarter of
+/// the VRAM of the preview.
+/// The cell falls back to [`THUMB_LONG_SIDE`] past this size, where the sidecar
+/// would be upscaled on screen.
 /// The image view draws an entry's thumbnail as its full-frame stand-in while
 /// the source decodes, so a small cell hands it the sidecar for that first
 /// moment, and the decode that follows leaves the preview in the cell.
@@ -297,9 +299,8 @@ struct Job {
     id: u64,
     source: EntrySource,
     /// The long side the cell draws, so the job reads and renders that size:
-    /// [`CELL_LONG_SIDE`] for a cell the window draws small, which the cache
-    /// holds as raw pixels, and [`THUMB_LONG_SIDE`] for a large cell, which
-    /// needs the codestream's detail.
+    /// [`CELL_LONG_SIDE`] for a cell the window draws small, and
+    /// [`THUMB_LONG_SIDE`] for a large cell, which reads the preview.
     thumb: LongSide,
     /// The job must return the full-resolution image, because the entry holds
     /// a full-res texture: it belongs to the keep set of the image view (the
@@ -452,8 +453,8 @@ pub enum Cell {
     Thumb {
         /// The uploaded thumbnail.
         tex: Texture,
-        /// The thumbnail is the raw sidecar ([`CELL_LONG_SIDE`]) and not the
-        /// preview, so a window that draws the cell bigger decodes the preview
+        /// The thumbnail is the sidecar ([`CELL_LONG_SIDE`]) and not the
+        /// preview, so a window that draws the cell bigger reads the preview
         /// once (see `Grid::dispatch`).
         sidecar: bool,
         /// The placeholder this thumbnail replaced.
@@ -563,6 +564,8 @@ pub struct GridEntry {
     /// square.
     /// The thumbnail covers the whole image with the aspect preserved, long
     /// side `THUMB_LONG_SIDE`, and the grid cell draws it center-cropped.
+    /// A small cell holds the sidecar at [`CELL_LONG_SIDE`] instead, which is
+    /// the same picture at a quarter of the VRAM.
     /// The cell drops it once it leaves the window, so VRAM stays bounded on
     /// large directories.
     /// Full-resolution textures live in `full` only for the image-view keep
@@ -793,9 +796,10 @@ fn thumb_scale(bounds: crate::surface::Size) -> f32 {
 /// `preview` measures [`THUMB_LONG_SIDE`], because that is the size a decode
 /// stops at: the vector backend paints it and a raster backend downscales to
 /// it.
-/// The preview goes into the cache as a codestream, which the image view reads
-/// as its full-frame placeholder, and the cell sidecar goes in as raw pixels,
-/// downscaled from the same buffer.
+/// The preview goes into the cache at that size, which the image view reads as
+/// its full-frame placeholder, and the cell sidecar goes in at
+/// [`CELL_LONG_SIDE`], downscaled from the same buffer, so a small cell reads a
+/// quarter of the bytes.
 /// A cache failure stays silent: the grid already holds the thumbnail, and a
 /// missing cache home is a normal setup.
 fn store_thumbs(
@@ -814,7 +818,7 @@ fn store_thumbs(
     // The preview already measures [`THUMB_LONG_SIDE`], which is the entry
     // size, so this store copies no pixels.
     let _ = cache.store(path, THUMB_LONG_SIDE, &preview, image);
-    let _ = cache.store_raw(path, CELL_LONG_SIDE, &cell, image);
+    let _ = cache.store(path, CELL_LONG_SIDE, &cell, image);
     if want == CELL_LONG_SIDE {
         cell
     } else {
@@ -2052,12 +2056,12 @@ mod tests {
         // The second job takes the cached thumbnail and decodes nothing.
         let hit = run_job(&job, &cache, None).expect("cache hit");
         assert!(hit.full.is_none());
-        // The entry is lossy, so the hit keeps the shape and the alpha plane
-        // and only the color samples drift.
+        // The entry is raw, so the hit hands back the pixels the decode
+        // uploaded, sample for sample.
         assert_eq!(hit.thumb.dims(), miss.thumb.dims());
         assert_eq!(
-            hit.thumb.pixels().unwrap().as_rgba().len(),
-            miss.thumb.pixels().unwrap().as_rgba().len()
+            hit.thumb.pixels().unwrap().as_rgba(),
+            miss.thumb.pixels().unwrap().as_rgba()
         );
         // The hit still reports the source dimensions, so the image view fits
         // the picture and not the cached thumb.
@@ -2073,7 +2077,7 @@ mod tests {
     }
 
     /// A cold decode fills both entries, and a cell that draws small reads the
-    /// raw sidecar while a big one reads the codestream.
+    /// sidecar while a big one reads the preview.
     #[test]
     fn a_cell_reads_the_raw_sidecar_and_a_big_cell_the_preview() {
         let dir = TempDir::new().unwrap();
@@ -2118,7 +2122,7 @@ mod tests {
             ..job
         };
         let preview = run_job(&big, &cache, None).expect("cache hit");
-        assert_eq!(preview.thumb.dims(), (512, 512));
+        assert_eq!(preview.thumb.dims(), (256, 256));
         assert_eq!(preview.thumb_side, THUMB_LONG_SIDE);
         let counts = cache.take_counts();
         assert_eq!(counts.hits, 2, "neither read decodes the file");
@@ -2185,7 +2189,7 @@ mod tests {
         assert!(miss.full.is_none());
         // The thumbnail paints at the cell size, and the entry keeps the
         // base raster size, clamped up to the minimum side.
-        assert_eq!(miss.thumb.dims(), (512, 256));
+        assert_eq!(miss.thumb.dims(), (256, 128));
         assert_eq!(miss.image, (ImgW::new(1024), ImgH::new(512)));
         let hit = run_job(&job, &cache, None).expect("cache hit");
         assert_eq!(hit.image, miss.image);
