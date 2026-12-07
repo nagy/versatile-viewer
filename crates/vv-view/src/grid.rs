@@ -238,6 +238,9 @@ static CACHE_REPORTED: std::sync::OnceLock<()> = std::sync::OnceLock::new();
 #[derive(Debug)]
 struct DecodeResult {
     id: u64,
+    /// The job carried the full-resolution image, so it held one in flight
+    /// against the strict cap (see `Grid::dispatch`).
+    want_full: bool,
     res: Result<DecodeOk, SurfaceError>,
 }
 
@@ -653,7 +656,14 @@ pub struct Grid {
     /// None until the window and the GPU exist, and None in every test, which
     /// then receives pixels.
     uploader: Option<Uploader>,
+    /// Decodes the main thread handed out and has not drained yet.
     inflight: usize,
+    /// The subset of `inflight` whose job carries a whole plane
+    /// (`Job::want_full`).
+    /// Those are the jobs the strict cap counts, because each holds a
+    /// full-resolution buffer (up to [`crate::MAX_TEXTURE_SIDE`] squared) until
+    /// the main thread drains it. A thumb-only job holds a thumbnail.
+    inflight_full: usize,
     /// Thumbnail size zoom (1.0 = exact-fill default, and +/- steps it).
     zoom: f32,
     /// The vertical scroll offset, used only when zoomed in past the exact
@@ -992,6 +1002,7 @@ impl Grid {
             placeholder_rx,
             uploader: None,
             inflight: 0,
+            inflight_full: 0,
             layout_cache: RefCell::new(None),
             zoom: 1.0,
             scroll: 0.0,
@@ -1147,6 +1158,9 @@ impl Grid {
         while let Ok(res) = self.result_rx.try_recv() {
             landed = true;
             self.inflight -= 1;
+            if res.want_full {
+                self.inflight_full -= 1;
+            }
             let Some(i) = self.entries.iter().position(|e| e.id == res.id) else {
                 continue; // entry was spliced out meanwhile; drop the result
             };
@@ -1268,6 +1282,22 @@ impl Grid {
     /// The per-entry checks below (texture present, queued, viewing) make
     /// revisiting an index from two sources harmless, so the code needs no
     /// extra dedup bookkeeping: O(1) per entry.
+    ///
+    /// # The cap
+    ///
+    /// Only a `want_full` job counts against [`max_inflight`], because only it
+    /// holds a whole plane (up to [`crate::MAX_TEXTURE_SIDE`] squared) until
+    /// this thread drains the result.
+    /// A thumb-only job holds a thumbnail, and the grid keeps a texture for
+    /// every cell the window shows anyway, so piling the span up costs the VRAM
+    /// the window already spends.
+    /// That matters because this call runs once per frame, so a cap over every
+    /// job turns the frame rate into a ceiling on how fast a directory loads:
+    /// a thousand warm cells would take `cells / cap` frames, which at a
+    /// vsynced 60 Hz is one second per five hundred files however fast the cache
+    /// answers.
+    /// Rayon's pool, not this counter, is what bounds how many decodes run at
+    /// once.
     fn dispatch(
         &mut self,
         plan: Plan,
@@ -1295,9 +1325,6 @@ impl Grid {
             .filter(|&i| i < n);
 
         for i in order {
-            if self.inflight >= max_inflight() {
-                break;
-            }
             let e = &mut self.entries[i];
             if e.queued || e.viewing || e.cell.is_failed() {
                 continue;
@@ -1319,8 +1346,14 @@ impl Grid {
             if e.cell.thumb().is_some() && !wants_full && !wants_preview {
                 continue;
             }
+            if wants_full && self.inflight_full >= max_inflight() {
+                continue;
+            }
             e.queued = true;
             self.inflight += 1;
+            if wants_full {
+                self.inflight_full += 1;
+            }
             let job = Job {
                 id: e.id,
                 source: e.source.clone(),
@@ -1342,10 +1375,11 @@ impl Grid {
             let uploader = self.uploader.clone();
             rayon::spawn(move || {
                 let id = job.id;
+                let want_full = job.want_full;
                 let res = run_job(&job, &cache, uploader.as_ref());
                 // Receiver gone (grid dropped): the code discards the
                 // result and the job simply ends.
-                let _ = tx.send(DecodeResult { id, res });
+                let _ = tx.send(DecodeResult { id, want_full, res });
             });
         }
     }
@@ -2557,6 +2591,63 @@ mod tests {
         let mut fresh = grid_of(20, dir.path());
         fresh.dispatch(paused, &[], &HashSet::new(), 0..20, 1000.0);
         assert_eq!(fresh.inflight, 0, "a paused scan dispatches nothing");
+    }
+
+    /// The frame rate is not a ceiling on how fast a directory loads: one
+    /// `dispatch` hands out the whole span, because a thumb-only job holds a
+    /// thumbnail and nothing bigger.
+    /// The cap is what once made a warm thousand-file grid cost `cells / cores`
+    /// frames, which is one second per five hundred files at a vsynced 60 Hz
+    /// however fast the cache answered.
+    #[test]
+    fn a_whole_warm_directory_dispatches_in_one_call() {
+        let dir = TempDir::new().unwrap();
+        let mut grid = grid_of(500, dir.path());
+        let plan = Plan {
+            scan: true,
+            ..Plan::default()
+        };
+        grid.dispatch(
+            plan,
+            &[],
+            &HashSet::new(),
+            0..500,
+            CELL_LONG_SIDE.raw() as f32,
+        );
+        assert_eq!(grid.inflight, 500, "one call hands out the whole span");
+        assert_eq!(
+            grid.inflight_full, 0,
+            "a grid-only view holds no whole plane"
+        );
+        assert!(grid.entries.iter().all(|e| e.queued));
+    }
+
+    /// The cap counts the jobs that carry a whole plane, and only those: the
+    /// cells beside them decode without waiting for it.
+    /// A keep-set entry the cap turned away stays unqueued, so the next frame
+    /// offers it again.
+    #[test]
+    fn the_full_resolution_cap_counts_only_the_whole_planes() {
+        let dir = TempDir::new().unwrap();
+        let cap = max_inflight();
+        let keep: HashSet<u64> = (0..2 * cap as u64).collect();
+        let n = 4 * cap;
+        let mut grid = grid_of(n, dir.path());
+        let plan = Plan {
+            scan: true,
+            ..Plan::default()
+        };
+        grid.dispatch(plan, &[], &keep, 0..n, CELL_LONG_SIDE.raw() as f32);
+        assert_eq!(grid.inflight_full, cap, "the cap holds the whole planes");
+        assert_eq!(
+            grid.inflight,
+            n - cap,
+            "the cells that need a thumb and not a plane ignore the cap"
+        );
+        assert!(
+            grid.entries[..2 * cap].iter().filter(|e| e.queued).count() == cap,
+            "the keep-set entries past the cap wait for a drain"
+        );
     }
 
     /// A thumbnail stays while the window shows it, and while the image view

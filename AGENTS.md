@@ -70,7 +70,7 @@ A format this viewer does not parse arrives only as a converter's answer, which 
 - One `Pane` carries the `--wid` policy, and no view code tests whether the pane is embedded.
 - A captured drag grabs the pointer and reads raw device deltas. A free pointer reads the platform position. `Input::capture` owns that swap.
 - A lost focus forgets every held key and button and drops the grab, because the releases never arrive.
-- The grid decodes and keeps only the cells the window shows, one row above and below included, and a cell that leaves that span drops its thumbnail (`Grid::visible_range`). A cell the window draws small reads the 128 px sidecar and a bigger one the 256 px preview, both raw pixels, so the decode work and VRAM follow the window and not the directory.
+- The grid decodes and keeps only the cells the window shows, one row above and below included, and a cell that leaves that span drops its thumbnail (`Grid::visible_range`). A cell the window draws small reads the 128 px sidecar and a bigger one the 256 px preview, both raw pixels, so the decode work and VRAM follow the window and not the directory. `Grid::dispatch` caps only the jobs that carry a whole plane, because a cap over every job turns the frame rate into a ceiling on how fast a directory loads.
 
 ### Protocol
 
