@@ -37,18 +37,16 @@
 //! warm grid paints every cell from a 200 byte read per file, before any
 //! decode.
 //!
-//! A thumbnail follows the header as one of three [`Codec`]s.
-//! The JPEG XL one is lossy at `QUALITY` with an exact alpha channel, and a
-//! 512 px entry costs tens of kilobytes instead of the megabyte of raw RGBA8.
-//! The encoder is `jixel`, pure Rust, and the decoder is the same `jxl-oxide`
-//! the viewer uses for a JPEG XL file.
-//! Both run on a decode worker, so the main thread never encodes.
-//! A codestream still costs one decode per read, and that decode dominates a
-//! warm grid cell, so [`Cache::store_raw`] writes the small sidecar a grid cell
-//! draws as plain pixels: RGB8 when the thumbnail has no transparent pixel and
-//! RGBA8 when it does, which a read hands back without touching a decoder.
-//! Raw pixels take their size on disk, so they serve the small sidecar and the
-//! codestream serves the large preview.
+//! A thumbnail follows the header as raw pixels, one of two [`Codec`]s: RGB8
+//! when no pixel is transparent and RGBA8 when one is, so a photograph pays
+//! three bytes a pixel and a transparent PNG keeps its alpha plane.
+//! A read is the file read and nothing else, because no decoder runs.
+//! A codestream would cost about 15 ms of decode per read, which is a warm
+//! cell's whole time, so the pixels are the cheaper side of the trade.
+//! They take their size on disk, so a source keeps two entries, the small
+//! sidecar a cell draws and the preview the image view shows while a decode
+//! catches up, and [`WRITE_BUDGET`] is what keeps a burst of directories from
+//! filling the disk.
 //!
 //! The cache lives in `$XDG_CACHE_HOME/vv/thumbnails`, which is `~/.cache`
 //! when the variable is unset.
@@ -85,7 +83,7 @@ use sha2::{Digest, Sha256};
 // The layers below, named through this crate as well, so one `crate::dim` path
 // serves a module of this crate and a caller of it.
 pub use vv_core::dim;
-pub use vv_pixels::{DecodedImage, MAX_TEXTURE_SIDE, placeholder, rgba_from_samples};
+pub use vv_pixels::{DecodedImage, MAX_TEXTURE_SIDE, placeholder};
 
 use crate::{
     dim::{ImgH, ImgW, LongSide},
@@ -107,18 +105,7 @@ const MAGIC: [u8; 4] = *b"VVTH";
 /// load.
 /// A file of another format never matches the magic, so a change of the
 /// payload needs a version bump only for a build that reads the same magic.
-const FORMAT: u32 = 4;
-/// The JPEG XL quality of an entry, on the `jixel` 0..100 scale
-/// (`distance_from_quality`).
-/// 95 is distance 0.1.
-/// The grid draws a 512 px thumb smaller than 512 px in a normal cell, so the
-/// loss stays invisible, and a warm cell differs from a cold one only by that
-/// loss.
-const QUALITY: f32 = 95.0;
-/// The alpha distance of an entry. Zero keeps the alpha channel exact, while
-/// the color channels stay lossy.
-/// A default would follow [`QUALITY`] and band a transparent gradient.
-const ALPHA_DISTANCE: f32 = 0.0;
+const FORMAT: u32 = 5;
 /// Header bytes before the source path: the size of [`Header`].
 const HEADER: usize = size_of::<Header>();
 /// The longest source path the header stores.
@@ -137,19 +124,13 @@ const TMP_MAX_AGE: Duration = Duration::from_secs(3600);
 /// answers every one without asking which it is.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Codec {
-    /// A lossy JPEG XL codestream: tens of kilobytes on disk, and one decode
-    /// per read.
-    /// This is the entry a fresh decode writes for the image view.
-    Jxl,
-    /// Raw RGBA8, straight alpha: no codestream, so a read costs the file read
-    /// and nothing else.
-    /// The pixels take four bytes each on disk, so this serves the small
-    /// sidecar a grid cell reads by the hundred, and never the large preview.
-    Rgba,
     /// Raw RGB8, for a thumbnail with no transparent pixel.
     /// A photograph has no alpha plane to keep, and three bytes per pixel is
-    /// a quarter less disk and a quarter less upload than [`Self::Rgba`].
+    /// a quarter less disk than [`Self::Rgba`].
     Rgb,
+    /// Raw RGBA8, straight alpha.
+    /// A thumbnail with one transparent pixel keeps its alpha plane.
+    Rgba,
 }
 
 impl Codec {
@@ -161,9 +142,8 @@ impl Codec {
     /// wrote, so a damaged header never decodes as a codec it is not.
     fn from_u8(byte: u8) -> Result<Self, CacheError> {
         match byte {
-            0 => Ok(Self::Jxl),
+            0 => Ok(Self::Rgb),
             1 => Ok(Self::Rgba),
-            2 => Ok(Self::Rgb),
             _ => Err(CacheError::Corrupt),
         }
     }
@@ -197,11 +177,6 @@ pub enum CacheError {
     #[display("cache entry holds no placeholder")]
     #[from(skip)]
     NoPlaceholder,
-    /// The encoder rejected the thumbnail, so this entry never reaches the
-    /// disk. The grid already holds the pixels, so the only loss is the warm
-    /// launch.
-    #[display("cache encode failed")]
-    Encode(#[from] jixel::EncodeError),
     /// This run already wrote `WRITE_BUDGET` bytes, so the cache stops
     /// storing. A later run starts the budget over.
     #[display("cache write budget is spent")]
@@ -421,7 +396,7 @@ impl Cache {
     /// dimensions.
     ///
     /// The function reads the fixed header and the source path only, so it
-    /// never touches the codestream and never decodes an image.
+    /// never touches the pixels and never decodes an image.
     /// That makes it the cheap first pass of a launch: one open per file,
     /// about 200 bytes of reads, and a DCT render of 32 px on the worker.
     /// The file must match the source length and modification time, like
@@ -470,8 +445,12 @@ impl Cache {
         Ok((hash, head.image))
     }
 
-    /// Store the thumbnail of `path` at `long_side`.
+    /// Store the thumbnail of `path` at `long_side`, as raw pixels.
     ///
+    /// The entry carries RGB8 when no pixel is transparent and RGBA8 when one
+    /// is ([`Codec::Rgb`] and [`Codec::Rgba`]), so a photograph pays three
+    /// bytes a pixel and a transparent PNG keeps its alpha plane, and a read
+    /// hands either back without a decoder.
     /// The function writes a temporary file first and renames it, so a reader
     /// never sees a half-written file.
     /// Two writers of one key write the same bytes, so the last rename wins
@@ -489,22 +468,11 @@ impl Cache {
         thumb: &DecodedImage,
         image: (ImgW, ImgH),
     ) -> Result<(), CacheError> {
-        self.counted_store(self.write_thumb(path, long_side, Codec::Jxl, thumb, image))
+        self.counted_store(self.write_thumb(path, long_side, thumb, image))
     }
 
-    /// Store `thumb` as raw pixels, so a later read decodes nothing.
-    ///
-    /// The entry carries RGB8 when no pixel is transparent and RGBA8 when one
-    /// is (`Codec::Rgb` and `Codec::Rgba`), so a photograph pays three bytes a
-    /// pixel and a transparent PNG keeps its alpha plane.
-    /// Raw pixels take their size on disk, so the grid stores this for the
-    /// small sidecar a cell draws and keeps [`Self::store`] for the preview.
-    /// Run this on a decode worker.
-    ///
-    /// # Errors
-    ///
-    /// The function errors like [`Self::store`].
-    pub fn store_raw(
+    /// The body of [`Self::store`], which the wrapper counts.
+    fn write_thumb(
         &self,
         path: &Path,
         long_side: LongSide,
@@ -516,18 +484,6 @@ impl Cache {
         } else {
             Codec::Rgba
         };
-        self.counted_store(self.write_thumb(path, long_side, codec, thumb, image))
-    }
-
-    /// The body of [`Self::store`], which the wrapper counts.
-    fn write_thumb(
-        &self,
-        path: &Path,
-        long_side: LongSide,
-        codec: Codec,
-        thumb: &DecodedImage,
-        image: (ImgW, ImgH),
-    ) -> Result<(), CacheError> {
         let canonical = Self::canonical_source(path)?;
         let file = self.entry_file(&canonical, long_side)?;
         let bytes = encode_entry(&Stamp::of(&canonical)?, &canonical, codec, thumb, image)?;
@@ -665,9 +621,8 @@ impl Cache {
 /// A spent budget and a cache home the process cannot write are the two a
 /// report answers: the first says why the next launch is cold, and the second
 /// says the cache never lands at all.
-/// `Off` is the documented `VV_CACHE=0` knob or a host with no cache home, and
-/// `Encode` is a thumbnail the codec refused while the grid already holds its
-/// pixels, so neither reaches WARN on a run the user configured on purpose.
+/// `Off` is the documented `VV_CACHE=0` knob or a host with no cache home, so
+/// it never reaches WARN on a run the user configured on purpose.
 fn reports(err: &CacheError) -> bool {
     matches!(err, CacheError::Full | CacheError::Io(_))
 }
@@ -774,17 +729,9 @@ fn encode_entry(
         return Err(CacheError::Corrupt);
     }
     let payload = match codec {
-        Codec::Jxl => jixel::encode_image_with_alpha(
-            thumb.as_rgba(),
-            usize::try_from(thumb.width().raw()).map_err(|_| CacheError::Corrupt)?,
-            usize::try_from(thumb.height().raw()).map_err(|_| CacheError::Corrupt)?,
-            &jixel::EncodeConfig::default()
-                .with_quality(QUALITY)
-                .with_alpha_distance(ALPHA_DISTANCE),
-        )?,
+        Codec::Rgba => thumb.as_rgba().to_vec(),
         // The alpha plane of an RGB entry is 255 everywhere, so this writes
         // the three colour bytes and drops the fourth.
-        Codec::Rgba => thumb.as_rgba().to_vec(),
         Codec::Rgb => thumb
             .as_rgba()
             .as_chunks::<4>()
@@ -793,8 +740,8 @@ fn encode_entry(
             .flat_map(|px| [px[0], px[1], px[2]])
             .collect(),
     };
-    // The placeholder is a hint, so a payload the encoder cannot fit writes a
-    // zero length and the entry still loads.
+    // The placeholder is a hint, so a thumbnail too large for it writes a zero
+    // length and the entry still loads.
     let hash = Placeholder::encode(thumb);
     let header = Header::new(
         stamp,
@@ -979,7 +926,6 @@ fn decode_entry(bytes: &[u8], stamp: &Stamp, path: &Path) -> Result<CachedThumb,
         return Err(CacheError::Stale);
     }
     let thumb = match head.codec {
-        Codec::Jxl => decode_codestream(payload)?,
         Codec::Rgba => decode_raw(payload, head.thumb, 4)?,
         Codec::Rgb => decode_raw(payload, head.thumb, 3)?,
     };
@@ -1022,28 +968,6 @@ fn decode_raw(
     DecodedImage::new(w, h, rgba).map_err(|_| CacheError::Corrupt)
 }
 
-/// Decode the JPEG XL codestream of an entry into RGBA8.
-///
-/// A truncated or damaged codestream answers [`CacheError::Corrupt`], so the
-/// grid decodes the source instead.
-/// The samples take the same [`rgba_from_samples`] path a JPEG XL file takes,
-/// so an entry and a source convert one way.
-/// The decode runs on a decode worker, never on the main thread.
-fn decode_codestream(codestream: &[u8]) -> Result<DecodedImage, CacheError> {
-    let image = jxl_oxide::JxlImage::builder()
-        .read(codestream)
-        .map_err(|_| CacheError::Corrupt)?;
-    let render = image.render_frame(0).map_err(|_| CacheError::Corrupt)?;
-    let fb = render.image_all_channels();
-    rgba_from_samples(
-        ImgW::new(fb.width() as u32),
-        ImgH::new(fb.height() as u32),
-        fb.channels(),
-        fb.buf(),
-    )
-    .map_err(|_| CacheError::Corrupt)
-}
-
 #[cfg(test)]
 mod tests {
     use std::{io::Write as _, os::unix::ffi::OsStrExt as _};
@@ -1063,8 +987,6 @@ mod tests {
 
     /// A thumbnail with a smooth color ramp and a transparent gradient, so a
     /// lost channel or a broken alpha plane shows up in a comparison.
-    /// The ramp stays gentle: a harsh synthetic edge drives the lossy encoder
-    /// far past what a real 512 px thumbnail shows.
     fn varied_thumb(w: u32, h: u32) -> DecodedImage {
         let mut data = Vec::with_capacity((w * h * 4) as usize);
         for y in 0..h {
@@ -1080,35 +1002,13 @@ mod tests {
         DecodedImage::from_exact(ImgW::new(w), ImgH::new(h), data)
     }
 
-    /// The largest channel difference a lossy entry may show against its
-    /// source, per channel sample.
-    /// A 512 px grid cell draws the cached thumb below its own size, so this
-    /// bound never reads as a visible artifact.
-    const MAX_DELTA: u8 = 40;
-
-    /// Assert that a loaded thumb keeps the shape, the alpha plane and a
-    /// bounded color error.
-    fn assert_lossy_match(out: &DecodedImage, src: &DecodedImage) {
+    /// Assert that a loaded thumb keeps the shape, the pixels and the alpha
+    /// plane.
+    /// A raw entry carries no quantisation, so the comparison is exact: a warm
+    /// cell draws the bytes the cold one drew.
+    fn assert_exact_match(out: &DecodedImage, src: &DecodedImage) {
         assert_eq!((out.width(), out.height()), (src.width(), src.height()));
-        assert_eq!(out.as_rgba().len(), src.as_rgba().len());
-        for (a, b) in out
-            .as_rgba()
-            .as_chunks::<4>()
-            .0
-            .iter()
-            .zip(src.as_rgba().as_chunks::<4>().0)
-        {
-            assert_eq!(a[3], b[3], "the alpha channel stays exact");
-            assert!(a[0].abs_diff(b[0]) <= MAX_DELTA, "red: {a:?} against {b:?}");
-            assert!(
-                a[1].abs_diff(b[1]) <= MAX_DELTA,
-                "green: {a:?} against {b:?}"
-            );
-            assert!(
-                a[2].abs_diff(b[2]) <= MAX_DELTA,
-                "blue: {a:?} against {b:?}"
-            );
-        }
+        assert_eq!(out.as_rgba(), src.as_rgba());
     }
 
     #[test]
@@ -1136,7 +1036,7 @@ mod tests {
             )
             .expect("store");
         let out = cache.load(&src, LongSide::new(512)).expect("load");
-        assert_lossy_match(&out.thumb, &image);
+        assert_exact_match(&out.thumb, &image);
         assert_eq!(out.image, (ImgW::new(64), ImgH::new(32)));
         // A second key in the same run takes its own temporary name, so the
         // two workers never write over each other's file.
@@ -1158,7 +1058,7 @@ mod tests {
     /// A raw entry hands back exactly the pixels it stored, and it drops the
     /// alpha plane only when no pixel needs it.
     #[test]
-    fn a_raw_entry_is_exact_and_drops_an_opaque_alpha_plane() {
+    fn an_entry_is_exact_and_drops_an_opaque_alpha_plane() {
         let (dir, cache) = temp_cache();
         let long = LongSide::new(128);
         let image = (ImgW::new(64), ImgH::new(32));
@@ -1178,26 +1078,22 @@ mod tests {
         );
         let photo = dir.path().join("photo.jpg");
         fs::write(&photo, b"bytes").expect("write");
-        cache
-            .store_raw(&photo, long, &opaque, image)
-            .expect("store raw");
+        cache.store(&photo, long, &opaque, image).expect("store");
         let file = cache.file(&photo, long).expect("cache on");
         let rgb = fs::metadata(&file).expect("entry").len();
         let out = cache.load(&photo, long).expect("load").thumb;
-        assert_eq!(out.as_rgba(), opaque.as_rgba(), "raw pixels stay exact");
+        assert_exact_match(&out, &opaque);
 
         // A transparent PNG keeps its alpha plane, so the same thumbnail costs
         // one byte a pixel more and still comes back exact.
         let alpha = varied_thumb(16, 8);
         let png = dir.path().join("alpha.png");
         fs::write(&png, b"bytes").expect("write");
-        cache
-            .store_raw(&png, long, &alpha, image)
-            .expect("store raw");
+        cache.store(&png, long, &alpha, image).expect("store");
         let file = cache.file(&png, long).expect("cache on");
         let rgba = fs::metadata(&file).expect("entry").len();
         let out = cache.load(&png, long).expect("load").thumb;
-        assert_eq!(out.as_rgba(), alpha.as_rgba(), "raw pixels stay exact");
+        assert_exact_match(&out, &alpha);
         assert!(
             rgba > rgb,
             "a transparent thumb keeps four bytes a pixel: {rgba} against {rgb}"
@@ -1236,7 +1132,7 @@ mod tests {
             .store(&src, LongSide::new(512), &image, want)
             .expect("store");
         // The header alone answers the source dimensions and a payload, so a
-        // launch paints the cell without reading the codestream.
+        // launch paints the cell without reading the pixels.
         let (hash, got) = cache
             .load_placeholder(&src, LongSide::new(512))
             .expect("placeholder");
@@ -1362,11 +1258,11 @@ mod tests {
             cache.load(&src, LongSide::new(512)),
             Err(CacheError::Corrupt)
         ));
-        // A truncated codestream is corrupt too.
+        // A truncated payload is corrupt too.
         let valid = encode_entry(
             &Stamp::of(&src).expect("stamp"),
             &src,
-            Codec::Jxl,
+            Codec::Rgb,
             &varied_thumb(8, 4),
             (ImgW::new(8), ImgH::new(4)),
         )
@@ -1390,10 +1286,10 @@ mod tests {
         // A matching path, so the header-only payload reaches the decoder.
         let src_bytes = src.as_os_str().as_bytes();
         bad.extend_from_slice(&(src_bytes.len() as u32).to_le_bytes());
-        // No placeholder payload, then the codec, the path and a stub
-        // codestream.
+        // No placeholder payload, then the codec, the path and a payload too
+        // short for the thumbnail the header names.
         bad.push(0);
-        bad.push(Codec::Jxl as u8);
+        bad.push(Codec::Rgb as u8);
         bad.extend_from_slice(&[0; crate::placeholder::MAX_BYTES]);
         bad.extend_from_slice(src_bytes);
         bad.extend_from_slice(&[0; 3]);
@@ -1414,7 +1310,7 @@ mod tests {
         let bytes = encode_entry(
             &Stamp::of(&other).expect("stamp"),
             &other,
-            Codec::Jxl,
+            Codec::Rgb,
             &thumb(2, 2, 1),
             (ImgW::new(2), ImgH::new(2)),
         )

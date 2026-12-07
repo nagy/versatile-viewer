@@ -99,7 +99,7 @@ without turning to mush, and a huge viewBox lands on the texture limit. Text
 renders with the host fonts, an embedded PNG image renders, and SVGZ
 decompresses under a size cap.
 
-The grid paints a vector cell straight at 512 px, so a cell never paints a
+The grid paints a vector cell straight at 256 px, so a cell never paints a
 full-size pixmap and then shrinks it. The image view keeps the parsed tree and
 repaints the region its window shows, at the scale it shows it. A deep zoom then
 never stretches the base raster, because the paint area follows the window and
@@ -154,13 +154,14 @@ The grid thumbnails cache in `$XDG_CACHE_HOME/vv/thumbnails/`, so a second
 launch of a directory reads its thumbnails from the disk instead of decoding the
 files.
 
-A file keeps two entries. The preview is a lossy JPEG XL codestream (quality 95,
-exact alpha) at 512 px: tens of kilobytes instead of the megabyte of raw RGBA8,
-and the image view draws it as a full-frame placeholder while the real decode
-catches up. A codestream still costs one decode per read, about 15 ms, so a cell
-the window draws at 128 px or less reads the cell entry instead: the same
-thumbnail as plain pixels, RGB8 when no pixel is transparent and RGBA8 when one
-is, which costs the file read and nothing else.
+A file keeps two entries, both plain pixels: the preview at 256 px, which the
+image view draws as a full-frame placeholder while the real decode catches up,
+and the sidecar at 128 px, the same thumbnail at a quarter of the bytes. An
+entry carries RGB8 when no pixel is transparent and RGBA8 when one is, so a read
+costs the file read and nothing else: no decoder runs, and a warm launch is
+bounded by the bytes it reads and not by a codestream per cell. The pixels take
+their size on disk, so the two sizes are what keeps a directory inside a 256 MB
+write budget per run.
 
 The grid decodes and keeps only the cells the window shows, one row above and
 below included, and a cell that scrolls away drops its texture back to its
