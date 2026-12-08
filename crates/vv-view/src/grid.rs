@@ -1921,8 +1921,10 @@ fn step_selection(sel: usize, n: usize, step: usize, delta: i128) -> usize {
 /// accepts it too.
 /// A `.treemap` carries no content but opens as a map, so the filter accepts
 /// it beside the pictures of a directory.
-/// A format with no rule of its own stays out: the viewer names no converter,
-/// so a `.typ` source or a `.mmd` diagram lists only when a rule claims it.
+/// A format with no rule of its own stays out: the viewer names no program of
+/// the user, so a `.typ` source or a `.mmd` diagram lists only when a rule
+/// claims it, while a `.dot` graph lists through the built-in rule of
+/// [`crate::dot`].
 fn is_image_path(path: &Path) -> bool {
     is_image_path_in(path, crate::convert::rules())
 }
@@ -2711,13 +2713,15 @@ mod tests {
         // The rule claims the Mermaid source too, so the filter keeps it.
         assert!(is_image_path_in(Path::new("diagram.mmd"), &table));
         assert!(!is_image_path_in(Path::new("notes.txt"), &table));
-        // A table with no rule lists no converted format.
-        let empty = crate::convert::Converters::empty();
-        assert!(!is_image_path_in(Path::new("diagram.mmd"), &empty));
-        assert!(is_image_path_in(Path::new("photo.png"), &empty));
+        // The built-in rule claims the Graphviz suffixes, and lists no other
+        // converted format.
+        let builtin = crate::convert::Converters::builtin();
+        assert!(!is_image_path_in(Path::new("diagram.mmd"), &builtin));
+        assert!(is_image_path_in(Path::new("graph.dot"), &builtin));
+        assert!(is_image_path_in(Path::new("photo.png"), &builtin));
         // A treemap carries no content of its own, so its extension lists it
         // with no rule at all.
-        assert!(is_image_path_in(Path::new("map.treemap"), &empty));
+        assert!(is_image_path_in(Path::new("map.treemap"), &builtin));
     }
 
     #[test]

@@ -19,6 +19,9 @@
 //! [`open_surface`](surface::open_surface) sniffs the content with [`sign`]
 //! and picks the backend: a raster file, an SVG document, a PDF, or a path a
 //! converter rule claims.
+//! A `.dot` or `.gv` file is the one source that converts with no rule of the
+//! user: [`dot`] lays it out through `oxidot`, and through the Graphviz `dot`
+//! binary when the host holds no `oxidot`.
 //! A `.treemap` path opens [`treemap`], which draws its own sample tree in the
 //! shape of the window rather than reading a document.
 //! [`open_book_surface`](surface::open_book_surface) wraps a plane set of two
@@ -37,6 +40,7 @@
 pub mod book;
 pub mod convert;
 mod decode;
+pub mod dot;
 pub mod pdf;
 mod pdf_scene;
 pub mod scene_file;
