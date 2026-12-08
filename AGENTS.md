@@ -85,6 +85,7 @@ A format this viewer does not parse arrives only as a converter's answer, which 
 - Decode and every pixel resize stay off the main thread, and never move a pixel copy back to it. A main-thread resize freezes the window for seconds on a large image.
 - All pixel resize goes through `resample_rgba`, the `fast_image_resize` SIMD path with Lanczos3. Do not call `image::imageops::resize` for a downscale, and keep the `rayon` feature of `fast_image_resize` off, so a resize never spawns nested workers inside a decode job.
 - Dispatch decode on sniffed content, never on the file name. A path a converter rule claims and a `.treemap` path are the two exceptions: neither carries content this viewer reads.
+  The DOT language has no magic either, so `crates/vv-source/src/dot.rs` ships the one rule this build holds: `oxidot` for a `.dot` or `.gv` file, and the Graphviz `dot` binary when the host holds no `oxidot`. A `[[convert]]` rule of the user reads first.
 - `DecodedImage` fields stay private. `new` and `from_exact` are the entrances, and `width`, `height`, `as_rgba` and `into_rgba` the ways out, so a wrong buffer never exists to check.
 - Two motion styles, and a key picks one: auto-repeat steps a discrete move, and a velocity ramp eases a continuous one. Never step a continuous motion on the auto-repeat rate.
 - A lost device stops the frame loop with the driver's reason. A recovery path is not written.

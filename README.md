@@ -78,6 +78,7 @@ rule and a `.treemap` path are the two exceptions.
 |PNG, JPEG, WebP, GIF, BMP, TIFF, TGA|a raster image|
 |SVG, SVGZ|a vector picture that repaints sharply at the current zoom|
 |PDF|a book whose spreads stack into one tall plane|
+|DOT (`.dot`, `.gv`)|the graph `oxidot` lays out, painted as an SVG picture|
 |a format claimed by a [converter rule](#converters)|the converter's SVG picture or PDF book|
 |any `.treemap` path|the sample treemap; the file itself carries no data|
 
@@ -290,8 +291,19 @@ A file format this viewer does not parse becomes showable through a program.
 The program reads the source bytes on stdin and writes an SVG document or a PDF
 on stdout. No format engine then links into the binary. Rules live in
 `$XDG_CONFIG_HOME/vv/converters.toml`, and `VV_CONVERTERS` names another file.
-The viewer holds no rule of its own, so a format converts only after you name
-its program.
+The viewer ships one rule of its own, for the DOT language; every other format
+converts only after you name its program.
+
+The built-in rule covers `.dot` and `.gv`. The graph lays out through
+[oxidot], a dependency-free Rust implementation of the `dot` engine, and
+through the Graphviz `dot` binary when the host holds no `oxidot`. Both read the
+source on stdin and write the SVG document on stdout, so the picture caches like
+any other conversion, under the default clock and the default output cap. The
+rule claims its two suffixes whatever the host holds, and whatever the file is:
+a Word template that carries `.dot` lists in the grid too, and fails to open with
+the answer of the layout program. A `[[convert]]` rule that claims `dot` reads
+first, so you can point the suffix at another tool or give a huge graph a longer
+clock.
 
 ```toml
 [defaults]
@@ -608,5 +620,6 @@ AGPL-3.0-or-later. See [LICENSE](LICENSE).
 [hayro]: https://crates.io/crates/hayro
 [typst]: https://typst.app
 [merman-cli]: https://github.com/Latias94/merman
+[oxidot]: https://github.com/balx/oxidot
 [fast_image_resize]: https://crates.io/crates/fast_image_resize
 [ThumbHash]: https://evanw.github.io/thumbhash/

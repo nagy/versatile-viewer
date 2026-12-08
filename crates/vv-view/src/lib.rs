@@ -56,7 +56,7 @@ pub use vv_pixels::{
     resample_rgba,
 };
 pub use vv_source::{
-    book, convert, fb_to_rgba, measure_vector, pdf, scene_file, sign, surface, svg,
+    book, convert, dot, fb_to_rgba, measure_vector, pdf, scene_file, sign, surface, svg,
 };
 
 /// The milliseconds between `start` and now, the value every timing event of

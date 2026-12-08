@@ -10,8 +10,13 @@
 //!
 //! The table comes from `$XDG_CONFIG_HOME/vv/converters.toml`, which
 //! `VV_CONVERTERS` can point at another file.
-//! A missing file leaves an empty table, so a format arrives only through a
-//! rule the user writes: the viewer names no program and ships no rule.
+//! A missing file leaves the built-in rules alone, so a format of the user
+//! arrives only through a rule the user writes.
+//! [`crate::dot`] is the one rule this build ships: a `.dot` or `.gv` file lays
+//! out through `oxidot`, or through the Graphviz `dot` binary when the host
+//! holds no `oxidot`.
+//! A rule of the config reads before the built-in ones, so a `[[convert]]`
+//! table that claims `dot` wins.
 //!
 //! ```toml
 //! [defaults]
@@ -39,8 +44,10 @@
 //! stdin and writes a PDF on stdout, which keeps one plane per page, so the
 //! document shows as the book a PDF file shows.
 //!
-//! The `[defaults]` table reads before every rule, so a rule inherits its
-//! values whatever the order of the file.
+//! The `[defaults]` table reads before every rule of the config, so a rule
+//! inherits its values whatever the order of the file.
+//! The built-in rule keeps the default clock and cap, and a `[[convert]]` rule
+//! that names its extension is the way to give it more.
 //! Three `serde` structs with `deny_unknown_fields` read the file, so an
 //! unknown key is an error at every level and a rule names each inherited
 //! value as an `Option` of its own.
@@ -179,6 +186,20 @@ pub struct Rule {
 }
 
 impl Rule {
+    /// A rule of this build, under the default limits.
+    ///
+    /// It names no paper, because the program paints its own, and it keeps the
+    /// default clock and cap, exactly like a rule that names neither.
+    pub(crate) fn builtin(extensions: &[&str], command: &[&str]) -> Self {
+        Self {
+            extensions: extensions.iter().map(|ext| (*ext).to_owned()).collect(),
+            command: command.iter().map(|arg| (*arg).to_owned()).collect(),
+            timeout: DEFAULT_TIMEOUT,
+            max_output: DEFAULT_OUTPUT,
+            background: None,
+        }
+    }
+
     /// Whether this rule claims `ext`, which arrives in any letter case.
     fn claims(&self, ext: &str) -> bool {
         self.extensions
@@ -248,6 +269,10 @@ impl Drop for Slot<'_> {
 }
 
 /// The converter table.
+///
+/// The rules of the config come first and the built-in rules follow them, so
+/// the first matching rule is the rule of the user when the two claim one
+/// extension.
 #[derive(Debug)]
 pub struct Converters {
     /// The rules, in config order.
@@ -260,22 +285,25 @@ pub struct Converters {
 
 impl Default for Converters {
     fn default() -> Self {
-        Self::empty()
+        Self::builtin()
     }
 }
 
 impl Converters {
-    /// A table with no rule, over the real cache.
+    /// The built-in rules alone, over the real cache.
     ///
     /// A missing config file answers it, and so does a config file that does
-    /// not parse, so the viewer never guesses a program.
+    /// not parse, so the viewer never guesses a program of the user.
     #[must_use]
-    pub fn empty() -> Self {
+    pub fn builtin() -> Self {
         Self::from_rules(Vec::new(), DEFAULT_SLOTS)
     }
 
-    /// A table over `rules`, at `slots` conversions at one time.
-    fn from_rules(rules: Vec<Rule>, slots: usize) -> Self {
+    /// A table over `rules` followed by the built-in rules, at `slots`
+    /// conversions at one time.
+    pub(crate) fn from_rules(rules: Vec<Rule>, slots: usize) -> Self {
+        let mut rules = rules;
+        rules.extend(crate::dot::rules());
         Self {
             rules,
             slots: Slots::new(slots),
@@ -305,8 +333,8 @@ impl Converters {
 
     /// Parse a config file.
     ///
-    /// Every rule comes from the text: the table of this process holds no rule
-    /// of its own.
+    /// Every rule of the user comes from the text, and the built-in rules
+    /// follow them.
     ///
     /// # Errors
     ///
@@ -325,20 +353,20 @@ impl Converters {
 
     /// Load the table from the config file.
     ///
-    /// A missing file answers an empty table, so no format converts until the
-    /// user writes a rule.
+    /// A missing file answers the built-in rules, so no format of the user
+    /// converts until the user writes a rule.
     ///
     /// # Errors
     ///
     /// The function errors when the file cannot be read or does not parse.
     pub fn load() -> Result<Self, ConvertError> {
         let Some(path) = config_path() else {
-            return Ok(Self::empty());
+            return Ok(Self::builtin());
         };
         let text = match fs::read_to_string(&path) {
             Ok(text) => text,
             Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
-                return Ok(Self::empty());
+                return Ok(Self::builtin());
             }
             Err(err) => return Err(ConvertError::Io(err)),
         };
@@ -554,6 +582,9 @@ fn surface(rule: &Rule, answer: Vec<u8>) -> Result<Box<dyn Surface>, SurfaceErro
 /// `dir` becomes the working directory, so the program resolves a relative path
 /// beside the source it converts.
 ///
+/// A bare file name has the empty path as its parent, and no such directory
+/// resolves, so the empty one falls back to the current directory.
+///
 /// # Errors
 ///
 /// The function errors when the program cannot be started.
@@ -563,7 +594,9 @@ fn spawn(rule: &Rule, dir: Option<&Path>) -> Result<Child, SurfaceError> {
             "the converter rule holds no command".into(),
         ));
     };
-    let dir = dir.unwrap_or_else(|| Path::new("."));
+    let dir = dir
+        .filter(|dir| !dir.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
     let mut tries = 0;
     loop {
         let started = Command::new(program)
@@ -955,13 +988,13 @@ fn color(text: &str) -> Result<Color, ConvertError> {
 
 /// The converter table of this process.
 ///
-/// A broken config reports one error and leaves an empty table, so a typo runs
-/// no program and every other file keeps its own decoder.
+/// A broken config reports one error and leaves the built-in rules, so a typo
+/// runs no program of the user and every other file keeps its own decoder.
 static CONVERTERS: LazyLock<Converters> = LazyLock::new(|| match Converters::load() {
     Ok(table) => table,
     Err(err) => {
         tracing::error!(err = %err, "converter table");
-        Converters::empty()
+        Converters::builtin()
     }
 });
 
@@ -1028,13 +1061,31 @@ mod tests {
     }
 
     #[test]
-    fn an_empty_table_claims_nothing() {
-        let table = Converters::empty();
+    fn a_table_of_the_built_in_rules_alone() {
+        let table = Converters::builtin();
         assert!(!table.claims(Path::new("a/flow.mmd")));
         assert!(!table.claims(Path::new("FLOW.MMD")));
         assert!(!table.claims(Path::new("flow.mermaid")));
         assert!(!table.claims(Path::new("notes.txt")));
         assert!(!table.claims(Path::new("noext")));
+        // The rule this build ships claims its own two suffixes and nothing
+        // the table of the user names.
+        assert!(table.claims(Path::new("graph.dot")));
+        assert!(table.claims(Path::new("graph.gv")));
+    }
+
+    #[test]
+    fn a_rule_of_the_user_claims_an_extension_ahead_of_the_built_in_one() {
+        let table =
+            Converters::parse("[[convert]]\next = [\"dot\"]\ncommand = [\"graphviz-dot\"]\n")
+                .expect("a valid table");
+        let dot = table
+            .rule(Path::new("graph.dot"))
+            .expect("a rule claims it");
+        assert_eq!(dot.program_name(), "graphviz-dot");
+        // The built-in rule still claims the suffix the user left alone.
+        let gv = table.rule(Path::new("graph.gv")).expect("a rule claims it");
+        assert_eq!(gv.program_name(), crate::dot::rules()[0].program_name());
     }
 
     #[test]
@@ -1274,6 +1325,19 @@ timeout_ms = 30000
         std::fs::write(&path, "x").expect("write the source");
         let surface = table.open(&path).expect("the answer beside the source");
         assert_eq!(surface.plane_count(), 1);
+    }
+
+    #[test]
+    fn a_bare_file_name_runs_in_the_current_directory() {
+        let dir = tempfile::tempdir().expect("a temp dir");
+        let program = script(&dir, "quiet.sh", "exit 0");
+        // The parent of a bare file name is the empty path, which names no
+        // directory, so a spawn that took it as the working one would fail on
+        // the invocation every user types first.
+        assert_eq!(Path::new("graph.mmd").parent(), Some(Path::new("")));
+        let mut child = spawn(&rule(&program), Path::new("graph.mmd").parent())
+            .expect("the program starts in the current directory");
+        child.wait().expect("the program ends");
     }
 
     #[test]
