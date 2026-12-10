@@ -1557,9 +1557,7 @@ impl ViewState {
         {
             return;
         }
-        if std::env::var_os("VV_PROBE").is_some() {
-            eprintln!("PROBE ask box {:.1}..{:.1}", band.min_y(), band.max_y());
-        }
+        tracing::trace!(from = band.min_y(), to = band.max_y(), "ask box");
         self.ask_scene(Some(band));
     }
 
@@ -2407,13 +2405,13 @@ impl ListPass {
                 }
             }
         }
-        if std::env::var_os("VV_PROBE").is_some() {
-            let n = list.len();
-            eprintln!(
-                "PROBE draw list {n} decision {decision:?} pan {:.1} scale {:.3}",
-                request.frame.pan.y, request.frame.scale.y
-            );
-        }
+        tracing::trace!(
+            bits = list.len(),
+            decision = ?decision,
+            pan_y = request.frame.pan.y,
+            scale_y = request.frame.scale.y,
+            "draw list"
+        );
         let listed = match view.painted(&decision, request.frame) {
             Some(painted) => composite(r, painted),
             None => false,
