@@ -3,9 +3,9 @@
 //! A page drawn on white paper with black ink is the one picture a dark window
 //! cannot show, so the quad shader maps it: black becomes [`Theme::ink`], white
 //! becomes [`Theme::paper`], and every color between them keeps its hue while
-//! its lightness travels between the two.
-//! The map runs per fragment as the picture is composited, so nothing decodes
-//! twice and the toggle costs one uniform write.
+//! its lightness travels between the two. The map runs per fragment as the
+//! picture is composited, so nothing decodes twice and the toggle costs one
+//! uniform write.
 //!
 //! # The map
 //!
@@ -25,25 +25,18 @@
 //! `l1` and `l2` are the lightnesses of [`Theme::ink`] and [`Theme::paper`].
 //! The third term of the last line is the theme's own chroma, weighted by how
 //! black or how white the pixel is, and it is what lands a black pixel on the
-//! ink itself and a white one on the paper itself; without it a grey page would
-//! recolor to grey and never pick up the theme's color.
-//! The hue is kept because a page is not a photograph: without it a red chart
-//! line and a blue one of the same lightness would both turn one shade of the
-//! paper, and a legend would lose the only thing it says.
-//!
-//! # A paper that is the window background
+//! ink itself and a white one on the paper itself. The hue is kept because a
+//! page is not a photograph: without it a red chart line and a blue one of the
+//! same lightness would both turn one shade of the paper.
 //!
 //! [`THEME`]'s paper is the window background, so a recolored page runs to the
-//! edge of the window without a seam. In the image view that is the whole
-//! point; in the grid it costs the one cue that says where a cell starts, since
-//! the gaps between cells are that same background and a white page recolors
-//! onto it exactly. [`PLATE`] is the shade a cell draws under its thumbnail
-//! while the theme is on, so a wall of recolored pages still shows its cells.
+//! edge of the window without a seam. In the grid that costs the one cue that
+//! says where a cell starts, so a cell draws [`PLATE`] under its thumbnail while
+//! the theme is on.
 //!
 //! The arithmetic matches Zathura's `recolor_slow`, which is the reference this
-//! viewer follows, so a page reads the same in both.
-//! The GPU runs it on the encoded bytes the decoders write, never on linear
-//! light, because the swapchain stays non-sRGB.
+//! viewer follows, and it runs on the encoded bytes the decoders write, never on
+//! linear light, because the swapchain stays non-sRGB.
 
 use crate::draw::Color;
 
@@ -57,11 +50,10 @@ pub const LUMA: [f32; 3] = [0.30, 0.59, 0.11];
 ///
 /// `l` becomes `(l - l⁴) s/2 + l⁴`: the ends of the range keep their contrast
 /// and the middle travels toward the ink, which makes a grey rule or a grey
-/// glyph bolder on the page and flattens the middle of a photograph.
-/// Off, which is what the reference viewer does by default, so a page reads the
-/// same in both.
-/// No key selects it today: the theme carries the flag so a later one can, and
-/// a paint drives the other curve so the branch stays proven.
+/// glyph bolder on the page and flattens the middle of a photograph. It stays
+/// off, which is what the reference viewer does by default. No key selects it
+/// today: the theme carries the flag so a later one can, and a paint drives the
+/// other curve so the branch stays proven.
 pub const ADJUST_LIGHTNESS: bool = false;
 
 /// The theme the `Shift+T` toggle turns on: ink on a dark blue-green page.
@@ -72,22 +64,18 @@ pub const THEME: Theme = Theme::new(Color::from_hex("#062329"), Color::from_hex(
 
 /// The plate a grid cell draws under its thumbnail while the theme is on.
 ///
-/// A theme's paper is the window background, and the gaps between cells are
-/// that same background, so a recolored page has nothing to end against: two
-/// white pages side by side would read as one continuous dark field, and a grid
-/// of documents would show no cell boundary at all.
-/// The plate is a shade off the paper, so a recolored page sits in a cell the
-/// way a printed page sits on a desk.
-/// The grid draws it only while a theme is on, because a plain grid already
-/// separates its cells with white paper.
+/// A theme's paper is the window background and the gaps between cells are that
+/// same background, so two white pages side by side would read as one continuous
+/// dark field. The plate is a shade off the paper, and the grid draws it only
+/// while a theme is on, because a plain grid already separates its cells with
+/// white paper.
 pub const PLATE: Color = Color::from_hex("#0b3335");
 
 /// What a recolored picture maps its dark and light ends onto.
 ///
 /// The names say what a page shows: [`Self::ink`] is what black becomes and
-/// [`Self::paper`] what white becomes.
-/// The renderer takes the two as one uniform, because the map needs a lightness
-/// per color and the CPU computes that once for the whole frame.
+/// [`Self::paper`] what white becomes. The renderer takes the two as one
+/// uniform, and the CPU computes the lightness of each once for the whole frame.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Theme {
     /// What a white pixel becomes.
@@ -107,11 +95,10 @@ impl Theme {
     ///
     /// # Panics
     ///
-    /// Panics when either color is not opaque.
-    /// The map keeps the alpha of the pixel it recolors and carries the
-    /// lightness of each theme color in the fourth uniform channel, so a
-    /// translucent theme would recolor exactly as if it were opaque: the check
-    /// refuses that picture instead of painting a wrong one.
+    /// Panics when either color is not opaque. The map keeps the alpha of the
+    /// pixel it recolors and carries the lightness of each theme color in the
+    /// fourth uniform channel, so a translucent theme would recolor exactly as
+    /// if it were opaque.
     #[must_use]
     pub const fn new(paper: Color, ink: Color) -> Self {
         assert!(paper.a == 255, "the recolor paper is opaque");
@@ -149,7 +136,6 @@ impl Theme {
     }
 }
 
-/// The three channels of `color` as 0..1 floats, then their weighted lightness.
 const fn channels_and_luma(color: Color) -> [f32; 4] {
     let r = color.r as f32 / 255.0;
     let g = color.g as f32 / 255.0;
@@ -162,21 +148,18 @@ const fn channels_and_luma(color: Color) -> [f32; 4] {
 mod tests {
     use super::*;
 
-    /// The palette reads as the hexadecimal it was picked in.
     #[test]
     fn the_theme_round_trips_through_its_channels() {
         assert_eq!(THEME.paper, Color::new(0x06, 0x23, 0x29, 255));
         assert_eq!(THEME.ink, Color::new(0xd1, 0xb8, 0x97, 255));
     }
 
-    /// A translucent theme is refused, because the map cannot carry its alpha.
     #[test]
     #[should_panic(expected = "the recolor paper is opaque")]
     fn a_translucent_theme_is_refused() {
         let _ = Theme::new(Color::new(0, 0, 0, 128), THEME.ink);
     }
 
-    /// The plate stands off the paper, or a cell would end where it starts.
     #[test]
     fn the_plate_stands_off_the_paper() {
         let (paper, plate) = (THEME.paper, PLATE);
@@ -190,10 +173,6 @@ mod tests {
         assert_ne!((plate.r, plate.g, plate.b), (paper.r, paper.g, paper.b));
     }
 
-    /// The fourth channel is the lightness, and ink stands above paper.
-    ///
-    /// A theme whose ink is darker than its paper would invert every page, so
-    /// the ordering is the one property the map cannot recover from.
     #[test]
     fn the_lightness_rides_the_fourth_channel() {
         let paper = THEME.paper_uniform();

@@ -1,34 +1,16 @@
 //! One instanced-quad pipeline: the whole draw surface of the viewer.
 //!
-//! One pipeline, one vertex shader and one instance per quad draw the whole
-//! surface, so a picture, the region veil and the selection border are the same
-//! draw.
+//! One pipeline, one vertex shader and one instance per quad draw a picture, the
+//! region veil and the selection border alike.
 //!
-//! # One instance is four corners
+//! An [`QuadInstance`] names four window-space corners, already turned on the
+//! CPU, so the shader needs no trigonometry, a source rect in normalized texture
+//! coordinates and a tint. A triangle is a quad whose last corner repeats the
+//! first, so the second triangle has no area and the call needs no second
+//! primitive.
 //!
-//! An [`QuadInstance`] names four window-space corners, a source rect in normalized
-//! texture coordinates and a tint.
-//! The corners arrive already turned, so the shader needs no trigonometry: the
-//! CPU turns a picture through [`crate::draw::Quad::turned`], which is one
-//! `sin_cos` per quad.
-//! A triangle is a quad whose last corner repeats the first, so the second
-//! triangle has no area and the call needs no second primitive.
-//!
-//! The corner list is the general form: a rect, a turned rect, a veil band and
-//! a selection border all name four points around their perimeter, and none of
-//! them needs a different pipeline.
-//!
-//! # Three blend and cull facts
-//!
-//! - straight alpha, `SRC_ALPHA` over `ONE_MINUS_SRC_ALPHA`;
-//! - `cull_mode: None`, so a quad never depends on its winding;
-//! - a non-sRGB target, so the pixel values stay what the decoder wrote.
-//!
-//! # Batching
-//!
-//! A frame collects instances into one list and one call per texture, so a grid
-//! of a thousand cells costs one draw call per visible cell and one buffer
-//! upload, not one bind per quad.
+//! A frame collects instances into one buffer and one call per bind group, so a
+//! grid of a thousand cells costs one buffer upload and not one bind per quad.
 
 use std::sync::Arc;
 
@@ -42,9 +24,8 @@ use crate::{
     texture::{Filter, Texture, TextureError, Uploader},
 };
 
-/// How many instances one frame begins with.
-///
-/// The buffer grows on demand, so this is the first allocation and not a cap.
+/// How many instances one frame begins with; the buffer grows on demand, so
+/// this is the first allocation and not a cap.
 const START_INSTANCES: u32 = 1024;
 
 /// The `picture` flag of a quad the theme maps.
@@ -53,12 +34,10 @@ const PICTURE: f32 = 1.0;
 /// The `picture` flag of a quad the theme leaves alone.
 const PLAIN: f32 = 0.0;
 
-/// How many floats the shader's `Theme` struct holds: its ink, its paper and its
-/// flags, three `vec4f` each.
+/// How many floats the shader's `Theme` struct holds: three `vec4f`.
 ///
-/// `NO_THEME` and [`theme_uniform`] carry it, and the bind group layout names
-/// the same size as its `min_binding_size`, so a fourth `vec4f` in the shader
-/// fails the pipeline instead of the first frame that recolors.
+/// The bind group layout names the same size as its `min_binding_size`, so a
+/// fourth `vec4f` in the shader fails the pipeline instead of the first frame.
 const THEME_FLOATS: usize = 12;
 
 /// The color the theme map runs on when no theme is on, which is never read.
@@ -69,12 +48,8 @@ const NO_THEME: [f32; THEME_FLOATS] = [0.0; THEME_FLOATS];
 /// A float `vec2f` per corner keeps the instance at 68 bytes and every
 /// attribute inside its alignment.
 ///
-/// The fragment stage maps a picture through the recolor theme when the frame
-/// asks for it (see [`vv_core::theme`]): black lands on the ink, white on the
-/// paper, and a color between them keeps its hue as its lightness travels.
-/// The map runs here, on the pixels the quad samples, so no decoder, no resize
-/// and no cache entry ever carries a recolored byte: the toggle is one uniform
-/// write and the next frame repaints.
+/// The recolor theme runs in the fragment stage on the pixels the quad samples,
+/// so no decoder, no resize and no cache entry ever carries a recolored byte.
 const SHADER: &str = r"
 struct Globals {
     viewport: vec4f,
@@ -253,9 +228,7 @@ impl QuadInstance {
 
     /// A textured quad over `src` pixels of a texture of `dims`.
     ///
-    /// Every texture the viewer draws is a picture (a plane, a region patch, a
-    /// grid cell, the blurred background or the display list's own target), so
-    /// a textured quad is what the recolor theme maps.
+    /// Every texture the viewer draws is a picture, so the recolor theme maps it.
     #[must_use]
     pub fn textured(quad: Quad, src: Rect, dims: (u32, u32), tint: Color) -> Self {
         let (width, height) = (f64::from(dims.0.max(1)), f64::from(dims.1.max(1)));
@@ -274,9 +247,8 @@ impl QuadInstance {
 
     /// The seven attributes, with their offsets written out.
     ///
-    /// The offsets are explicit because the shader reads them by location and
-    /// the CPU writes them by field. The test below pins them to the real
-    /// struct offsets, so a field reorder cannot silently shift a value.
+    /// The test below pins the offsets to the real struct offsets, so a field
+    /// reorder cannot silently shift a value.
     const ATTRIBS: [wgpu::VertexAttribute; 7] = [
         wgpu::VertexAttribute {
             format: wgpu::VertexFormat::Float32x2,
@@ -328,9 +300,8 @@ impl QuadInstance {
 /// The four bands of a rectangle's outline, tiled so that no two overlap.
 ///
 /// The two horizontals run the whole width and the two verticals span only the
-/// gap between them, so the ring closes at every corner with no notch and no
-/// second coat. A double coat of one opaque color is invisible, and a double
-/// coat of a translucent one is not: it darkens every corner of the ring.
+/// gap between them, so the ring closes at every corner with no second coat: a
+/// double coat of a translucent color darkens every corner.
 fn ring(rect: Rect, thickness: f32) -> [Quad; 4] {
     let (width, height) = (rect.width(), rect.height());
     // A ring never grows past the middle of the rect it outlines, so a thin
@@ -422,8 +393,8 @@ impl Renderer {
 
     /// The display-list pass, on this renderer's device, queue and textures.
     ///
-    /// The frame loop asks a worker for this instead (see `vv_view`'s
-    /// `draw_list`), so the door is for a host that draws no frames of its own.
+    /// The frame loop asks a worker for this instead, so the door is for a host
+    /// that draws no frames of its own.
     ///
     /// # Errors
     ///
@@ -444,8 +415,7 @@ impl Renderer {
     /// The theme the frame recolors pictures through, if one is on.
     ///
     /// The grid reads it to plate its cells: a recolored page's paper is the
-    /// window background, so the cell needs a shade of its own to end against
-    /// (see [`vv_core::theme::PLATE`]).
+    /// window background, so the cell needs a shade of its own to end against.
     #[must_use]
     pub fn theme(&self) -> Option<Theme> {
         self.theme
@@ -491,8 +461,8 @@ impl Renderer {
 
     /// Draw a solid quad.
     ///
-    /// The tint multiplies a one-by-one white texture, so a rectangle, a veil
-    /// band and a selection border are the same draw as a picture.
+    /// The tint multiplies a one-by-one white texture, so a fill is the same
+    /// draw as a picture.
     pub fn fill(&mut self, quad: Quad, color: Color) {
         self.push(
             self.white.group(Filter::Nearest).clone(),
@@ -502,26 +472,20 @@ impl Renderer {
 
     /// The color the next frame clears to.
     ///
-    /// The view sets it once per frame, so the window background and the grid
-    /// gaps never disagree. The letterbox bars around a picture come from this
-    /// same color, and a source that states a paper fills that paper into its
-    /// own pixels, so no clear color ever follows a picture.
+    /// The view sets it once per frame, so the window background, the grid gaps
+    /// and the letterbox bars never disagree.
     pub fn set_clear(&mut self, color: Color) {
         self.clear = color;
     }
 
     /// Recolor every picture the next frames draw, or stop recoloring them.
     ///
-    /// The map runs in the fragment stage on the pixels a quad samples, so no
-    /// texture, no decode and no cache entry carries a recolored byte: turning
-    /// this on is one uniform write and the next frame shows it, and turning it
-    /// off is the same write again.
+    /// The map runs in the fragment stage, so turning this on is one uniform
+    /// write and the next frame shows it.
     /// A fill is not a picture, so every coat of color the views draw keeps the
-    /// color it asked for: a veil band, a selection border and a failed cell's
-    /// plate.
+    /// color it asked for.
     /// A grid cell whose thumbnail is a recolored page needs a plate of its own,
-    /// because a paper that is the window background would otherwise run into
-    /// the gap beside it (see [`vv_core::theme::PLATE`]).
+    /// because a paper that is the window background would run into the gap.
     pub fn set_theme(&mut self, queue: &wgpu::Queue, theme: Option<Theme>) {
         if self.theme == theme {
             return;
@@ -551,10 +515,8 @@ impl Renderer {
 
     /// Draw the outline of a rectangle, `thickness` pixels wide, inside it.
     ///
-    /// The ring covers the outer band of the rect, so a cell ring never spills
-    /// into the gap between two cells.
-    /// The four bands of `ring` tile the outline, so the corners close with
-    /// no notch and take one coat.
+    /// The ring covers the outer band, so a cell ring never spills into the gap
+    /// between two cells, and the four bands tile the corners once.
     pub fn stroke_rect(&mut self, rect: Rect, thickness: f32, color: Color) {
         for quad in ring(rect, thickness) {
             self.fill(quad, color);
@@ -562,10 +524,6 @@ impl Renderer {
     }
 
     /// Draw a filled triangle.
-    ///
-    /// The triangle rides the quad pipeline as a quad whose last corner repeats
-    /// the first, so the second triangle has no area and the call needs no
-    /// second primitive.
     pub fn triangle(&mut self, a: Vec2, b: Vec2, c: Vec2, color: Color) {
         self.fill(Quad::triangle(a, b, c), color);
     }
@@ -591,9 +549,6 @@ impl Renderer {
 
     /// Draw a texture over a rect, turned by `angle` degrees around the point
     /// `origin` inside it.
-    ///
-    /// `dest` names the rect, `origin` names the pivot inside it, and a zero
-    /// angle draws the plain rect.
     pub fn texture_pro(
         &mut self,
         texture: &Texture,
@@ -669,11 +624,9 @@ impl Renderer {
 
     /// Paint the batch into any texture view and submit it.
     ///
-    /// This is the one place that encodes the frame: [`Self::flush`] passes the
-    /// swapchain image of the window, and a host with no window passes a texture
-    /// of its own, so a test can read the pixels back without a display.
-    /// An empty batch still clears the target, so a blank frame and an occluded
-    /// one look the same.
+    /// This is the one place that encodes the frame, so a host with no window
+    /// passes a texture of its own and a test reads the pixels back without a
+    /// display. An empty batch still clears the target.
     pub fn render_into(
         &mut self,
         device: &wgpu::Device,
@@ -858,8 +811,7 @@ fn pipeline_layout(
 /// Straight alpha.
 ///
 /// The decoder writes non-premultiplied bytes, so the color source factor stays
-/// `SRC_ALPHA` and the alpha channel keeps one source of one, which is what a
-/// non-premultiplied target expects.
+/// `SRC_ALPHA` and the alpha channel keeps one source of one.
 fn blend() -> wgpu::BlendState {
     wgpu::BlendState {
         color: wgpu::BlendComponent {
@@ -930,17 +882,11 @@ mod tests {
     use super::*;
     use crate::dim;
 
-    /// The instance stride keeps every attribute inside its alignment.
     #[test]
     fn the_instance_stride_is_sixty_eight_bytes() {
         assert_eq!(std::mem::size_of::<QuadInstance>(), 68);
     }
 
-    /// Every attribute offset names the field it claims to.
-    ///
-    /// This test exists because a reorder of the fields once moved the tint
-    /// while the attribute table still named the old offset, and the picture
-    /// then drew fully transparent with no error anywhere.
     #[test]
     fn the_attribute_offsets_match_the_fields() {
         let offsets = QuadInstance::ATTRIBS.map(|attribute| attribute.offset);
@@ -956,7 +902,6 @@ mod tests {
         assert_eq!(offsets, fields);
     }
 
-    /// A picture is what the theme maps, and a fill is not.
     #[test]
     fn the_picture_flag_tells_a_photo_from_a_veil() {
         let quad = Quad::rect(dim::rect(0.0, 0.0, 10.0, 20.0));
@@ -967,7 +912,6 @@ mod tests {
         assert_eq!(veil.picture, PLAIN);
     }
 
-    /// The theme uniform carries the two lightnesses and the flags.
     #[test]
     fn the_theme_uniform_carries_the_lightnesses() {
         let uniform = theme_uniform(vv_core::theme::THEME);
@@ -986,7 +930,6 @@ mod tests {
         );
     }
 
-    /// A textured instance normalizes its source rect to the texture.
     #[test]
     fn a_textured_instance_normalizes_its_source() {
         let quad = Quad::rect(dim::rect(0.0, 0.0, 10.0, 20.0));
@@ -1002,12 +945,6 @@ mod tests {
         assert_eq!(inst.tint, [1.0, 1.0, 1.0, 1.0]);
     }
 
-    /// A ring covers every point of its outline once and the rest none.
-    ///
-    /// A double coat of one opaque color is invisible, and a double coat of a
-    /// translucent one darkens every corner of the ring. The grid's two-tone
-    /// ring relies on the tiling for the same reason: a band drawn twice would
-    /// pour one tone over the other at each corner.
     #[test]
     fn a_ring_covers_its_outline_once() {
         /// The corners of an axis-aligned quad as `min_x, min_y, max_x, max_y`.
@@ -1032,14 +969,12 @@ mod tests {
                 assert_eq!(hits, usize::from(inside), "the point at {x}, {y}");
             }
         }
-        // A ring thicker than the rect it outlines never draws past it.
         for band in ring(rect, 64.0) {
             let (x0, y0, x1, y1) = bounds(&band);
             assert!(x0 >= 8.0 && y0 >= 8.0 && x1 <= 40.0 && y1 <= 40.0, "inside");
         }
     }
 
-    /// A solid instance covers the quad and keeps the tint as straight alpha.
     #[test]
     fn a_solid_instance_carries_the_tint() {
         let inst = QuadInstance::solid(

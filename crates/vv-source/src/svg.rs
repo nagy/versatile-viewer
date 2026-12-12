@@ -41,15 +41,13 @@ use crate::{
 
 /// The smallest long side the code bakes for a vector file.
 ///
-/// Many SVGs declared at icon size (16 to 48 px), and baking at 24 px would
-/// fall apart at the first zoom step.
+/// Many SVGs declare icon sizes (16 to 48 px), and baking at 24 px falls apart
+/// at the first zoom step.
 /// 1024 px costs 4 MB of RGBA once and covers a normal window at fit.
 pub(crate) const BASE_MIN_SIDE: LongSide = LongSide::new(1024);
 
-/// The most bytes the code reads or decompresses for one vector file.
-///
-/// An SVG is XML text, so a real file stays far below this.
-/// The cap bounds a gzip bomb and a pathological file alike.
+/// The most bytes the code reads or decompresses for one vector file, which
+/// bounds a gzip bomb and a pathological file alike.
 const MAX_INPUT: usize = 32 * 1024 * 1024;
 
 /// The head the code sniffs, and the head it reads of a decompressed stream.
@@ -62,25 +60,19 @@ const DEFAULT_SIDE: f32 = 100.0;
 ///
 /// The tree holds geometry with text already turned into paths, so it paints
 /// again at any scale without the font database and without another XML parse.
-/// [`crate::svg::parse`] returns one, and the image view keeps it behind an
-/// `Arc` for the length of an open image.
 #[derive(Debug)]
 pub struct Vector {
     tree: usvg::Tree,
     /// The primitive list of this document, built by the first caller that asks
     /// for one.
     ///
-    /// The walk of a rendered text page costs milliseconds and the list draws at
-    /// every zoom, so it is built once. The answer is kept whole, so a document
-    /// that a list cannot express costs the walk up to the feature it names, and
-    /// a caller that asks again reads the same answer.
+    /// The answer is kept whole, so a document that a list cannot express costs
+    /// the walk up to the feature it names, and a caller that asks again reads
+    /// the same answer.
     scene: OnceLock<Result<Arc<[crate::scene::Primitive]>, crate::vector_scene::Unsupported>>,
 }
 
 impl Vector {
-    /// Wrap a parsed tree.
-    ///
-    /// The list of it is built by the first caller that asks for one.
     fn new(tree: usvg::Tree) -> Self {
         Self {
             tree,
@@ -91,8 +83,7 @@ impl Vector {
     /// The primitives of this document, or the feature that keeps it a raster.
     ///
     /// A list draws at any zoom, so a document that answers one needs no region
-    /// patch; the walk answers the first feature it cannot express and the
-    /// caller keeps the raster path.
+    /// patch.
     pub(crate) fn primitives(
         &self,
     ) -> Result<Arc<[crate::scene::Primitive]>, crate::vector_scene::Unsupported> {
@@ -140,9 +131,8 @@ impl Vector {
     /// The pixel size of the base raster.
     ///
     /// The grid entry and the cache header store this pair, because a vector
-    /// file has no pixel size of its own.
-    /// The thumbnail and the base raster share the aspect, so a warm cell and
-    /// a cold one measure the same picture.
+    /// file has no pixel size of its own, and the thumbnail shares the aspect so
+    /// a warm cell and a cold one measure the same picture.
     #[must_use]
     pub fn base_size(&self) -> (ImgW, ImgH) {
         scale_to(self.declared_size(), base_side(self.declared_long()))
@@ -160,17 +150,16 @@ impl Vector {
     /// Paint the part of the tree under `region` at `scale` pixels per source
     /// pixel.
     ///
-    /// The image view paints the region its window shows, so the paint area
-    /// tracks window pixels and a deep zoom costs no more than a shallow one
-    /// (see [`crate::region`]).
+    /// The paint area tracks window pixels, so a deep zoom costs no more than a
+    /// shallow one (see [`crate::region`]).
     /// A filter that samples past the region loses its outer context, so the
     /// caller paints a margin around what it shows.
     ///
     /// A tree that draws no page of its own (a converted diagram) assumes a
     /// paper color, and `background` fills that color, as RGBA8, under the
     /// paint.
-    /// The paper then rides the pixels, so the grid cell, the thumbnail and
-    /// the window patch all carry it without a window color that lands late.
+    /// The paper then rides the pixels, so the grid cell, the thumbnail and the
+    /// window patch all carry it without a window color that lands late.
     ///
     /// # Errors
     ///
@@ -247,10 +236,9 @@ impl Vector {
     }
 }
 
-/// The base raster size for a declared long side.
-///
-/// The function clamps into [`BASE_MIN_SIDE`] .. [`MAX_TEXTURE_SIDE`], so the
-/// paint cost and the texture stay bounded.
+/// The base raster size for a declared long side, clamped into
+/// [`BASE_MIN_SIDE`] .. [`MAX_TEXTURE_SIDE`] so the paint cost and the texture
+/// stay bounded.
 #[must_use]
 pub(crate) fn base_side(declared_long: f32) -> LongSide {
     let long = if declared_long.is_finite() && declared_long > 0.0 {
@@ -290,7 +278,7 @@ fn guard(w: f32, h: f32) -> Size {
 
 /// Convert premultiplied RGBA to straight alpha, in place.
 ///
-/// `tiny-skia` paints premultiplied, and the pipeline blends straight alpha, so
+/// `tiny-skia` paints premultiplied and the pipeline blends straight alpha, so
 /// the upload needs this pass.
 /// A fully transparent pixel becomes all zero.
 fn demultiply(data: &mut [u8]) {
@@ -311,9 +299,8 @@ fn demultiply(data: &mut [u8]) {
 /// The host font database, loaded once.
 ///
 /// A scan of the system fonts costs tens of milliseconds, so one load serves
-/// every SVG parse and every cell of a directory.
-/// The painter and the parser share it, so a `<text>` label measures with the
-/// faces the paint uses.
+/// every SVG parse and every cell of a directory, and the painter and the
+/// parser share it so a `<text>` label measures with the faces the paint uses.
 pub(crate) fn fontdb() -> &'static Arc<fontdb::Database> {
     static DB: OnceLock<Arc<fontdb::Database>> = OnceLock::new();
     DB.get_or_init(|| {
@@ -325,19 +312,15 @@ pub(crate) fn fontdb() -> &'static Arc<fontdb::Database> {
 
 /// A sans-serif face to draw generated text with, and its collection index.
 ///
-/// A treemap labels a rectangle this tree lays out itself, so the face is the
-/// host's sans-serif through the same database an SVG parse reads.
+/// A treemap labels a rectangle its own tree lays out, so the face is the host's
+/// sans-serif through the same database an SVG parse reads.
 /// `None` on a host with no fonts, and then a label draws nothing: the shape it
 /// names is still there.
 ///
-/// The bytes are read once and shared by every caller, so two things hold:
-/// a label run takes a clone of one `Arc` instead of a copy of the whole face,
-/// which is hundreds of kilobytes and would be copied per label of a map, and
-/// every run of one face names the same bytes, which is the key the display
-/// pass caches a parsed face by.
-///
-/// No owner can pass this down: a label is built by a walk that holds no
-/// context, and the face answers the same pair for the whole process.
+/// The bytes are read once and shared, so a label run takes a clone of one `Arc`
+/// instead of a copy of a face that is hundreds of kilobytes, and every run of
+/// one face names the same bytes, which is the key the display pass caches a
+/// parsed face by.
 pub(crate) fn sans_serif_face() -> Option<(Arc<[u8]>, u32)> {
     static FACE: OnceLock<Option<(Arc<[u8]>, u32)>> = OnceLock::new();
     FACE.get_or_init(load_sans_serif).clone()
@@ -381,10 +364,11 @@ fn read(path: &Path) -> Result<Vec<u8>, DecodeError> {
     decompress(&std::fs::read(path)?)
 }
 
-/// Apply the gzip rule and the size cap to bytes that came from anywhere.
+/// Apply the gzip rule and the size cap to bytes that came from anywhere:
+/// [`read`] hands it the bytes of a file and [`from_bytes`] those of a memory
+/// source, so one cap and one gunzip serve both.
 ///
-/// [`read`] hands it the bytes of a file, and [`from_bytes`] hands it the
-/// bytes of a memory source, so one cap and one gunzip serve both.
+/// # Errors
 ///
 /// The function errors when the answer is too large or the gunzip fails.
 fn decompress(raw: &[u8]) -> Result<Vec<u8>, DecodeError> {
@@ -411,8 +395,8 @@ const fn is_gzip(bytes: &[u8]) -> bool {
 
 /// Parse SVG text into a [`Vector`].
 ///
-/// A source that generates its SVG in memory (see [`crate::convert`]) uses
-/// this path, so the parsed tree serves the thumbnail, the base raster and the
+/// A source that generates its SVG in memory (see [`crate::convert`]) uses this
+/// path, so the parsed tree serves the thumbnail, the base raster and the
 /// window patch exactly like a `.svg` file does.
 ///
 /// # Errors
@@ -473,9 +457,8 @@ pub(crate) fn measure(path: &Path) -> Result<(ImgW, ImgH), DecodeError> {
 
 /// Whether the file holds SVG content, decided on the head bytes.
 ///
-/// The code reads a 2-byte magic first: a known raster magic, a JPEG XL
-/// codestream and a gzip header each skip the text test, so only a text
-/// candidate costs a head read.
+/// A known raster magic, a JPEG XL codestream and a gzip header each skip the
+/// text test, so only a text candidate costs a head read.
 /// A gzip payload sniffs its decompressed head.
 #[must_use]
 pub fn sniff(path: &Path) -> bool {
@@ -599,18 +582,10 @@ mod tests {
         Size { w, h }
     }
 
-    /// The face a label is drawn with is read once and shared.
-    ///
-    /// A map labels every one of its rectangles, and a copy per label would copy
-    /// the whole face — hundreds of kilobytes — per label. The display pass also
-    /// caches the outlines it resolved by the bytes of the face, so one `Arc`
-    /// for the process is what keeps a relaid map from outlining every glyph
-    /// again.
     #[test]
     fn the_sans_serif_face_is_read_once() {
         let Some((first, index)) = sans_serif_face() else {
-            // A host with no fonts draws no label, which is the documented
-            // answer, so there is no cache to check here.
+            // A host with no fonts draws no label, so there is no cache to check.
             return;
         };
         let (second, again) = sans_serif_face().expect("a host with a face has one");
@@ -698,8 +673,8 @@ mod tests {
             (ImgW::new(1024), ImgH::new(512))
         );
         assert_eq!(img.as_rgba().len(), 1024 * 512 * 4);
-        // The red rectangle covers the frame, and the painter writes opaque
-        // red, so the demultiply pass changes nothing.
+        // The red rectangle covers the frame in opaque red, so the demultiply
+        // pass changes nothing.
         assert_eq!(&img.as_rgba()[..4], &[255, 0, 0, 255]);
     }
 
@@ -729,7 +704,6 @@ mod tests {
         demultiply(&mut data);
         assert_eq!(&data[..4], &[0, 0, 0, 0]);
         assert_eq!(&data[4..8], &[10, 20, 30, 255]);
-        // A half-transparent black stays black.
         assert_eq!(&data[8..12], &[0, 0, 0, 128]);
     }
 
@@ -762,11 +736,6 @@ mod tests {
         );
     }
 
-    /// The list of a document is walked once, whatever asks for it.
-    ///
-    /// The walk of a rendered text page costs milliseconds, and the view asks
-    /// for the same plane more than once: the launch asks before the first frame
-    /// measures the plane, and an answer of the wrong plane asks again.
     #[test]
     fn the_list_of_a_document_is_walked_once() {
         let dir = tempfile::tempdir().expect("tempdir");
@@ -829,8 +798,8 @@ mod tests {
             parse(&path).expect("parse").base_size(),
             measure(&path).expect("measure")
         );
-        // A raster file never reaches the measure, and the caller filters it
-        // out by sniff first.
+        // A raster file never reaches the measure; the caller filters it out by
+        // sniff first.
         let png = dir.path().join("photo.png");
         image::RgbaImage::from_pixel(2, 2, image::Rgba([1, 2, 3, 255]))
             .save(&png)
@@ -866,7 +835,6 @@ mod tests {
             &patch.as_rgba()[patch.as_rgba().len() - 4..],
             &[0, 0, 255, 255]
         );
-        // The left half paints red, so the region origin lands on pixel 0.
         let left = crate::region::crop(0.0, 0.0, 100.0, 50.0);
         let patch = vector.render_region(left, 2.0, None).expect("paint");
         assert_eq!(
@@ -880,8 +848,8 @@ mod tests {
     fn a_region_measures_in_base_pixels_when_the_base_rounds() {
         let dir = tempfile::tempdir().expect("tempdir");
         let path = dir.path().join("wide.svg");
-        // Declared 300x100 bakes at 1024x341, so one base pixel spans
-        // 0.2929 declared units and the halves meet at base x = 512.
+        // Declared 300x100 bakes at 1024x341, so one base pixel spans 0.2929
+        // declared units and the halves meet at base x = 512.
         std::fs::write(
             &path,
             r##"<svg xmlns="http://www.w3.org/2000/svg" width="300" height="100">

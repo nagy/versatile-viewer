@@ -1,22 +1,18 @@
 //! PDF backend: rasterizes pages through [hayro](https://docs.rs/hayro), a
-//! pure-Rust PDF renderer.
-//! Hayro has no C dependency and forbids unsafe code.
+//! pure-Rust PDF renderer with no C dependency that forbids unsafe code.
 //!
-//! This file owns the hayro dependency.
-//! The rest of the viewer only sees the [`Surface`] trait.
-//! A renderer swap (pdfium, say) means a rewrite of this file only.
+//! This file owns the hayro dependency and the rest of the viewer only sees
+//! the [`Surface`] trait, so a renderer swap means a rewrite of this file.
 //!
 //! One PDF page is one plane.
-//! The natural unit is the PostScript point (1/72 inch), so a render scale
-//! of 1.0 maps one point to one pixel.
-//! Hayro 0.9 renders through an arbitrary `kurbo::Affine`, so a region view
-//! pays only for the pixels the screen shows.
+//! The natural unit is the PostScript point (1/72 inch), so a render scale of
+//! 1.0 maps one point to one pixel.
+//! Hayro renders through an arbitrary `kurbo::Affine`, so a region view pays
+//! only for the pixels the screen shows.
 //!
 //! Rendering happens on the caller thread (rayon pool or loader worker).
-//! Each call builds a fresh `RenderCache`, because hayro's cache is not
-//! `Send`.
-//! The cache normally lives for the life of a document.
-//! A per-call cache trades some font-parse time for thread safety.
+//! Each call builds a fresh `RenderCache`, because hayro's cache is not `Send`:
+//! a per-call cache trades some font-parse time for thread safety.
 //!
 //! Hayro is young and can panic on unusual PDFs.
 //! Every render runs in `catch_unwind` and degrades to an ordinary render
@@ -46,12 +42,11 @@ use crate::{
     surface::{ChunkSource, Crop, Size, Surface, SurfaceError, View},
 };
 
-/// Pixel budget for one render.
-/// A huge page at a deep zoom could otherwise ask for gigabytes.
-/// About 25 MP is 100 MB of RGBA8.
-/// A clamped render is smaller than the request, and the returned scale
-/// tells the truth, so the view upscales the short texture on the GPU
-/// instead of stretching a wrong one.
+/// Pixel budget for one render, so a huge page at a deep zoom cannot ask for
+/// gigabytes. About 25 MP is 100 MB of RGBA8.
+/// A clamped render is smaller than the request, and the returned scale tells
+/// the truth, so the view upscales the short texture on the GPU instead of
+/// stretching a wrong one.
 const MAX_RENDER_PIXELS: f64 = 4096.0 * 4096.0 * 1.5;
 /// The largest pixmap side the backend accepts (its pixel dimensions are
 /// `u16`).
@@ -61,9 +56,9 @@ const MAX_RENDER_SIDE: f64 = 65535.0;
 ///
 /// A converted answer of a document is a PDF, so a test of that path needs
 /// bytes the parser accepts.
-/// A test fixture, so it stays behind `#[cfg(test)]`: `vv-view` keeps its own
-/// copy of these bytes, because a crate compiles its own test items alone.
-/// The two copies must stay in step.
+/// A test fixture, so it stays behind `#[cfg(test)]`; `vv-view` keeps its own
+/// copy of these bytes, because a crate compiles its own test items alone, and
+/// the two copies must stay in step.
 #[cfg(test)]
 pub(crate) const MINIMAL_PDF: &[u8] = b"%PDF-1.4
 1 0 obj<</Type/Catalog/Pages 2 0 R>>endobj
@@ -79,22 +74,16 @@ trailer<</Root 1 0 R/Size 6>>";
 /// Why the PDF backend rejected a file or a page.
 #[derive(Debug, Display, Error)]
 pub enum PdfError {
-    /// The file could not be read.
     #[display("failed to read file")]
     Io(#[error(source)] std::io::Error),
-    /// The parser rejected the bytes.
     #[display("{_0}")]
     Parse(#[error(ignore)] &'static str),
-    /// The document has no pages.
     #[display("PDF has no pages")]
     Empty,
-    /// The plane index is out of range.
     #[display("page {_0} out of range")]
     Page(#[error(ignore)] usize),
-    /// The render scale is not a positive, finite number.
     #[display("invalid render scale")]
     Scale(#[error(ignore)] f32),
-    /// The rasterizer panicked on this page.
     #[display("hayro panicked while rendering page {_0}")]
     Panic(#[error(ignore)] usize),
 }
@@ -204,7 +193,7 @@ impl PdfSurface {
         }
     }
 
-    /// The natural size of `plane` in points, from the cached table.
+    /// The natural size of `plane` in points.
     fn page_size(&self, plane: usize) -> Result<Size, SurfaceError> {
         let (w, h) = self
             .dims
@@ -216,10 +205,11 @@ impl PdfSurface {
 
     /// Rasterize one page.
     ///
-    /// `region` is the source rectangle in points.
-    /// `scale` is output pixels per point.
+    /// `region` is the source rectangle in points, and `scale` is output pixels
+    /// per point.
     /// The function returns the RGBA8 buffer plus the dimensions actually
-    /// rendered (the scale clamp can make them smaller than the request).
+    /// rendered, because the scale clamp can make them smaller than the
+    /// request.
     fn rasterize(
         &self,
         plane: usize,
@@ -301,17 +291,14 @@ impl Surface for PdfSurface {
     }
 
     fn render_whole(&self, plane: usize, scale: f32) -> Result<DecodedImage, SurfaceError> {
-        // The one method a backend must write: rasterize the whole page.
-        // The code builds the full-page region from the cached bounds.
         let whole = self.page_size(plane)?.whole();
         self.rasterize(plane, whole, scale)
             .map(|(image, _used)| image)
     }
 
     fn render(&self, view: View) -> Result<DecodedImage, SurfaceError> {
-        // The region anchor: hayro renders through an arbitrary
-        // `kurbo::Affine`, so only the requested rectangle rasterizes.
-        // A region view therefore pays for the window, not the whole page.
+        // The region anchor: hayro renders through an arbitrary `kurbo::Affine`,
+        // so only the requested rectangle rasterizes.
         let region = match view.region {
             Some(region) => region,
             None => self.page_size(view.plane)?.whole(),
@@ -338,8 +325,8 @@ impl Surface for PdfSurface {
     }
 
     fn display(&self, plane: usize) -> Result<Option<Arc<[Primitive]>>, SurfaceError> {
-        // A page is one plane and one list, and the walk of a text page costs
-        // milliseconds, so the answer rides beside the page it describes.
+        // The walk of a text page costs milliseconds, so the answer rides
+        // beside the page it describes.
         if let Ok(held) = self.scene.lock()
             && let Some((built, list)) = held.as_ref()
             && *built == plane
@@ -378,8 +365,8 @@ fn pixel_dimensions(region: Crop, scale: f32) -> (u16, u16, f32) {
 
 /// The five bytes that open every PDF file.
 ///
-/// One constant serves the file route ([`is_pdf`]), the converter answer and
-/// the memory route, so no caller spells the magic twice.
+/// One constant serves the file route, the converter answer and the memory
+/// route.
 pub(crate) const MAGIC: &[u8] = b"%PDF-";
 
 /// Does the file start with the PDF magic (`%PDF-`)?
@@ -390,7 +377,6 @@ pub fn is_pdf(path: &Path) -> bool {
     file_magic_at_least(path, MAGIC.len()).as_deref() == Some(MAGIC)
 }
 
-/// The first `n` bytes of the file, or None on a missing or short file.
 fn file_magic_at_least(path: &Path, n: usize) -> Option<Vec<u8>> {
     use std::io::Read;
     let mut buf = vec![0u8; n];
@@ -437,7 +423,6 @@ pub(crate) mod tests {
         let surface = PdfSurface::from_bytes(TWO_PAGE_PDF.to_vec()).unwrap();
         assert_eq!(surface.plane_count(), 2);
         assert_eq!(surface.bounds(1).unwrap(), Size { w: 200.0, h: 100.0 });
-        // Both planes render independently.
         for plane in 0..2 {
             let image = surface.render(View::whole(plane, 1.0)).unwrap();
             assert!(image.width().raw() > 0 && image.height().raw() > 0);
@@ -457,7 +442,6 @@ pub(crate) mod tests {
             1224 * 1584 * 4,
             "RGBA8 buffer matches the dimensions"
         );
-        // The glyph pixels must differ from the white background.
         assert!(
             image
                 .as_rgba()
@@ -481,8 +465,8 @@ pub(crate) mod tests {
 
     #[test]
     fn region_render_shows_the_same_ink_as_the_whole_page() {
-        // Crop the page exactly around the text and confirm the ink lands
-        // inside the crop: the region path must not shift the content.
+        // The region path must not shift content, so the ink lands inside the
+        // crop.
         let surface = PdfSurface::from_bytes(MINIMAL_PDF.to_vec()).unwrap();
         let crop = region::crop(70.0, 70.0, 100.0, 30.0);
         let image = surface.render(View::region(0, crop, 1.0)).unwrap();
@@ -523,8 +507,6 @@ pub(crate) mod tests {
 
     #[test]
     fn open_surface_routes_pdf_content_to_the_backend() {
-        // Content-first dispatch: PDF bytes under a nonsense extension still
-        // open as a multi-plane PDF surface.
         let tmp = tempfile::TempDir::new().unwrap();
         let path = tmp.path().join("doc.weird");
         std::fs::write(&path, MINIMAL_PDF).unwrap();

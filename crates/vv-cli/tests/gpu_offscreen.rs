@@ -137,26 +137,18 @@ impl Canvas {
 
     /// Read every pixel of the target back as `[r, g, b, a]`.
     ///
-    /// A caller that painted the target itself (the viewer owns its own
-    /// renderer) reads the result here, so one readback serves both.
+    /// A caller that painted the target itself reads the result here.
     fn read(&self) -> Pixels {
         self.read_texture(&self.target)
     }
 
     /// Read every pixel of `texture`, a texture of this canvas's size, back as
     /// `[r, g, b, a]`.
-    ///
-    /// The budget test paints through the renderer's own encoder, whose target
-    /// is the test's and not the canvas's, so the readback names the texture it
-    /// reads.
     fn read_texture(&self, texture: &wgpu::Texture) -> Pixels {
         self.read_texture_at(texture, self.size)
     }
 
     /// Read every pixel of a texture of `size` back as `[r, g, b, a]`.
-    ///
-    /// A test that drags a window paints into a target of each size it lands
-    /// on, so the readback names the size of the texture it reads.
     fn read_texture_at(&self, texture: &wgpu::Texture, size: (u32, u32)) -> Pixels {
         let (width, height) = size;
         let unpadded = width * 4;
@@ -268,8 +260,8 @@ impl Pixels {
 
 /// Report a host that answers no Vulkan device.
 ///
-/// A plain run skips the test, so the same command is safe on a machine with
-/// no driver. A run that sets `VV_GPU_REQUIRED` fails instead, so a gate that
+/// A plain run skips the test, so the same command is safe on a machine with no
+/// driver. A run that sets `VV_GPU_REQUIRED` fails instead, so a gate that
 /// provides a driver of its own proves that driver answered.
 fn skip_without_adapter() {
     assert!(
@@ -352,7 +344,6 @@ fn a_solid_rect_lands_on_its_pixels() {
         pixels.rect_is(rect, [255, 255, 255, 255]),
         "the rect is white"
     );
-    // One pixel past each edge stays background.
     assert_eq!(pixels.at(12, 7), [0x06, 0x23, 0x29, 0xff]);
     assert_eq!(pixels.at(5, 10), [0x06, 0x23, 0x29, 0xff]);
 }
@@ -362,7 +353,6 @@ fn a_solid_rect_lands_on_its_pixels() {
 #[ignore = "needs a Vulkan device"]
 fn a_half_alpha_fill_blends_with_the_clear() {
     let mut canvas = canvas!(4, 4);
-    // White at half alpha over black: every channel reads about half.
     canvas.begin(Color::BLACK);
     canvas.renderer.fill_rect(
         dim::rect(0.0, 0.0, 4.0, 4.0),
@@ -370,8 +360,8 @@ fn a_half_alpha_fill_blends_with_the_clear() {
     );
     let pixels = canvas.print();
     let [r, g, b, a] = pixels.at(2, 2);
-    // The color channels keep their share, and the target stays opaque
-    // (`ONE` / `ONE_MINUS_SRC_ALPHA` on the alpha channel).
+    // The target stays opaque: the blend factors are `ONE` /
+    // `ONE_MINUS_SRC_ALPHA`.
     for (name, channel) in [("red", r), ("green", g), ("blue", b)] {
         assert!(
             channel.abs_diff(128) <= 1,
@@ -389,7 +379,6 @@ fn a_half_alpha_fill_blends_with_the_clear() {
 #[ignore = "needs a Vulkan device"]
 fn a_texture_keeps_its_texels_at_one_to_one() {
     let mut canvas = canvas!(8, 8);
-    // A two-by-two texture: red, green on the top row, blue, white below.
     let rgba = [
         255, 0, 0, 255, 0, 255, 0, 255, 0, 0, 255, 255, 255, 255, 255, 255,
     ];
@@ -425,15 +414,12 @@ fn close(got: [u8; 4], want: [u8; 4], slack: u8) -> bool {
 /// The recolor theme maps a black pixel onto the ink and a white one onto the
 /// paper.
 ///
-/// The map runs in the fragment stage, on the pixels the quad samples, so this
-/// is the whole feature as a picture sees it: no decoder and no cache entry
-/// carries a recolored byte, and `Shift+T` is the same draw with the uniform
-/// written.
+/// The map runs in the fragment stage on the pixels the quad samples, so no
+/// decoder and no cache entry carries a recolored byte.
 #[test]
 #[ignore = "needs a Vulkan device"]
 fn a_recolored_picture_maps_black_onto_the_ink() {
     let mut canvas = canvas!(4, 2);
-    // A two-by-one texture: black on the left, white on the right.
     let rgba = [0, 0, 0, 255, 255, 255, 255, 255];
     let texture = canvas.renderer.upload_rgba(&rgba, 2, 1).expect("upload");
     canvas.begin(Color::BLACK);
@@ -461,8 +447,7 @@ fn a_recolored_picture_maps_black_onto_the_ink() {
 
 /// A colored pixel keeps its own hue, so a chart or a figure still reads.
 ///
-/// Without that the red line of a plot and the blue one beside it would both
-/// turn one shade of the paper, and the legend would say nothing.
+/// Without that a legend of colored lines would turn one shade of the paper.
 #[test]
 #[ignore = "needs a Vulkan device"]
 fn a_recolored_red_pixel_stays_red() {
@@ -575,10 +560,8 @@ fn the_tint_lands_after_the_map() {
 
 /// The lightness adjustment is the other curve, and it lands on the shader.
 ///
-/// It pulls the middle of the range toward the ink and keeps the ends, which
-/// makes a grey rule or a grey glyph bolder on the page and flattens the middle
-/// of a photograph. The default theme leaves it off, so this is the branch a
-/// page never takes unless someone asks.
+/// It pulls the middle of the range toward the ink and keeps the ends, and the
+/// default theme leaves it off.
 #[test]
 #[ignore = "needs a Vulkan device"]
 fn the_lightness_adjustment_bends_the_middle_of_the_range() {
@@ -626,7 +609,6 @@ fn a_source_rect_crops_the_texture() {
     ];
     let texture = canvas.renderer.upload_rgba(&rgba, 2, 2).expect("upload");
     canvas.begin(Color::BLACK);
-    // The lower-right texel, stretched over the whole frame.
     canvas.renderer.texture_pro(
         &texture,
         dim::rect(1.0, 1.0, 1.0, 1.0),
@@ -648,7 +630,6 @@ fn a_source_rect_crops_the_texture() {
 fn a_turned_quad_reaches_its_own_corners() {
     let mut canvas = canvas!(40, 40);
     canvas.begin(Color::BLACK);
-    // A 20 by 10 rect turned a quarter around its center becomes 10 by 20.
     let dest = dim::rect(20.0, 20.0, 20.0, 10.0);
     let quad = Quad::pro(dest, Turn::new(dim::center_origin(dest), 90.0));
     canvas.renderer.fill(quad, Color::WHITE);
@@ -663,8 +644,6 @@ fn a_turned_quad_reaches_its_own_corners() {
     assert_eq!(pixels.at(20, 28), [255, 255, 255, 255], "the bottom");
     assert_eq!(pixels.at(16, 20), [255, 255, 255, 255], "the left");
     assert_eq!(pixels.at(24, 20), [255, 255, 255, 255], "the right");
-    // The long sides of the unturned rect stay clear, because the turn pulled
-    // them in.
     assert_eq!(pixels.at(12, 20), [0, 0, 0, 255], "outside the turn");
     assert_eq!(pixels.at(28, 20), [0, 0, 0, 255], "outside the turn");
     assert_eq!(pixels.at(20, 6), [0, 0, 0, 255], "outside the turn");
@@ -691,7 +670,6 @@ fn paint_plane(canvas: &mut Canvas, surface: &dyn vv_source::surface::Surface) -
     let width = i32::try_from(image.width().raw()).expect("a sane width");
     let height = i32::try_from(image.height().raw()).expect("a sane height");
     let (win_w, win_h) = (canvas.size.0 as f32, canvas.size.1 as f32);
-    // Fit the plane into the frame.
     let scale = (win_w / width as f32).min(win_h / height as f32);
     let (dw, dh) = (width as f32 * scale, height as f32 * scale);
     let dest = dim::rect((win_w - dw) / 2.0, (win_h - dh) / 2.0, dw, dh);
@@ -737,7 +715,6 @@ fn a_listed_pdf_page_lands_on_its_plane() {
         img: SurfaceSize::new(plane.w, plane.h),
         win: WindowSize::new(200.0, 200.0),
         pan: WindowVector::zero(),
-        // A page of 64 points fills the window at this scale.
         scale: vv_core::region::Scale::uniform(200.0 / plane.w),
         angle: 0.0,
     };
@@ -783,9 +760,7 @@ fn a_listed_pdf_page_lands_on_its_plane() {
 /// A nested document inside an `<image>` walks into the box that names it.
 ///
 /// A nested SVG is a tree and not a picture (see `vector_scene::image_of`), so
-/// the walk descends into it with the box composed into the space. A nested
-/// document that landed in declared units instead would draw the red square in
-/// the corner of the plane.
+/// the walk descends into it with the box composed into the space.
 #[test]
 #[ignore = "needs a Vulkan device"]
 fn a_nested_document_lands_in_its_box() {
@@ -873,9 +848,8 @@ fn a_nested_document_lands_in_its_box() {
 ///
 /// This is the seam itself: the list is written in surface units, the frame maps
 /// them onto the window, and `vello` renders the primitives into the target the
-/// quad pipeline composites. Half the window is a red rect, and a blue picture
-/// sits inside the other half, so a wrong transform, a lost primitive and an
-/// uncomposited pass all land on a different pixel.
+/// quad pipeline composites. A wrong transform, a lost primitive and an
+/// uncomposited pass each land on a different pixel.
 #[test]
 #[ignore = "needs a Vulkan device"]
 fn a_display_list_paints_its_rects_and_its_pictures() {
@@ -947,9 +921,7 @@ fn a_display_list_paints_its_rects_and_its_pictures() {
 ///
 /// The pass encodes the list once in surface units and places the whole of it
 /// with one append per frame (see `SceneView::draw`), so a zoom has to move the
-/// geometry exactly as the frame says and has to keep the curves sharp. The rect
-/// here names surface units, and the two scales put its edges on different
-/// window pixels.
+/// geometry exactly as the frame says and keep the curves sharp.
 #[test]
 #[ignore = "needs a Vulkan device"]
 fn a_zoomed_list_follows_its_frame() {
@@ -1044,8 +1016,7 @@ fn a_zoomed_list_follows_its_frame() {
 ///
 /// A layer is a buffer, and the list is encoded without a window, so the pass
 /// bounds it by the plane and the frame's append carries that clip into the
-/// window. A layer that lost its clip would draw nothing, and one that kept the
-/// plane's corners in surface units would draw them in the wrong place.
+/// window.
 #[test]
 #[ignore = "needs a Vulkan device"]
 fn a_listed_opacity_layer_blends_its_content() {
@@ -1078,7 +1049,6 @@ fn a_listed_opacity_layer_blends_its_content() {
         .renderer
         .display_pass(&canvas.device)
         .expect("a display-list pass");
-    // A zoom, so the layer is a plane the frame magnifies.
     let painted = pass
         .draw(
             &canvas.device,
@@ -1104,8 +1074,8 @@ fn a_listed_opacity_layer_blends_its_content() {
     );
     let out = canvas.print();
     let [r, g, b, a] = out.at(100, 100);
-    // A red cover at half alpha over black reads about 128 of red and no green
-    // or blue, which is what a layer that lost its content would not read.
+    // A red cover at half alpha over black reads about 128 of red, which is what
+    // a layer that lost its content would not read.
     assert!(
         r.abs_diff(128) <= 2,
         "a half-alpha layer reads about 128 of red, got {r}"
@@ -1118,11 +1088,9 @@ fn a_listed_opacity_layer_blends_its_content() {
 /// window puts it, from the paint the pass already has.
 ///
 /// The pass reuses its last paint while the window is still moving (see
-/// `SceneView::draw`), so the frame of a window drag composites that paint
-/// scaled and moved, and the pixels have to land where a paint of the new window
-/// would have put them. A red half and a blue half of the plane tell the answers
-/// apart: a stretch that ignored the fit would still show both halves, and a
-/// picture that landed at another scale would not.
+/// `SceneView::draw`), so the pixels have to land where a paint of the new window
+/// would have put them: a red half and a blue half tell a stretch that ignored
+/// the fit from a picture that landed at another scale.
 #[test]
 #[ignore = "needs a Vulkan device"]
 fn a_resized_window_places_the_paint_it_has() {
@@ -1234,7 +1202,6 @@ fn a_treemap_leaves_no_background_pixel() {
     };
     surface.frame_window(window);
     let dest = paint_plane(&mut canvas, &surface);
-    // The frame is the plane shape, so the fit fills it exactly.
     assert_eq!(
         (dest.min_x(), dest.min_y(), dest.width(), dest.height()),
         (0.0, 0.0, window.w, window.h),
@@ -1252,14 +1219,9 @@ fn a_treemap_leaves_no_background_pixel() {
 /// A treemap's labels follow their own rects, and a map of them still paints
 /// through the display pass.
 ///
-/// A label is one glyph run, and the pass used to charge every glyph a
-/// fabricated bound of 40 curves at eight lines each: 1,920 lines a six-letter
-/// ticker, whatever its size. This window's map asked 1,574,375 of the 1,572,864
-/// line budget and the fit frame was refused, so the vector path stayed off the
-/// map at the zoom it is read at. The count now comes from the face's own
-/// outlines (`docs/measurements/display-budget.md`), the same frame asks 339,755,
-/// and every tile wide enough for its run at the floor carries a label sized
-/// between that floor and the cap of the map.
+/// The count comes from the face's own outlines
+/// (`docs/measurements/display-budget.md`), so every tile wide enough for its run
+/// at the floor carries a label sized between that floor and the cap of the map.
 ///
 /// A host that resolves no sans-serif face carries no label at all, which is the
 /// picture the raster path paints there too, so the test reports it and passes.
@@ -1300,9 +1262,8 @@ fn a_treemap_labels_every_tile_wide_enough_for_its_run() {
         return;
     }
 
-    // The sizes the map used to paint: 11 in a tile, at most 13 in a group band,
-    // and nothing under 7. A label below the old floor, and one above the old cap,
-    // are what a size that follows its own rect gives.
+    // A label below 7 and one above 13 say the size follows its own rect rather
+    // than one floor and one cap for the whole map.
     assert!(
         sizes.len() > 500,
         "the map labels {} tiles of its window",
@@ -1317,8 +1278,7 @@ fn a_treemap_labels_every_tile_wide_enough_for_its_run() {
         "a big tile carries one above it"
     );
 
-    // The pass answers the whole list at the fit, which is the frame that asked
-    // more than a band holds before the count was measured.
+    // The pass answers the whole list at the fit.
     let pixels = paint_list_flat(&mut canvas, &list);
     let inked = (0..canvas.size.1 as usize)
         .flat_map(|y| (0..canvas.size.0 as usize).map(move |x| (x, y)))
@@ -1336,8 +1296,7 @@ fn a_treemap_labels_every_tile_wide_enough_for_its_run() {
 /// A level of the source's zoom is the ceiling on its label sizes (see
 /// `Surface::alt_zoom`), so a higher one grows every header and the band it keeps
 /// and takes that room from the tiles below: the list of that level carries
-/// larger glyph runs, still carries the captions its rects leave room for, and
-/// paints a frame the pass accepts.
+/// larger glyph runs and still carries the captions its rects leave room for.
 #[test]
 #[ignore = "needs a Vulkan device"]
 fn a_treemap_rearranges_itself_around_a_higher_label_scale() {
@@ -1398,7 +1357,7 @@ fn a_treemap_rearranges_itself_around_a_higher_label_scale() {
         open_sizes.len()
     );
 
-    // Both levels paint: the list of another layout is a list like any other.
+    // The list of another layout is a list like any other.
     for (labels, list) in [(1.0, &open), (3.0, &zoomed)] {
         let pixels = paint_list_flat(&mut canvas, list);
         let inked = (0..canvas.size.1 as usize)
@@ -1416,12 +1375,8 @@ fn a_treemap_rearranges_itself_around_a_higher_label_scale() {
 ///
 /// The raster path strokes each outline with `tiny-skia` and the list strokes it
 /// with `vello`, and a hairline is where two rasterizers disagree most: a line a
-/// pixel too heavy would double the ink of every tile of the map, and the frame
-/// the list takes over from the raster would thicken under the reader. The frame
-/// is compared whole for its geometry and by its ink for the weight of the lines,
-/// which is the number a stroke of another width moves: a line a twentieth
-/// heavier still lands inside the frame comparison's per-pixel tolerance and
-/// fails the ink, and a tenth heavier fails both.
+/// pixel too heavy would double the ink of every tile. So the frame is compared
+/// whole for its geometry and by its ink for the weight of the lines.
 #[test]
 #[ignore = "needs a Vulkan device"]
 fn a_listed_treemap_draws_the_lines_its_plane_does() {
@@ -1488,10 +1443,9 @@ fn a_listed_treemap_draws_the_lines_its_plane_does() {
 
 /// A launch draws the clear until it holds the picture of the window it frames.
 ///
-/// The launch renders a plane before the window exists, and a window manager
-/// gives the freshly mapped window another shape (a tiling one does), so the
-/// frame that measures the real window holds the paint of the plane before it.
-/// Mapping that paint onto the new plane squashes the map, and a frame that
+/// The launch renders a plane before the window exists, and a window manager gives
+/// the freshly mapped window another shape (a tiling one does): mapping the paint
+/// of the plane before it onto the new plane squashes the map, so a frame that
 /// draws nothing waits for the plane this window names instead.
 #[test]
 #[ignore = "needs a Vulkan device"]
@@ -1523,10 +1477,8 @@ fn a_launch_draws_the_clear_until_it_holds_the_picture_of_its_window() {
 ///
 /// A one-image directory skips the grid and opens that entry (see
 /// `open_initial`), and the cell's own decode is still on its way: without the
-/// wait the window opens on the cell's thumbnail, an upscaled preview of the
-/// picture that lands a few frames later. The map's cell holds the tree as well,
-/// and a cell answers the plane it was decoded for, so the launch shows the map
-/// this window names and not the one of that cell.
+/// wait the window opens on the cell's thumbnail, an upscaled preview that lands
+/// a few frames later.
 #[test]
 #[ignore = "needs a Vulkan device"]
 fn a_directory_launch_shows_no_thumbnail_before_its_picture() {
@@ -1556,11 +1508,9 @@ fn a_directory_launch_shows_no_thumbnail_before_its_picture() {
 ///
 /// The cell an open lands on measures the cell's window, and the frame that
 /// re-measures the pane has to recompute the fit rather than ease from the cell's
-/// scale. Easing from it grew the map by a tenth of the window over twenty-five
-/// frames, which reads as the picture fading in: `ViewState::frame_window`
-/// answers whether the plane moved and the fit snaps when it did.
-/// The clock runs here, because the ease is what this pins: a frame of zero
-/// seconds holds it still.
+/// scale: `ViewState::frame_window` answers whether the plane moved and the fit
+/// snaps when it did. The clock runs here, because a frame of zero seconds holds
+/// the ease still.
 #[test]
 #[ignore = "needs a Vulkan device"]
 fn a_launch_grows_no_picture_into_its_window() {
@@ -1593,9 +1543,8 @@ fn a_launch_grows_no_picture_into_its_window() {
         std::thread::sleep(std::time::Duration::from_millis(4));
     }
     // The picture of a pane is drawn at one size: the fit is measured once and
-    // every frame after it draws that box. A box that eases from the cell's
-    // scale is a new box on every frame, and a pane whose paint outlives the wait
-    // for it shows at most two (the fallback paint, then the picture).
+    // every frame after it draws that box. A pane whose paint outlives the wait for
+    // it shows at most two boxes (the fallback paint, then the picture).
     let mut distinct: Vec<Box> = Vec::new();
     for drawn in &boxes {
         if !distinct.iter().any(|seen| seen.is_within(2, drawn)) {
@@ -1652,11 +1601,9 @@ fn ink_box(pixels: &Pixels, clear: [u8; 4], (width, height): (u32, u32)) -> Opti
 ///
 /// The launch draws the clear until the picture of the window a frame measures
 /// lands (see `vv_view::viewer::OPENING_WAIT`), and a `dt` of zero stands the
-/// session's clock still, so the wait ends on the picture and never on the
-/// deadline a loaded machine would race.
-/// The pane is 1600 by 1600, so the middle is the probe and the corners are where
-/// a paint of a plane of another shape leaves the window color: the picture a
-/// launch owes is the one that reaches them.
+/// session's clock still, so the wait ends on the picture.
+/// The pane is 1600 by 1600, so a paint of a plane of another shape leaves the
+/// window color at the corners.
 fn first_picture(
     canvas: &Canvas,
     viewer: &mut vv_view::viewer::Viewer,
@@ -1694,11 +1641,9 @@ fn first_picture(
 /// A treemap that lays itself out again draws the layout of the window it names.
 ///
 /// The launch frames the default window, and a window of another shape makes the
-/// source lay the tree out again (see `Surface::frame_window`).
-/// A treemap answers a display list, so a frame draws that list over the plane
-/// the source reports now. Every pixel outside the zoomed patch is compared
-/// against a raster of the same plane, so the geometry of the list and the
-/// geometry of the SVG document that used to paint it have to agree.
+/// source lay the tree out again (see `Surface::frame_window`). Every pixel
+/// outside the zoomed patch is compared against a raster of the same plane, so
+/// the geometry of the list and of the plane have to agree.
 #[test]
 #[ignore = "needs a Vulkan device"]
 fn a_resized_treemap_repaints_its_fallback_picture() {
@@ -1727,13 +1672,10 @@ fn a_resized_treemap_repaints_its_fallback_picture() {
 
 /// A held alternative zoom moves the map before the keys are released.
 ///
-/// `Ctrl-+` ramps a level of the source's own zoom (see `Surface::alt_zoom`),
-/// and the treemap lays itself out again for every level: the headers and their
-/// bands grow and the tiles below rearrange. The picture has to follow while the
-/// keys are still down. A level that retired the list in flight instead left the
-/// map of the frame before the hold on screen until the release, which is the one
-/// thing a continuous zoom cannot do — the hold names a level of its own on every
-/// frame, so the map may never stand still until the key comes up.
+/// `Ctrl-+` ramps a level of the source's own zoom (see `Surface::alt_zoom`), and
+/// the treemap lays itself out again for every level: the headers and their bands
+/// grow and the tiles below rearrange. A continuous zoom cannot wait for the
+/// release, because the hold names a level of its own on every frame.
 #[test]
 #[ignore = "needs a Vulkan device"]
 fn a_held_alternative_zoom_moves_the_map_before_the_release() {
@@ -1751,7 +1693,6 @@ fn a_held_alternative_zoom_moves_the_map_before_the_release() {
         canvas.size,
     );
     let mut host = NullHost;
-    // Settle the map this window names.
     for _ in 0..60 {
         shot_frame(&canvas, &mut viewer, &mut host, 0.016, true);
     }
@@ -1808,8 +1749,7 @@ fn a_held_alternative_zoom_moves_the_map_before_the_release() {
 /// A notch names a level of the source's own zoom and the level on screen walks
 /// to it over the frames that follow (see `ViewState::ease_alt_zoom`), so one
 /// notch lays the treemap out again more than once and the scroll reads as a
-/// glide. A notch that landed the level outright rearranged the whole map in a
-/// single frame, which is the step the picture's own wheel never had.
+/// glide rather than one frame that rearranged the whole map.
 #[test]
 #[ignore = "needs a Vulkan device"]
 fn a_wheel_notch_glides_the_alternative_zoom() {
@@ -1827,7 +1767,6 @@ fn a_wheel_notch_glides_the_alternative_zoom() {
         canvas.size,
     );
     let mut host = NullHost;
-    // Settle the map this window names.
     for _ in 0..60 {
         shot_frame(&canvas, &mut viewer, &mut host, 0.016, true);
     }
@@ -1841,9 +1780,9 @@ fn a_wheel_notch_glides_the_alternative_zoom() {
     viewer.handle_event(vv_view::viewer::Event::Wheel(1.0), &mut host);
     let mut sampled = vec![open];
     let mut moved = 0;
-    // The frames the map moved on, which is the shape of the glide: a notch that
-    // landed the level outright moves them in one burst and stands still after
-    // it, where an ease keeps carrying the picture to levels of its own.
+    // The frames the map moved on, which is the shape of the glide: an ease keeps
+    // carrying the picture to levels of its own, where a notch that landed the
+    // level outright moves them in one burst.
     let mut changed: Vec<usize> = Vec::new();
     for frame in 0..40 {
         let pixels = shot_frame_at(&canvas, &mut viewer, &mut host, 1.0 / 60.0);
@@ -1853,10 +1792,9 @@ fn a_wheel_notch_glides_the_alternative_zoom() {
         }
         sampled.push(pixels);
     }
-    // A level handed over outright moved the map on one frame of the forty; the
-    // glide moves it on twelve, from the fifth to the seventeenth. The answer of
-    // an encode lags the ask, so the count is a share of what it could be, and the
-    // span says the rest: the map is still moving many frames after the notch.
+    // The answer of an encode lags the ask, so the count is a share of what it
+    // could be, and the span says the rest: the map is still moving many frames
+    // after the notch.
     assert!(
         moved >= 3,
         "one notch moves the map over many frames: {moved} frames of 40 changed, {changed:?}"
@@ -1901,10 +1839,9 @@ fn samples(before: &Pixels, after: &Pixels) -> usize {
 /// A treemap takes the shape of its window, so a drag hands the source a new
 /// plane on every pixel it lands on, and the frame that waits for the list of
 /// the new plane has to show something: the paint the pass already made, which
-/// is the map of the plane before it stretched over this one. It used to show
-/// the whole-plane texture the launch left behind instead — the layout of a
-/// window the drag had walked away from, letterboxed in the middle of the
-/// window, for a frame at a time.
+/// is the map of the plane before it stretched over this one. A whole-plane
+/// texture left from the launch would be the layout of a window the drag walked
+/// away from, letterboxed in the middle of the window.
 ///
 /// So every frame of a slow drag is asked for the map's own paper at the window
 /// edges: the map fills the window it is drawn in, whatever plane it holds.
@@ -1925,7 +1862,6 @@ fn a_slow_drag_of_a_treemap_window_fills_it_on_every_frame() {
         canvas.size,
     );
     let mut host = NullHost;
-    // Settle the plane this window names.
     for _ in 0..60 {
         shot_frame(&canvas, &mut viewer, &mut host, 0.016, true);
     }
@@ -1998,10 +1934,8 @@ fn drag_frame(
     pixels
 }
 
-/// The same, for a map a grid cell opens.
-///
-/// A directory launch lists before it decodes, so a cell opens the map and the
-/// grid's own decode lands beside it.
+/// The same, for a map a grid cell opens: a directory launch lists before it
+/// decodes, so a cell opens the map and the grid's own decode lands beside it.
 #[test]
 #[ignore = "needs a Vulkan device"]
 fn a_treemap_opened_from_the_grid_repaints_its_fallback_picture() {
@@ -2019,7 +1953,7 @@ fn a_treemap_opened_from_the_grid_repaints_its_fallback_picture() {
         canvas.size,
     );
     let mut host = NullHost;
-    // Let the grid decode both cells, then open the map in the second one.
+    // Let the grid decode both cells, then open the map.
     for _ in 0..60 {
         shot_frame(&canvas, &mut viewer, &mut host, 0.016, true);
     }
@@ -2036,9 +1970,8 @@ const SMALL_SVG: &str = r##"<svg xmlns="http://www.w3.org/2000/svg" width="16" h
 ///
 /// An open whose own decode is still on its way shows the cell's thumbnail, so
 /// the view measures a plane and a reader can press `e` while the picture is
-/// still soft. The frame that swaps the decoded texture in re-enters
-/// `show_entry`, which resets the view for a fresh image, and the fit-width the
-/// reader chose jumped back to fit-all the moment the picture got sharp.
+/// soft. The frame that swaps the decoded texture in re-enters `show_entry`,
+/// which must not reset a view the reader already set.
 #[test]
 #[ignore = "needs a Vulkan device"]
 fn a_landed_decode_keeps_the_zoom_set_on_the_thumbnail() {
@@ -2080,8 +2013,7 @@ fn a_landed_decode_keeps_the_zoom_set_on_the_thumbnail() {
         "fit width is {want} and the view shows {}",
         got.x
     );
-    // The picture's own raster lands in one of these frames, and the view keeps
-    // the zoom the reader gave it.
+    // The picture's own raster lands in one of these frames.
     for i in 0..240 {
         shot_frame(&canvas, &mut viewer, &mut host, 0.016, true);
         let got = viewer.status().scale.expect("a measured scale");
@@ -2260,9 +2192,7 @@ fn treemap_fallback_matches_the_plane(
 /// A vector file draws from its list, and lands where its raster lands.
 ///
 /// The document exercises the whole walk: a group transform, a ramp, a clip and
-/// a run of text, which `usvg` hands over as outlined glyphs. Three points pin
-/// the geometry, and the glyph band pins that the outlines landed somewhere
-/// rather than at the origin.
+/// a run of text, which `usvg` hands over as outlined glyphs.
 #[test]
 #[ignore = "needs a Vulkan device"]
 fn a_listed_svg_lands_where_its_plane_does() {
@@ -2302,8 +2232,7 @@ fn a_listed_svg_lands_where_its_plane_does() {
     let mut canvas = canvas!(200, 200);
     canvas.begin(CLEAR);
     // A vector file's plane is a base raster rather than the size the document
-    // declares, so the frame fits that plane onto the window and the declared
-    // coordinates land on the window pixels they name.
+    // declares, so the frame fits that plane onto the window.
     let plane = surface.bounds(0).expect("the plane measures").w;
     let frame = region::Frame {
         img: SurfaceSize::new(plane, plane),
@@ -2340,7 +2269,6 @@ fn a_listed_svg_lands_where_its_plane_does() {
     );
     let pixels = canvas.print();
 
-    // The group transform moved the square to 20..100.
     assert_eq!(pixels.at(60, 60), [255, 0, 0, 255], "the square, moved");
     assert_eq!(
         pixels.at(10, 10),
@@ -2349,7 +2277,6 @@ fn a_listed_svg_lands_where_its_plane_does() {
     );
     // The ramp is one color here, so the fill is checked, not the ramp.
     assert_eq!(pixels.at(150, 50), [0, 0, 255, 255], "the ramp's rect");
-    // The clip keeps the left half of the green band and drops the right.
     assert_eq!(pixels.at(30, 150), [0, 255, 0, 255], "inside the clip");
     assert_eq!(
         pixels.at(150, 150),
@@ -2358,9 +2285,8 @@ fn a_listed_svg_lands_where_its_plane_does() {
     );
     // The whole frame against the plane `resvg` paints of the same document: two
     // painters disagree on every antialiased edge, so the budget is generous, and
-    // a list that landed somewhere else misses it by far.
-    // The comparison is font-neutral: a host with no fonts flattens the text to
-    // nothing in both painters.
+    // a list that landed somewhere else misses it by far. The comparison is
+    // font-neutral: a host with no fonts flattens the text to nothing in both.
     let want = surface
         .render(vv_source::surface::View::whole(0, 200.0 / plane))
         .expect("the plane renders");
@@ -2380,9 +2306,8 @@ fn a_listed_svg_lands_where_its_plane_does() {
 ///
 /// `vello` compiles the pass's compute pipelines when it is built, which is a
 /// moment of work no frame can afford, so a worker builds it: the frame that
-/// asks for the pass paints the plane texture, and the frame that finds the
-/// pass installed draws the list. The two regimes show the same picture, which
-/// is what the two comparisons below pin.
+/// asks for the pass paints the plane texture, and the frame that finds the pass
+/// installed draws the list. The two regimes show the same picture.
 #[test]
 #[ignore = "needs a Vulkan device"]
 fn a_listed_document_paints_its_plane_until_the_pass_lands() {
@@ -2409,14 +2334,12 @@ fn a_listed_document_paints_its_plane_until_the_pass_lands() {
     assert!(!viewer.listed(), "a launch builds no display-list pass");
     let mut host = NullHost;
     // The launch asks a worker for the list, and a tiny document walks in a
-    // moment, so this wait is what puts the list in the first frame: the frame
-    // that asks for the pass must still paint the raster, and a pass built in
-    // the frame would draw the list here and leave `raster` empty below.
+    // moment, so this wait is what puts the list in the first frame: a pass built
+    // in the frame would draw the list here and leave `raster` empty below.
     std::thread::sleep(std::time::Duration::from_millis(200));
 
-    // The build starts in the frame that first holds a list and answers that
-    // frame with `false`, so at least one frame paints the plane texture: the
-    // one this loop keeps as the raster regime.
+    // The build starts in the frame that first holds a list and answers that frame
+    // with `false`, so at least one frame paints the plane texture.
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
     let mut raster = None;
     let mut frames = 0;
@@ -2436,7 +2359,7 @@ fn a_listed_document_paints_its_plane_until_the_pass_lands() {
     assert!(frames > 1, "the frame that asks for the pass draws no list");
     let raster = raster.expect("a frame of the build drew the raster");
 
-    // The picture the plane paints of this document, which both regimes show.
+    // The picture the plane paints of this document.
     let surface = open_surface(&path).expect("the document opens");
     let want = surface
         .render(View::whole(0, 1.0))
@@ -2460,8 +2383,8 @@ fn a_listed_document_paints_its_plane_until_the_pass_lands() {
 ///
 /// `vv --scene <file>` is the route a producer outside this process takes: a
 /// plane, a display list and no raster at all, so the frame that waits for the
-/// display-list pass shows the window background and nothing else, and every
-/// frame after it shows the shapes.
+/// display-list pass shows the window background and every frame after it shows
+/// the shapes.
 #[test]
 #[ignore = "needs a Vulkan device"]
 fn a_scene_file_paints_its_list() {
@@ -2539,8 +2462,7 @@ fn a_scene_file_paints_its_list() {
 /// reaches the view.
 ///
 /// `viewer_host` is the seam a host with its own key bindings uses, and the
-/// viewer's own bindings would otherwise answer the same presses: `q` would end
-/// the process under the host's own quit key.
+/// viewer's own bindings would otherwise answer the same presses.
 #[test]
 #[ignore = "needs a Vulkan device"]
 fn a_host_that_takes_the_keys_keeps_q() {
@@ -2568,15 +2490,13 @@ fn a_host_that_takes_the_keys_keeps_q() {
     );
     let mut host = NullHost;
 
-    // The host owns the keys, so the press reaches no binding: `q` asks for no
-    // exit, and the frame reads no press edge at all.
+    // The host owns the keys, so the press reaches no binding.
     viewer.set_keys(false);
     host.press(&mut viewer, winit::keyboard::KeyCode::KeyQ);
     shot_frame_read(&canvas, &mut viewer, &mut host);
     assert!(!viewer.quit(), "the host kept the key");
 
-    // The pointer and the buttons are not keys, so the view still hears them:
-    // a hover is the one report of them a test reads back without a viewport.
+    // The pointer and the buttons are not keys, so the view still hears them.
     viewer.handle_event(
         vv_view::viewer::Event::Pointer(Vec2::new(4.0, 4.0)),
         &mut host,
@@ -2584,7 +2504,6 @@ fn a_host_that_takes_the_keys_keeps_q() {
     shot_frame_read(&canvas, &mut viewer, &mut host);
     assert!(!viewer.quit(), "the pointer changes no key state");
 
-    // Handing them back restores the bindings the viewer carries.
     viewer.set_keys(true);
     host.press(&mut viewer, winit::keyboard::KeyCode::KeyQ);
     shot_frame_read(&canvas, &mut viewer, &mut host);
@@ -2595,10 +2514,9 @@ fn a_host_that_takes_the_keys_keeps_q() {
 /// box, so a producer whose two axes scale differently lands its own picture and
 /// not a whole-but-squashed plane.
 ///
-/// The box is 100 by 50 in a 1024 by 768 window, so the two axes take 10.24 and
-/// 15.36 pixels per unit: a uniform fit would show the whole 200 by 100 plane in
-/// the middle of the window instead, and the two rects beside the box would
-/// show.
+/// The box is 100 by 50 in a 1024 by 768 window, so the two axes take different
+/// ratios. A uniform fit would show the whole 200 by 100 plane instead, and the
+/// two rects beside the box would show.
 #[test]
 #[ignore = "needs a Vulkan device"]
 fn a_scene_viewport_fills_the_window_on_each_axis() {
@@ -2642,8 +2560,7 @@ fn a_scene_viewport_fills_the_window_on_each_axis() {
         }
         std::thread::sleep(std::time::Duration::from_millis(4));
     };
-    // The box covers the window corner to corner, so every sampled point of the
-    // window is the red rect that covers it, and the two rects outside the box
+    // The box covers the window corner to corner, and the two rects outside it
     // paint nothing at all.
     let (w, h) = (win_w as usize, win_h as usize);
     let corners = [(2, 2), (w - 2, 2), (2, h - 2), (w - 2, h - 2)];
@@ -2654,9 +2571,8 @@ fn a_scene_viewport_fills_the_window_on_each_axis() {
             "the stated box reaches the window corner at {x},{y}"
         );
     }
-    // The status names the same box the document stated, in the plane's own
-    // units, so a producer reads back where its two ratios landed instead of
-    // recomputing the fit from a window size it does not own.
+    // The status names the same box in the plane's own units, so a producer reads
+    // back where its two ratios landed.
     let shown = viewer.visible().expect("a frame measured the pane");
     for (got, want) in [
         (shown.min_x(), 50.0),
@@ -2760,11 +2676,10 @@ fn a_glyph_run_that_names_no_face_paints_nothing() {
     );
 }
 
-/// A 4 by 4 BMP of one color, which the push above decodes into a texture.
+/// A 4 by 4 BMP of one color, which a push decodes into a texture.
 ///
-/// A raster keeps [`Viewer::listed`] quiet, so the test reads the claim it
-/// makes — the list the launch installed is gone — and never the list a pushed
-/// document would answer with one of its own.
+/// A raster keeps [`Viewer::listed`] quiet, so a test reads the claim it makes
+/// and never the list a pushed document would answer with one of its own.
 const RED_BMP: [u8; 102] = [
     66, 77, 102, 0, 0, 0, 0, 0, 0, 0, 54, 0, 0, 0, 40, 0, 0, 0, 4, 0, 0, 0, 4, 0, 0, 0, 1, 0, 24,
     0, 0, 0, 0, 0, 48, 0, 0, 0, 19, 11, 0, 0, 19, 11, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 255, 0,
@@ -2865,20 +2780,18 @@ fn a_pushed_scene_installs_its_list() {
         (512, 384),
         [255, 0, 0, 255],
     );
-    // The picture is a raster, so it draws no list.
     assert!(!viewer.listed());
 
     let shown = push_scene(&mut viewer, document);
     assert_eq!(shown.planes, 1);
-    // The plane is the producer's extent and not the picture's: the list is
-    // written in its own units, so the answer states the extent it was written
-    // for.
+    // The plane is the producer's extent and not the picture's, so the answer
+    // states the extent the list was written for.
     assert_eq!((shown.width, shown.height), (200.0, 100.0));
     assert_eq!(viewer.status().source, "mcp");
 
     // The plane is 200 by 100 in a 1024 by 768 window, so the fit is 5.12 and
-    // the plane fills the middle 1024 by 512 of the window; the picture before
-    // it was 4 by 4 and filled the window whole.
+    // the plane fills the middle 1024 by 512 of the window, where the 4 by 4
+    // picture before it filled the window whole.
     let listed = wait_for_pixel(
         &canvas,
         &mut viewer,
@@ -3006,7 +2919,6 @@ fn a_pushed_picture_replaces_a_scene_list() {
         std::thread::sleep(std::time::Duration::from_millis(4));
     }
 
-    // A push of a picture over the scene the launch opened.
     // The payload is a raster on purpose: a pushed document answers a list of
     // its own, and then [`Viewer::listed`] reports *that* list a frame later and
     // the assertion below would test the wrong thing.
@@ -3151,7 +3063,6 @@ fn a_book_plane_keeps_its_gutter_transparent() {
         .render(View::whole(0, 1.0))
         .expect("the book plane renders");
     let (width, height) = (image.width().raw() as usize, image.height().raw() as usize);
-    // The gutter is a transparent column between the two page columns.
     let middle = width / 2;
     let column_clear = |x: usize| {
         (0..height).all(|y| {
@@ -3171,7 +3082,7 @@ fn a_book_plane_keeps_its_gutter_transparent() {
 /// A book is one plane of spreads, and each page of it is a list of its own, so
 /// the book's list is those lists placed in the slots the book measured. A page
 /// that landed in points instead of base units would draw at the top left of the
-/// plane, and the slots of the two spreads would show the same page.
+/// plane.
 #[test]
 #[ignore = "needs a Vulkan device"]
 fn a_listed_book_places_its_pages() {
@@ -3253,12 +3164,9 @@ fn a_listed_book_places_its_pages() {
 ///
 /// The book's plane is in base units and each page's list is in points, so the
 /// placement converts the page's own units and only then moves it to its slot.
-/// A placement that scales the slot as well shrinks every page's offset by
-/// `units_per_point`, and the pages then pile up near the first spread. A short
-/// book bakes that scale to exactly 1.0, where both readings agree, so this one
-/// stands taller than [`vv_source::MAX_TEXTURE_SIDE`] and every page carries its
-/// own color: a page whose color is missing from its own slot is a page that
-/// landed somewhere else.
+/// A short book bakes that scale to exactly 1.0, where both readings agree, so
+/// this one stands taller than [`vv_source::MAX_TEXTURE_SIDE`] and every page
+/// carries its own color.
 #[test]
 #[ignore = "needs a Vulkan device"]
 fn a_listed_book_places_its_pages_below_one_base_unit() {
@@ -3358,9 +3266,8 @@ fn a_listed_book_places_its_pages_below_one_base_unit() {
 /// A book is one plane of every page, so a list of the plane is the whole
 /// document: `display` answers none of it and `display_box` answers the pages the
 /// box reaches, which is what keeps a long manual as cheap as a short article.
-/// This is the one place the two numbers meet: the spread's list is a page and
-/// the ink beside it, and the raster of the same box is the picture it must
-/// paint.
+/// The spread's list is a page and the ink beside it, and the raster of the same
+/// box is the picture it must paint.
 #[test]
 #[ignore = "needs a Vulkan device"]
 fn a_long_book_lists_the_spread_its_window_shows() {
@@ -3506,11 +3413,8 @@ fn pictured_page() -> Vec<u8> {
 ///
 /// `hayro` drives both sides of this comparison — one into its own rasterizer
 /// and one into the display list — so the two have to agree wherever either one
-/// paints. A tolerance and not a hash: the two rasterizers anti-alias their own
-/// way, and a stored sum would break on a rounding change in either of them,
-/// while a leaf placed in the wrong box breaks the comparison everywhere. The
-/// probes pin the interesting places: the square, both halves of the picture,
-/// and the paper between them.
+/// paints. A tolerance and not a hash: the two anti-alias their own way, while a
+/// leaf placed in the wrong box breaks the comparison everywhere.
 #[test]
 #[ignore = "needs a Vulkan device"]
 fn a_listed_page_paints_what_the_raster_path_paints() {
@@ -3698,9 +3602,8 @@ fn raster_pixel(image: &vv_source::DecodedImage, x: usize, y: usize) -> [u8; 4] 
 /// pair of circles in the right half, and the same circles squeezed into an
 /// ellipse below them.
 ///
-/// A shading paints a function rather than a colour, so it is the case a list
-/// can only carry as a ramp — and a ramp placed wrong smears the whole page,
-/// while a radial drawn round where the page names an ellipse paints one.
+/// A shading paints a function rather than a colour, so it is the case a list can
+/// only carry as a ramp, and a ramp placed wrong smears the whole page.
 fn shaded_page() -> Vec<u8> {
     let content = "/Pattern cs /P1 scn 0 0 100 160 re f\n/Pattern cs /P2 scn 100 80 100 80 re \
                    f\n/Pattern cs /P3 scn 100 0 100 80 re f\n";
@@ -3867,9 +3770,6 @@ fn pdf_with(pages: usize, first: &str, rest: &str) -> Vec<u8> {
 }
 
 /// Build a PDF of `pages` pages of `media_box`, each drawing its own content.
-///
-/// The xref offsets are computed here, so the file is valid and needs no
-/// fixture on disk.
 fn pdf_with_box(pages: usize, media_box: [u32; 4], content: impl Fn(usize) -> String) -> Vec<u8> {
     let [x0, y0, x1, y1] = media_box;
     let kids = (0..pages)
@@ -3903,10 +3803,10 @@ fn pdf_with_box(pages: usize, media_box: [u32; 4], content: impl Fn(usize) -> St
 
 /// Assemble `objects`, numbered from one, into a PDF.
 ///
-/// The xref offsets are computed here, so the file is valid and needs no
-/// fixture on disk. A picture's stream holds bytes rather than text, so an
-/// object is a byte string and a caller that formats one pushes the encoder's
-/// answer through [`String::into_bytes`].
+/// The xref offsets are computed here, so the file is valid and needs no fixture
+/// on disk. A picture's stream holds bytes rather than text, so an object is a
+/// byte string and a caller that formats one pushes the encoder's answer
+/// through [`String::into_bytes`].
 fn pdf_bytes(objects: &[Vec<u8>]) -> Vec<u8> {
     let mut pdf = b"%PDF-1.4\n".to_vec();
     let mut offsets = Vec::new();
@@ -4035,9 +3935,9 @@ fn a_deep_frame_paints_the_ink_the_band_holds() {
         "the paper of the page, from the list"
     );
 
-    // Four hundred times over the same point is a frame the whole path cannot
-    // fit, and the corner of it that this window shows is a frame it can: the
-    // clip is the whole difference between the two.
+    // Four hundred times over the same point is a frame the whole path cannot fit,
+    // and the corner of it that this window shows is a frame it can: the clip is
+    // the whole difference between the two.
     let pixels = show_list_frame(&mut canvas, &mut pass, &list, &frame(400.0))
         .expect("the ink the band holds fits the renderer");
     assert_ne!(
@@ -4049,9 +3949,7 @@ fn a_deep_frame_paints_the_ink_the_band_holds() {
     // A frame that shows a sixth of the page clips the same path and keeps a
     // thousand of its curves, so it is the frame where the geometry of the clip
     // can be read: a raster of the same box is the same picture, which is what
-    // the chord and the flattening have to preserve. The window shows 256 pixels
-    // of the plane at eight to one, so the box is the plane's middle and the
-    // scaling is the only thing that puts it there.
+    // the chord and the flattening have to preserve.
     let shown = 256.0 / 8.0;
     let crop = region::crop(
         plane.w / 2.0 - shown / 2.0,
@@ -4076,9 +3974,9 @@ fn a_deep_frame_paints_the_ink_the_band_holds() {
 /// Two things keep a book honest at a deep zoom. The source lists the box the
 /// window shows, so the cover's list is the cover (`display_box`), and the pass
 /// keeps only the primitives of the band the window reaches (see
-/// `vv_gpu::display`), so the pages beside the cover cost nothing. `vello` would
-/// otherwise flatten every page of the plane at this scale, and its fixed
-/// allocators paint nothing at all when that runs past them.
+/// `vv_gpu::display`). `vello` would otherwise flatten every page of the plane at
+/// this scale, and its fixed allocators paint nothing at all when that runs past
+/// them.
 #[test]
 #[ignore = "needs a Vulkan device"]
 fn a_zoomed_book_paints_the_page_it_shows() {
@@ -4156,8 +4054,7 @@ fn a_pdf_page_paints_its_content() {
 /// theme.
 ///
 /// The raster path clears the page to white paper and draws the content on it,
-/// so the two ends of a page are exactly the two ends of the map, and this is
-/// the paint the `Shift+T` toggle shows.
+/// so a page's two ends are exactly the two ends of the map.
 #[test]
 #[ignore = "needs a Vulkan device"]
 fn a_recolored_pdf_page_maps_its_black_and_its_paper() {
@@ -4192,7 +4089,6 @@ fn a_recolored_pdf_page_maps_its_black_and_its_paper() {
 #[ignore = "needs a Vulkan device"]
 fn a_fractional_destination_blends_the_texels() {
     let mut canvas = canvas!(4, 4);
-    // Left column black, right column white.
     let rgba = [
         0, 0, 0, 255, 255, 255, 255, 255, 0, 0, 0, 255, 255, 255, 255, 255,
     ];
@@ -4223,7 +4119,7 @@ fn a_fractional_destination_blends_the_texels() {
     );
     let offset = canvas.print();
     // The first pixel samples the black texel, because the quad starts half a
-    // pixel in. The second sits between the two texels.
+    // pixel in.
     assert_eq!(offset.at(0, 0), [0, 0, 0, 255], "still the black texel");
     let blended = offset.at(1, 0)[0];
     assert!(
@@ -4235,8 +4131,8 @@ fn a_fractional_destination_blends_the_texels() {
 /// A decode worker uploads its own frame, and the main thread only draws it.
 ///
 /// This is the funnel the port deleted: the streaming loader holds an
-/// [`vv_gpu::texture::Uploader`], so `DecodeMsg::Done` carries a
-/// texture and no pixel copy runs on the frame thread.
+/// [`vv_gpu::texture::Uploader`], so `DecodeMsg::Done` carries a texture and no
+/// pixel copy runs on the frame thread.
 #[test]
 #[ignore = "needs a Vulkan device"]
 fn a_loader_worker_uploads_its_own_frame() {
@@ -4269,7 +4165,6 @@ fn a_loader_worker_uploads_its_own_frame() {
         "a worker with a device uploads its frame"
     );
     assert_eq!(frame.dims(), (64, 64), "the page renders at its own size");
-    // The texture the worker made draws like any other.
     let texture = frame.into_texture().expect("an uploaded frame");
     canvas.begin(Color::BLACK);
     canvas.renderer.texture_pro(
@@ -4360,7 +4255,6 @@ fn a_stroke_rect_stays_inside_its_rect() {
     assert_eq!(pixels.at(11, 8), [255, 255, 255, 255], "the top band");
     assert_eq!(pixels.at(8, 20), [255, 255, 255, 255], "the bottom band");
     assert_eq!(pixels.at(20, 11), [255, 255, 255, 255], "the right band");
-    // Nothing outside, and the middle stays hollow.
     assert_eq!(pixels.at(7, 8), [0, 0, 0, 255], "outside the rect");
     assert_eq!(pixels.at(8, 24), [0, 0, 0, 255], "below the rect");
     assert_eq!(pixels.at(16, 16), [0, 0, 0, 255], "hollow middle");
@@ -4368,14 +4262,10 @@ fn a_stroke_rect_stays_inside_its_rect() {
 
 /// A selected cell wears a two-tone ring, so it reads on a page of any shade.
 ///
-/// The selection covers thumbnails of every color there is: a document's page is
-/// white, a photograph can be black, and a scanned page sits in the mid-grey
-/// between them.
-/// A ring of one color disappears on a picture of that color, and so does the
-/// complement of the picture, which maps 50% grey onto itself, so the ring
-/// carries two tones: black outside and white inside.
-/// The pages here are mid-grey, which neither tone can be confused with, and
-/// each band is 4 px, so the whole ring is 8 px.
+/// The selection covers thumbnails of every color there is, and a ring of one
+/// color disappears on a picture of that color, so the ring carries two tones:
+/// black outside and white inside. The pages here are mid-grey, which neither
+/// tone matches, and each band is 4 px.
 #[test]
 #[ignore = "needs a Vulkan device"]
 fn a_selected_cell_wears_a_two_tone_ring() {
@@ -4561,11 +4451,9 @@ fn a_document_launch_paints_its_first_spread() {
 /// Opening a document from the grid paints no stretched page.
 ///
 /// A grid cell holds page 0 and never the whole book, so the thumb of a white
-/// page measures one page of a plane that stacks every spread.
-/// The open used to stretch that picture over the whole plane, which painted the
-/// window white until the loader's spread landed.
-/// The cell picture now draws into page 0's slot, so the empty slot beside the
-/// cover keeps the background and the page lands in the slot it fills.
+/// page measures one page of a plane that stacks every spread. The cell picture
+/// draws into page 0's slot, so the empty slot beside the cover keeps the
+/// background and the page lands in the slot it fills.
 #[test]
 #[ignore = "needs a Vulkan device"]
 fn a_document_opened_from_the_grid_keeps_its_page_in_its_slot() {
@@ -4587,9 +4475,8 @@ fn a_document_opened_from_the_grid_keeps_its_page_in_its_slot() {
     }
     let paper = "1 1 1 rg\n0 0 64 64 re f\n";
     std::fs::write(dir.path().join("b.pdf"), pdf_with(3, &ink, paper)).expect("write the pdf");
-    // A directory launch lists before any decode, so it keeps the default
-    // window size and shows the grid: the document opens from a cell, which is
-    // the path that holds a page-sized picture.
+    // A directory launch lists before any decode, so it keeps the default window
+    // size and shows the grid: the document opens from a cell.
     let launch = vv_view::viewer::Launch::open(dir.path(), true).expect("the launch opens");
     assert_eq!(launch.window_size(), (1024, 768));
     let mut viewer = vv_view::viewer::Viewer::new(
@@ -4602,8 +4489,7 @@ fn a_document_opened_from_the_grid_keeps_its_page_in_its_slot() {
     );
 
     let mut host = NullHost;
-    // Let the grid decode both cells, then open the document in the second
-    // one.
+    // Let the grid decode both cells, then open the document in the second one.
     for _ in 0..60 {
         let view = canvas
             .target
@@ -4652,14 +4538,12 @@ fn a_document_opened_from_the_grid_keeps_its_page_in_its_slot() {
 /// where the next frame puts the same surface units, which is the map a window
 /// that moved under one source needs (see `display::Fallback::LastPaint`).
 /// A document that is opening holds no patch of its first spread yet, so the
-/// frame that hands the pass the new list asks it to keep that paint, and the
-/// pass stretched the one-page file over the plane of the four-page book, text
-/// and all, until the spread painted.
+/// frame that hands the pass the new list asks it to keep that paint, and it must
+/// not stretch the file before it over the plane of the new document.
 /// The view takes another picture over there, and only the view knows it, so it
 /// tells the pass to drop the paint (`ViewState::picture_gen`).
 /// The cover of the book carries four thousand paths, so its spread render
-/// outlasts the list workers a step starts and the frames that used to stretch
-/// are frames a test reaches.
+/// outlasts the list workers a step starts.
 #[test]
 #[ignore = "needs a Vulkan device"]
 fn a_step_between_two_documents_keeps_the_file_before_it_out_of_the_window() {
@@ -4742,8 +4626,7 @@ fn a_step_between_two_documents_keeps_the_file_before_it_out_of_the_window() {
 /// The pass keeps painting the encode it holds while a worker writes the next
 /// one, and `paints_held` reads the plane and never the list: two files of one
 /// page size measure one plane, so a view that dropped only the paint on screen
-/// still showed the encode of the file the reader left, sharp and in place,
-/// until the new encode landed. `SceneView::forget` drops both.
+/// showed the encode of the file the reader left. `SceneView::forget` drops both.
 #[test]
 #[ignore = "needs a Vulkan device"]
 fn a_step_between_two_files_of_one_plane_keeps_the_file_before_it_out_of_the_window() {
@@ -5051,7 +4934,6 @@ fn shift_t_recolors_the_picture_and_turns_it_back() {
     );
     let mut host = QuietHost;
 
-    // Wait out the decode, then read the plain picture.
     let mut painted = None;
     for _ in 0..240 {
         let view = canvas
@@ -5155,7 +5037,7 @@ fn a_right_drag_zooms_and_a_left_drag_pans_beside_it() {
     );
     let mut host = NullHost;
 
-    // Wait out the decode, so the fit shows the whole plane from its corner.
+    // The fit shows the whole plane from its corner once the decode lands.
     let mut painted = false;
     for _ in 0..240 {
         shot_frame(&canvas, &mut viewer, &mut host, 0.016, false);
@@ -5263,7 +5145,6 @@ fn a_left_press_an_f_hold_refused_never_starts_a_pan() {
     );
     let mut host = NullHost;
 
-    // Wait out the decode, so the fit shows the whole plane.
     let mut painted = false;
     for _ in 0..240 {
         shot_frame(&canvas, &mut viewer, &mut host, 0.016, false);
@@ -5457,7 +5338,7 @@ fn a_pushed_picture_lands_in_a_blank_viewer() {
     assert_eq!((status.grid, status.planes), (false, 1));
     assert_eq!(status.source, "mcp");
 
-    // A clear returns to the blank view, which clears to the background again.
+    // A clear returns to the blank view.
     let (reply, answers) = std::sync::mpsc::channel();
     viewer.accept(vv_view::push::Push::Clear { reply });
     let status = answers
@@ -5512,13 +5393,9 @@ fn heavy_plane(pages: usize, curves: usize) -> std::sync::Arc<[vv_source::scene:
 ///
 /// `Work` counts a primitive whole however little of it the window shows, and a
 /// band still covers every frame the window later zooms into, so the band of the
-/// whole plane answers a frame of one page with the work of all six pages: at the
-/// zoom of a page that bill is past `LINE_BUDGET`, and it stays past it for every
-/// frame after, because the band covers them and no frame encodes again. So the
-/// whole plane keeps the raster for good once the window has shown it in one
-/// frame, which is the zoom out and back in that stuck. A page band is a frame
-/// the renderer holds at that same zoom, so the band is the whole of the
-/// difference.
+/// whole plane answers a frame of one page with the work of all six pages. The
+/// band is therefore given up, and a page band is a frame the renderer holds at
+/// that same zoom.
 #[test]
 #[ignore = "needs a Vulkan device"]
 fn a_zoom_back_in_answers_the_list_again() {
@@ -5616,12 +5493,10 @@ fn a_zoom_back_in_answers_the_list_again() {
 ///
 /// `vello` abandons a frame whose flattened curves run past its `lines` buffer
 /// and paints no pixel of it, without an error and without a partial picture, so
-/// `vv_gpu::display` refuses that frame first. Where that frame starts is a
-/// measurement and not a guess, and this is the measurement: the renderer
-/// itself, with no budget in the way, tells where this page first blanks, and
-/// the pass then has to refuse that exact frame and still paint one at a
-/// sixty-fourth of its scale, where a band is worth a small share of the buffer
-/// the renderer holds.
+/// `vv_gpu::display` refuses that frame first. This is the measurement of where
+/// that frame starts: the renderer itself, with no budget in the way, tells where
+/// this page first blanks, and the pass then has to refuse that exact frame and
+/// still paint one at a sixty-fourth of its scale.
 /// The page is stroked with dashes because that is the shape the encoder cannot
 /// clip: a dash is laid along the whole length of a path, so a piece the clip
 /// left out would move every dash after it, and the pass keeps the path whole
@@ -5802,10 +5677,9 @@ fn vello_color(color: vv_core::draw::Color) -> vello::peniko::Color {
 /// its middle.
 ///
 /// The square is the one window pixel the paint of this list must put in the
-/// middle of the window. The dashes are why the list can still be refused past
-/// the budget: a dash is laid along the whole length of a path, so a piece of it
-/// the encoder leaves out would move every dash after it, and the pass keeps a
-/// dashed stroke whole (see `SceneView::clipped`).
+/// middle of the window. A dash is laid along the whole length of a path, so a
+/// piece of it the encoder leaves out would move every dash after it, and the
+/// pass keeps a dashed stroke whole (see `SceneView::clipped`).
 fn dashed_page_with_a_square(red: [u8; 4]) -> std::sync::Arc<[vv_source::scene::Primitive]> {
     use vv_core::{
         region,
@@ -6008,12 +5882,10 @@ fn a_list_encoded_elsewhere_paints_the_same_frame() {
 /// A frame whose flattening runs past `LINE_BUDGET` is one `vello` paints
 /// nothing of, and it reports nothing, so the pass refuses it (see
 /// `vv_gpu::display`). The list here strokes a page-spanning path with dashes,
-/// which is the shape the encoder cannot clip to the band, so a deep frame of it
-/// still asks for the whole path. What the refusal shows belongs to the caller:
-/// one that holds a raster of the plane asks [`Fallback::Nothing`] and paints
-/// that raster at the window's own scale, and one whose picture arrived as a list
-/// alone asks [`Fallback::LastPaint`] and gets the encode on screen, placed by the
-/// transform between the two frames: stale in sharpness and still the picture.
+/// which is the shape the encoder cannot clip to the band. A caller that holds a
+/// raster of the plane asks [`Fallback::Nothing`], and one whose picture arrived
+/// as a list alone asks [`Fallback::LastPaint`] and gets the encode on screen,
+/// stale in sharpness and still the picture.
 #[test]
 #[ignore = "needs a Vulkan device"]
 fn a_refused_frame_keeps_the_paint_it_has() {
@@ -6114,13 +5986,10 @@ fn a_refused_frame_keeps_the_paint_it_has() {
 /// A book opened from the grid never shows one page in the middle of the window.
 ///
 /// A cell of a document holds page 0 and never the spread the image view shows,
-/// so the decode a cell waits for can never answer that view. Waiting for it
-/// anyway framed that page on its own — the cell's fit, in the middle of the
-/// window — and a frame later moved it into its slot of the spread, which is the
-/// jump a grid open used to show.
+/// so the decode a cell waits for can never answer that view. The view therefore
+/// frames the book by its own spread, and never that page on its own.
 /// This window is 1200 by 800 and the cover sits in the right slot, so the two
-/// framings are told apart by which side of the window holds the cover's red:
-/// centered, the left probe is red; in its slot, only the right one is.
+/// framings are told apart by which side of the window holds the cover's red.
 #[test]
 #[ignore = "needs a Vulkan device"]
 fn a_book_opened_from_the_grid_is_framed_before_its_page_lands() {
@@ -6192,11 +6061,10 @@ fn shot_frame_read(
 /// the window background.
 ///
 /// The paint on screen belongs to the spread before the step, so the frame that
-/// waits for the new encode would composite it a whole window up, where the
-/// window shows none of it; the view drops that paint, and the coarse plane it
-/// keeps behind the list is the picture those frames show.
-/// The window is shaped like a spread, so a step moves exactly one window and
-/// the paint that is merely placed lands entirely outside the frame.
+/// waits for the new encode must not composite it a whole window up, where the
+/// window shows none of it.
+/// The window is shaped like a spread, so a step moves exactly one window and the
+/// paint that is merely placed lands entirely outside the frame.
 #[test]
 #[ignore = "needs a Vulkan device"]
 fn a_page_step_never_paints_the_window_background() {
@@ -6228,7 +6096,6 @@ fn a_page_step_never_paints_the_window_background() {
         canvas.size,
     );
     let mut host = NullHost;
-    // The cover lands, and then the spread the reader is looking at.
     let mut cover = false;
     for _ in 0..240 {
         let pixels = shot_frame_read(&canvas, &mut viewer, &mut host);
@@ -6278,7 +6145,7 @@ fn a_page_step_never_paints_the_window_background() {
 /// The pass encodes the bands of the spreads beside the window while the view
 /// holds still (see `vv_view::view::ViewState::spread_aims` and
 /// `vv_gpu::display::Request`), so the glide walks out of one encoded band and
-/// into the other without ever asking for a walk it has to wait on.
+/// into the other.
 /// The page is bars of black on paper, which is the shape that tells the two
 /// apart: the whole-plane picture is rendered at the window's long side over a
 /// plane fifteen spreads tall, so its bars arrive as grey, while the list draws

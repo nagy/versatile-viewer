@@ -1,17 +1,13 @@
 //! Gimmick: a blurred copy of the viewed image as the image-view background.
 //!
 //! The gimmick is off unless `VV_BLUR_BG=1` is set.
-//! The background is a tiny blurred copy of the image.
-//! Its long side is 128 pixels by default.
-//! The code uploads this copy as a texture.
-//! The GPU upscales the texture with bilinear filtering.
-//! The upscale itself is the blur.
-//! The CPU cost is one downscale and blur pass on a worker thread.
-//! The background is drawn scaled to cover the whole window.
-//! It fits on the narrower side and the code crops the overflow.
-//! It sits behind the sharp image and is dimmed, so the image stands out.
-//! `VV_BG_DIM` sets the background brightness as a 0..=1 multiplier.
-//! The default is 0.6.
+//! The background is a tiny blurred copy of the image, 128 pixels on its long
+//! side by default (`VV_BLUR_PX`), uploaded as a texture that the GPU upscales
+//! with bilinear filtering: the upscale itself is the blur, and the CPU cost is
+//! one downscale and blur pass on a worker thread.
+//! The background is drawn scaled to cover the whole window, behind the sharp
+//! image and dimmed, and `VV_BG_DIM` sets its brightness as a 0..=1 multiplier
+//! (0.6 by default).
 
 use std::time::Instant;
 
@@ -25,9 +21,7 @@ use crate::{
 };
 
 /// Long side of the blurred background texture.
-/// The GPU upscales from this size.
-/// `VV_BLUR_PX` configures it.
-/// Fewer pixels give a blurrier result.
+/// `VV_BLUR_PX` configures it, and fewer pixels give a blurrier result.
 const DEFAULT_LONG_SIDE: LongSide = LongSide::new(128);
 /// Gaussian sigma applied to the tiny image, in its own pixels.
 const BLUR_SIGMA: f32 = 8.0;
@@ -41,13 +35,9 @@ const FADE_SECS: f64 = 0.4;
 ///
 /// `None` means the gimmick is off, so a caller carries one `Option` instead of
 /// a flag beside a size that means nothing while the flag is false.
-/// The decode workers read the long side, and the GPU side reads the
-/// brightness.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Config {
-    /// The long side of the tiny blurred copy.
     long_side: LongSide,
-    /// The brightness the background keeps, as a 0..=1 multiplier.
     dim: f32,
 }
 
@@ -58,7 +48,6 @@ impl Config {
     /// re-parses it.
     #[must_use]
     pub fn from_env_if_enabled() -> Option<Self> {
-        // A strict opt-in: exactly `VV_BLUR_BG=1`.
         std::env::var_os("VV_BLUR_BG")
             .is_some_and(|v| v == "1")
             .then(|| Self {
@@ -88,7 +77,6 @@ impl Config {
 
 /// Long side of the background texture, from `VV_BLUR_PX`.
 /// The value is clamped to 8..=1024.
-/// The default 128 is already far below any window size.
 fn parse_px(raw: Option<&str>) -> LongSide {
     LongSide::new(
         raw.and_then(|s| s.trim().parse::<u32>().ok())
@@ -106,10 +94,6 @@ fn parse_dim(s: Option<&str>) -> f32 {
 }
 
 /// Compute the tiny blurred copy of an RGBA8 image.
-///
-/// `long_side` is the long side of the texture (`VV_BLUR_PX`, default 128).
-/// The code downscales with the SIMD resampler, then blurs on the tiny image.
-/// The result holds a few KB.
 ///
 /// # Panics
 ///
@@ -143,8 +127,6 @@ fn parse_dim(s: Option<&str>) -> f32 {
 /// ```
 #[must_use]
 pub fn small_blur(image: &DecodedImage, long_side: LongSide) -> DecodedImage {
-    // The SIMD resample reads the borrowed buffer, so the code never clones
-    // the input.
     let small = downscale_rgba_ref(image.as_rgba(), image.width(), image.height(), long_side);
     let (width, height) = (small.width(), small.height());
     let pixels: image::ImageBuffer<image::Rgba<u8>, Vec<u8>> =
@@ -154,20 +136,17 @@ pub fn small_blur(image: &DecodedImage, long_side: LongSide) -> DecodedImage {
     DecodedImage::from_exact(width, height, blurred.into_raw())
 }
 
-/// GPU side of the gimmick.
-/// It holds the blurred background texture for the image view.
+/// GPU side of the gimmick: the blurred background texture for the image view.
 #[derive(Debug)]
 pub struct BlurBg {
     dim: f32,
-    /// The current background texture.
     tex: Option<Texture>,
-    /// Source tag of the current texture (grid entry id).
-    /// None means unknown, for example a single-file launch.
+    /// Source tag of the current texture (grid entry id), `None` when unknown
+    /// (a single-file launch).
     /// The code uses the tag to skip redundant transitions.
     current: Option<u64>,
     /// The previous texture, kept while a crossfade to `tex` runs.
     old: Option<Texture>,
-    /// The start time of the running crossfade.
     fade_start: Option<Instant>,
 }
 
@@ -186,10 +165,6 @@ impl BlurBg {
     }
 
     /// Upload a tiny blurred copy as the background texture.
-    ///
-    /// The copy measures `VV_BLUR_PX` on its long side (128 by default), so a
-    /// fresh upload costs a few kilobytes and the previous texture simply
-    /// drops.
     fn upload(&mut self, uploader: &Uploader, data: &DecodedImage) {
         match uploader.image(data) {
             // The linear filter is the default of an upload, and the GPU
@@ -202,13 +177,8 @@ impl BlurBg {
         }
     }
 
-    /// Replace the background texture from a tiny blurred copy.
-    /// The copy measures `VV_BLUR_PX` on its long side, so a fresh upload costs
-    /// a few kilobytes and no in-place update is worth the extra handle.
-    /// This path has no fade (same image: streaming previews).
-    /// The code cuts a running crossfade short.
-    /// Errors are non-fatal: the background just stays transparent, and the
-    /// window background shows through.
+    /// Replace the background texture from a tiny blurred copy, with no fade
+    /// (the same image: streaming previews), and cut a running crossfade short.
     pub fn attach(&mut self, uploader: &Uploader, data: &DecodedImage, tag: Option<u64>) {
         self.upload(uploader, data);
         if tag.is_some() {
@@ -218,15 +188,12 @@ impl BlurBg {
 
     /// Swap the background to `data` with a slow crossfade.
     /// The function does nothing while `tag` already matches.
-    /// The grid calls this function every frame for the selected entry.
-    /// Without an existing background, the new texture fades in from the
-    /// window background.
     pub fn transition(&mut self, uploader: &Uploader, data: &DecodedImage, tag: u64) {
         if self.current == Some(tag) {
             return;
         }
-        // First background ever (empty window at startup): show it
-        // at once, with no fade-in from the window background.
+        // First background ever (empty window at startup): show it at once,
+        // with no fade-in from the window background.
         let first = self.tex.is_none();
         match uploader.image(data) {
             Ok(t) => {
@@ -234,9 +201,7 @@ impl BlurBg {
                     self.old = None;
                     self.fade_start = None;
                 } else {
-                    // The current texture becomes the fade-out layer.
-                    // The code drops the older fade-out layer (max two
-                    // alive).
+                    // At most two textures stay alive.
                     self.old = self.tex.take();
                     self.fade_start = Some(Instant::now());
                 }
@@ -248,10 +213,8 @@ impl BlurBg {
     }
 
     /// Draw the background (if any) scaled to cover the window.
-    /// During a crossfade the old texture shows at full opacity underneath.
-    /// The new texture fades in on top.
-    /// Call this function every frame so the fades complete and the code
-    /// frees the old texture.
+    /// During a crossfade the old texture shows at full opacity underneath and
+    /// the new one fades in on top.
     pub fn draw(&mut self, r: &mut Renderer, win_w: WinW, win_h: WinH) {
         let progress = self
             .fade_start
@@ -289,9 +252,8 @@ impl BlurBg {
     }
 }
 
-/// Dest rect for a texture of w x h scaled to cover the window.
-/// The texture fits on the narrower side and stays centered.
-/// The other axis overflows and the code crops it.
+/// Dest rect for a texture of w x h scaled to cover the window: it fits on the
+/// narrower side, stays centered, and the other axis overflows.
 const fn cover_rect(w: u32, h: u32, win_w: WinW, win_h: WinH) -> Rect {
     let (fw, fh) = (w as f32, h as f32);
     let (win_w, win_h) = (win_w.raw(), win_h.raw());
@@ -319,17 +281,15 @@ mod tests {
         let img = |w: u32, h: u32, v: u8| {
             DecodedImage::from_exact(ImgW::new(w), ImgH::new(h), vec![v; (w * h * 4) as usize])
         };
-        // Long side 64 (VV_BLUR_PX): 800x200 in -> 64x16 out, RGBA8 matches.
+        // Long side 64: 800x200 in, 64x16 out.
         let out = small_blur(&img(800, 200, 128), LongSide::new(64));
         assert_eq!((out.width(), out.height()), (ImgW::new(64), ImgH::new(16)));
         assert_eq!(out.as_rgba().len(), (64 * 16 * 4) as usize);
-        // Portrait input keeps the aspect the other way around.
         let out = small_blur(&img(100, 400, 0), LongSide::new(64));
         assert_eq!((out.width(), out.height()), (ImgW::new(16), ImgH::new(64)));
-        // The code honors the configurable long side (VV_BLUR_PX).
         let out = small_blur(&img(800, 200, 0), LongSide::new(256));
         assert_eq!((out.width(), out.height()), (ImgW::new(256), ImgH::new(64)));
-        // Degenerate 1xN input still yields at least 1px on each side.
+        // A 1xN input still yields at least 1px on each side.
         let out = small_blur(&img(1, 9, 0), LongSide::new(64));
         assert!(out.width().raw() >= 1 && out.height().raw() >= 1);
         assert_eq!(
@@ -340,12 +300,10 @@ mod tests {
 
     #[test]
     fn cover_rect_fits_narrower_side() {
-        // 2:1 texture in an 800x600 window: height limits -> 1200x600,
-        // centered (x overflows equally to both sides).
+        // 2:1 texture in an 800x600 window: height limits, centered.
         let r = cover_rect(64, 32, WinW::new(800.0), WinH::new(600.0));
         assert_eq!((r.width(), r.height()), (1200.0, 600.0));
         assert_eq!((r.min_x(), r.min_y()), (-200.0, 0.0));
-        // Tall texture: width limits instead.
         let r = cover_rect(32, 64, WinW::new(800.0), WinH::new(600.0));
         assert_eq!((r.width(), r.height()), (800.0, 1600.0));
         assert_eq!((r.min_x(), r.min_y()), (0.0, -500.0));
@@ -353,7 +311,6 @@ mod tests {
 
     #[test]
     fn blur_px_defaults_and_clamps() {
-        // No var set: the 128px default.
         assert_eq!(parse_px(None), LongSide::new(128));
         assert_eq!(parse_px(Some("128")), LongSide::new(128));
         assert_eq!(parse_px(Some(" 32 ")), LongSide::new(32));

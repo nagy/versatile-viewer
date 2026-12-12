@@ -71,9 +71,9 @@ impl Unsupported {
 /// The primitives of `tree`, in paint order, placed through `space`.
 ///
 /// `space` maps the document's declared units onto the plane the surface
-/// reports, which is a base raster of at least [`super::svg`]'s shortest side:
-/// a 16-unit icon draws in a 1024-pixel plane, so every leaf takes the factor
-/// the same way [`crate::svg::Vector::render_region`] does.
+/// reports, a base raster of at least [`super::svg`]'s shortest side: a 16-unit
+/// icon draws in a 1024-pixel plane, and every leaf takes the factor the way
+/// [`crate::svg::Vector::render_region`] does.
 ///
 /// # Errors
 ///
@@ -90,7 +90,6 @@ pub(crate) fn primitives(
     Ok(out)
 }
 
-/// Append the primitives of one node.
 fn node_of(node: &Node, space: kurbo::Affine, out: &mut Vec<Primitive>) -> Result<(), Unsupported> {
     match node {
         Node::Group(group) => group_of(group, space, out),
@@ -102,7 +101,6 @@ fn node_of(node: &Node, space: kurbo::Affine, out: &mut Vec<Primitive>) -> Resul
     }
 }
 
-/// Append the primitives of a group, its clip and its layer included.
 fn group_of(
     group: &usvg::Group,
     space: kurbo::Affine,
@@ -160,7 +158,6 @@ fn group_of(
     Ok(())
 }
 
-/// Append the primitive of one path, when it draws anything.
 fn path_of(
     path: &usvg::Path,
     space: kurbo::Affine,
@@ -197,7 +194,6 @@ fn path_of(
     Ok(())
 }
 
-/// Append the primitive of one embedded image, when its bytes decode.
 fn image_of(
     image: &usvg::Image,
     space: kurbo::Affine,
@@ -237,7 +233,6 @@ fn image_of(
         return Ok(());
     }
     let pixels = DecodedImage::from_exact(ImgW::new(px_w), ImgH::new(px_h), rgba.into_raw());
-    // The image's own box is `size`, so the pixels scale onto it.
     let size = image.size();
     let scale = kurbo::Affine::scale_non_uniform(
         f64::from(size.width()) / f64::from(px_w),
@@ -281,9 +276,8 @@ fn stroke_of(stroke: &usvg::Stroke, transform: kurbo::Affine) -> Result<Stroke, 
 
 /// The paint of a shape, in surface units.
 ///
-/// `transform` maps the shape's own space onto the plane, so it places a ramp's
-/// axis as well: the renderer draws a ramp whose geometry it reads in surface
-/// units.
+/// `transform` places a ramp's axis too: the renderer reads ramp geometry in
+/// surface units.
 fn paint(
     paint: &usvg::Paint,
     opacity: usvg::Opacity,
@@ -324,7 +318,6 @@ fn paint(
     }
 }
 
-/// The stops of a ramp, each color at `alpha`.
 fn stops(stops: &[usvg::Stop], alpha: f32) -> Arc<[Stop]> {
     stops
         .iter()
@@ -341,7 +334,6 @@ fn stops(stops: &[usvg::Stop], alpha: f32) -> Arc<[Stop]> {
         .collect()
 }
 
-/// What a ramp does past its last stop.
 const fn spread(spread: usvg::SpreadMethod) -> Spread {
     match spread {
         usvg::SpreadMethod::Pad => Spread::Pad,
@@ -350,13 +342,11 @@ const fn spread(spread: usvg::SpreadMethod) -> Spread {
     }
 }
 
-/// `color` at `factor` of its alpha.
 fn dimmed(color: Color, factor: f32) -> Color {
     let alpha = (f32::from(color.a) * factor).round().clamp(0.0, 255.0) as u8;
     Color::new(color.r, color.g, color.b, alpha)
 }
 
-/// A `usvg` transform as `kurbo`'s.
 fn affine(transform: Transform) -> kurbo::Affine {
     kurbo::Affine::new([
         f64::from(transform.sx),
@@ -368,13 +358,11 @@ fn affine(transform: Transform) -> kurbo::Affine {
     ])
 }
 
-/// `space` applied to one point.
 fn apply(space: kurbo::Affine, x: f32, y: f32) -> (f64, f64) {
     let point = space * kurbo::Point::new(f64::from(x), f64::from(y));
     (point.x, point.y)
 }
 
-/// A `tiny-skia` path as `kurbo`'s.
 fn bez_path(path: &SkPath) -> kurbo::BezPath {
     let mut out = kurbo::BezPath::new();
     for segment in path.segments() {
@@ -389,12 +377,10 @@ fn bez_path(path: &SkPath) -> kurbo::BezPath {
     out
 }
 
-/// One `tiny-skia` point as `kurbo`'s.
 fn point(point: usvg::tiny_skia_path::Point) -> kurbo::Point {
     kurbo::Point::new(f64::from(point.x), f64::from(point.y))
 }
 
-/// The fill rule a shape uses when the caller has one already.
 const fn vello_fill_rule(rule: usvg::FillRule) -> FillRule {
     match rule {
         usvg::FillRule::NonZero => FillRule::NonZero,
@@ -406,7 +392,6 @@ const fn vello_fill_rule(rule: usvg::FillRule) -> FillRule {
 mod tests {
     use super::*;
 
-    /// The primitives of `document`, or the feature that stops them.
     fn walk(document: &str) -> Result<Vec<Primitive>, Unsupported> {
         let vector = crate::svg::from_str(document).expect("the document parses");
         primitives(vector.tree(), kurbo::Affine::IDENTITY)
@@ -446,11 +431,6 @@ mod tests {
     }
 
     /// A squashed `gradientTransform` keeps its circles and takes the squash.
-    ///
-    /// A radial gradient states one circle and a transform, and the transform may
-    /// squeeze it into an ellipse. A ramp of this list draws every ellipse it
-    /// names, so the circle stays the gradient's own and the squeeze rides in the
-    /// ramp's space instead of being averaged into a round ramp nobody drew.
     #[test]
     fn a_squashed_radial_gradient_keeps_its_circles() {
         let list = walk(
@@ -519,8 +499,7 @@ mod tests {
         else {
             panic!("a linear ramp: {fill:?}");
         };
-        // `objectBoundingBox` units resolve against the rect, so the axis spans
-        // the shape.
+        // `objectBoundingBox` units resolve against the rect.
         assert!((from.0 - 0.0).abs() < 1e-3, "{from:?}");
         assert!((to.0 - 10.0).abs() < 1e-3, "{to:?}");
         assert_eq!(stops.len(), 2);
@@ -556,8 +535,8 @@ mod tests {
 
     /// A `data:` URI of `bytes`, percent-encoded.
     ///
-    /// A picture reaches the parser through a data URI, and percent-encoding
-    /// keeps the bytes readable in this file instead of a base64 blob.
+    /// Percent-encoding keeps the bytes readable in this file instead of a
+    /// base64 blob.
     fn data_uri(mime: &str, bytes: &[u8]) -> String {
         use std::fmt::Write as _;
         let mut uri = format!("data:{mime},");
@@ -600,7 +579,6 @@ mod tests {
             .expect("a webp");
     }
 
-    /// A document that holds one picture of `mime` in a box of 10 by 10.
     fn with_picture(mime: &str, bytes: &[u8]) -> String {
         format!(
             r#"<svg xmlns="http://www.w3.org/2000/svg" width="10" height="10">
@@ -610,7 +588,6 @@ mod tests {
         )
     }
 
-    /// The picture of a one-leaf list, and the box it fills.
     fn only_picture(list: &[Primitive]) -> (&DecodedImage, kurbo::Affine) {
         assert_eq!(list.len(), 1, "one picture: {list:?}");
         let Primitive::Image { pixels, transform } = &list[0] else {
@@ -619,15 +596,13 @@ mod tests {
         (pixels, *transform)
     }
 
-    /// A GIF is a picture like a PNG, both to the decoder and to the list.
     #[test]
     fn an_embedded_gif_becomes_a_picture() {
         let list = walk(&with_picture("image/gif", &picture(gif))).expect("a picture lists");
         let (pixels, transform) = only_picture(&list);
         assert_eq!((pixels.width().raw(), pixels.height().raw()), (2, 2));
         assert_eq!(&pixels.as_rgba()[..4], [255, 0, 0, 255]);
-        // The box is 10 by 10 declared units and the picture is 2 by 2 pixels,
-        // so the pixels scale onto it.
+        // The box is 10 by 10 declared units against a picture of 2 by 2 pixels.
         let corner = transform * kurbo::Point::new(2.0, 2.0);
         assert!(
             (corner.x - 10.0).abs() < 1e-3 && (corner.y - 10.0).abs() < 1e-3,
@@ -635,7 +610,6 @@ mod tests {
         );
     }
 
-    /// And so is a WebP, in both of its encodings.
     #[test]
     fn an_embedded_webp_becomes_a_picture() {
         let list = walk(&with_picture("image/webp", &picture(webp))).expect("a picture lists");
@@ -643,7 +617,6 @@ mod tests {
         assert_eq!(&pixels.as_rgba()[..4], [255, 0, 0, 255]);
     }
 
-    /// A nested document is a tree, so it walks into the box its `<image>` names.
     #[test]
     fn a_nested_document_walks_into_its_box() {
         let inner = r##"<svg xmlns="http://www.w3.org/2000/svg" width="10" height="10">
@@ -664,8 +637,8 @@ mod tests {
             panic!("the nested rect: {list:?}");
         };
         assert_eq!(*fill, Some(Paint::Solid(Color::new(0, 0, 255, 255))));
-        // The nested viewport fills the box, so its own corners land on the
-        // box's corners in the units of the document that holds it.
+        // The nested viewport fills the box, so its corners land on the box's
+        // corners in the holding document's units.
         let corner = |x: f64, y: f64| *transform * kurbo::Point::new(x, y);
         let (near, far) = (corner(0.0, 0.0), corner(10.0, 10.0));
         assert!(
@@ -678,8 +651,6 @@ mod tests {
         );
     }
 
-    /// A feature the list cannot express keeps the whole document a raster, even
-    /// when it sits one document down.
     #[test]
     fn a_nested_document_with_a_filter_answers_unsupported() {
         let inner = r##"<svg xmlns="http://www.w3.org/2000/svg" width="10" height="10">

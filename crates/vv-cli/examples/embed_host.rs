@@ -1,7 +1,6 @@
-// The example spells out the X11 calls a host makes, and a protocol value
-// (a window id, a size) is a `u32`/`u16` on the wire. The casts between those
-// and the local names are the point of the file, so the pedantic cast lints are
-// noise here, exactly as they are in `main.rs`.
+// The example spells out the X11 calls a host makes, and a protocol value (a
+// window id, a size) is a `u32`/`u16` on the wire, so the pedantic cast lints are
+// noise here.
 #![allow(
     clippy::cast_possible_truncation,
     clippy::cast_possible_wrap,
@@ -29,8 +28,7 @@
 //!
 //! The top bar of the frame is the part a click reaches: the pane's own window
 //! covers the container, so a click there goes to the pane and never to the
-//! host. Click the bar to toggle focus between the pane and the frame, and read
-//! `xwininfo -tree` to see the three levels.
+//! host. Click the bar to toggle focus between the pane and the frame.
 
 use std::{
     path::{Path, PathBuf},
@@ -57,15 +55,14 @@ const FRAME_SIZE: (u16, u16) = (900, 700);
 /// The bar at the top of the frame that a click can reach, in pixels.
 const BAR_HEIGHT: u16 = 40;
 
-/// The gap a click loop sleeps for, so it reaps the child and reads the X
+/// The gap the click loop sleeps for, so it reaps the child and reads the X
 /// connection without burning a core.
 const LOOP_PAUSE: Duration = Duration::from_millis(16);
 
 /// The command line of the example host.
 #[derive(Debug)]
 struct Args {
-    /// The pane size that `--child-size` asks for, which becomes a frame
-    /// resize.
+    /// The pane size that `--child-size` asks for, which becomes a frame resize.
     child_size: Option<(u16, u16)>,
     /// The `vv` binary, when `--vv` names one.
     vv: Option<PathBuf>,
@@ -95,8 +92,7 @@ fn main() -> Result<()> {
         container,
         &ConfigureWindowAux::new().y(i32::from(BAR_HEIGHT)),
     )?;
-    // The pane id goes to the child process, so the container has to exist
-    // before the spawn.
+    // The pane id goes to the child process, so the container exists before it.
     conn.map_window(frame)?;
     conn.map_window(container)?;
     // A close request arrives as a client message, so the frame names the
@@ -111,8 +107,8 @@ fn main() -> Result<()> {
         &atoms.wm_delete.to_ne_bytes(),
     )?;
     // `--child-size` scripts a resize without a mouse, and it goes through the
-    // frame: the container follows the frame through the same `ConfigureNotify`
-    // path a user drag takes, so the pane follows it in turn.
+    // frame: the container follows through the same `ConfigureNotify` path a
+    // user drag takes.
     if let Some((width, height)) = args.child_size {
         conn.configure_window(
             frame,
@@ -150,7 +146,6 @@ fn main() -> Result<()> {
 
 /// The atoms the host sets and reads.
 struct Atoms {
-    /// The property that names the protocols a window speaks.
     wm_protocols: u32,
     /// The close request a window manager sends instead of destroying a
     /// window.
@@ -250,7 +245,7 @@ fn vv_binary() -> Result<PathBuf> {
 /// Read one X event, and answer whether the host must stop.
 ///
 /// A `ConfigureNotify` of the frame resizes the container, which is the whole
-/// size duty: the pane follows the container by itself.
+/// size duty.
 fn handle_event(
     conn: &RustConnection,
     event: &x11rb::protocol::Event,
@@ -315,8 +310,7 @@ const ESCAPE_KEYCODE: u8 = 9;
 /// The pane's own window, which is the child of the container that `vv`
 /// created.
 ///
-/// A host never learns that id: `vv` creates it, and the host finds it the way
-/// this function does.
+/// A host never learns that id: `vv` creates it, so the host queries the tree.
 fn pane_window(conn: &RustConnection, container: Window) -> Result<Option<Window>> {
     let tree = conn.query_tree(container)?.reply()?;
     Ok(tree.children.first().copied())

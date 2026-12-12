@@ -7,9 +7,6 @@
 //! tests of that crate: keep the two copies in step.
 
 /// A minimal single-page PDF (8.5x11 in letter, one text object).
-///
-/// A converted answer of a document is a PDF, so a test of that path needs
-/// bytes the parser accepts.
 pub(crate) const MINIMAL_PDF: &[u8] = b"%PDF-1.4
 1 0 obj<</Type/Catalog/Pages 2 0 R>>endobj
 2 0 obj<</Type/Pages/Kids[3 0 R]/Count 1>>endobj

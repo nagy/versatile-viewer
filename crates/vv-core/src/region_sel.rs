@@ -1,23 +1,21 @@
 //! The image-view region selection, the `v` hold.
 //!
-//! A press of `v` anchors a rect in the units of [`crate::region`], the
-//! pointer drags the opposite corner, and the release keeps the rect.
-//! A press inside the kept rect carries it instead, so the same key spans a
-//! region and moves one.
-//! The pointer stays free, so the drag reads the real cursor and the region
-//! stops at the window edge.
-//! A press and release without travel commits nothing: outside the rect it
-//! clears it, the way an empty `v` click does in Vim, and inside it keeps the
-//! rect as it was. ESC drops the rect too.
+//! A press of `v` anchors a rect in the units of [`crate::region`], the pointer
+//! drags the opposite corner, and the release keeps the rect. A press inside the
+//! kept rect carries it instead, so the same key spans a region and moves one.
+//! The pointer stays free, so the drag reads the real cursor and the region stops
+//! at the window edge. A press and release without travel commits nothing:
+//! outside the rect it clears it, the way an empty `v` click does in Vim, and
+//! inside it keeps the rect as it was. ESC drops the rect too.
 //!
-//! The rect lives in source units, so a pan, a zoom and a turn all keep it on
-//! the picture: a [`crate::region::Frame`] maps its corners to the window,
-//! exactly like the draw maps the picture, and the same frame maps the free
-//! cursor back, so the rect can never disagree with the pointer.
+//! The rect lives in source units, so a pan, a zoom and a turn all keep it on the
+//! picture: a [`crate::region::Frame`] maps its corners to the window, exactly
+//! like the draw maps the picture, and the same frame maps the free cursor back,
+//! so the rect can never disagree with the pointer.
 //!
-//! [`around`] answers the four quads of the picture outside the rect, so the
-//! view darkens the rest of the picture with one veil, and [`corners`] draws
-//! the bright border of the rect itself.
+//! [`around`] answers the four quads of the picture outside the rect, so the view
+//! darkens the rest of the picture with one veil, and [`corners`] draws the
+//! bright border of the rect itself.
 
 use crate::{
     TAP_SLACK,
@@ -66,7 +64,6 @@ impl Drag {
         }
     }
 
-    /// Start a move of `from`, grabbed at `anchor`.
     #[must_use]
     pub const fn moving(anchor: SurfacePoint, grab: WindowPoint, from: Crop) -> Self {
         Self {
@@ -79,12 +76,11 @@ impl Drag {
     /// The rect the drag answers now, clamped to the plane.
     ///
     /// `corner` is the free pointer in source units, from
-    /// [`crate::region::Frame::to_image`], so it shares the units of `anchor`
-    /// and of `img`.
-    /// A square span takes its side from the longer travel axis.
-    /// The side then shrinks to the room the plane leaves past the anchor, so
-    /// the region never leaves the picture and never stops being square.
-    /// A move keeps the size of the grabbed rect and stops at the picture edge.
+    /// [`crate::region::Frame::to_image`], so it shares the units of `anchor` and
+    /// of `img`. A square span takes its side from the longer travel axis and
+    /// then shrinks it to the room the plane leaves past the anchor, so the
+    /// region never leaves the picture and never stops being square. A move
+    /// keeps the size of the grabbed rect and stops at the picture edge.
     #[must_use]
     pub fn rect(&self, corner: SurfacePoint, img: SurfaceSize) -> Crop {
         let anchor = clamp(self.anchor, img);
@@ -117,8 +113,7 @@ impl Drag {
 /// Start the drag that a `v` press begins.
 ///
 /// A press inside `kept` carries that rect, and a press outside spans a fresh
-/// one.
-/// Shift only shapes a span: a move keeps the sides the rect already has, so
+/// one. Shift only shapes a span: a move keeps the sides the rect already has, so
 /// the Shift state changes nothing inside the region.
 #[must_use]
 pub fn press(
@@ -157,16 +152,13 @@ pub fn corners(rect: Crop) -> [SurfacePoint; 4] {
 
 /// The four quads of `outer` that lie outside `inner`, clockwise.
 ///
-/// Both rects keep the axes of the plane, so every quad is a trapezoid: the
-/// band of `outer` past one side of `inner`.
-/// Each quad comes out as `[top-left, top-right, bottom-right, bottom-left]`
-/// of the band, which is the perimeter order `draw::Quad` takes, and the
-/// pipeline culls nothing (see `draw_selection` in `main.rs`).
-/// An empty `inner` leaves the bands with the area of the whole `outer`, and a
-/// side that `inner` touches leaves its band with no area, so one function
-/// covers every veil.
-/// `inner` clamps into `outer`, so a drag that ran past the picture still
-/// answers bands that stay on it.
+/// Every quad is a trapezoid, the band of `outer` past one side of `inner`, and
+/// it comes out as `[top-left, top-right, bottom-right, bottom-left]` of the
+/// band, which is the perimeter order `draw::Quad` takes; the pipeline culls
+/// nothing (see `draw_selection` in `main.rs`). An empty `inner` leaves the bands
+/// with the area of the whole `outer`, and a side that `inner` touches leaves its
+/// band with no area, so one function covers every veil. `inner` clamps into
+/// `outer`, so a drag that ran past the picture still answers bands on it.
 #[must_use]
 pub fn around(outer: Crop, inner: Crop) -> [[SurfacePoint; 4]; 4] {
     let o = corners(outer);
@@ -179,7 +171,6 @@ pub fn around(outer: Crop, inner: Crop) -> [[SurfacePoint; 4]; 4] {
     ]
 }
 
-/// The rect that two opposite corners span, in any drag direction.
 fn span(a: SurfacePoint, b: SurfacePoint) -> Crop {
     region::crop(
         a.x.min(b.x),
@@ -189,8 +180,8 @@ fn span(a: SurfacePoint, b: SurfacePoint) -> Crop {
     )
 }
 
-/// The square that two opposite corners span, shrunk to the room the plane
-/// leaves past the anchor.
+/// The square that two opposite corners span, shrunk to the room the plane leaves
+/// past the anchor.
 fn square(anchor: SurfacePoint, corner: SurfacePoint, img: SurfaceSize) -> Crop {
     let dx = corner.x - anchor.x;
     let dy = corner.y - anchor.y;
@@ -215,8 +206,8 @@ fn square(anchor: SurfacePoint, corner: SurfacePoint, img: SurfaceSize) -> Crop 
 
 /// Move a rect by `delta` and hold it inside the plane.
 ///
-/// The rect keeps its size, so a move that reaches an edge stops there and
-/// never shrinks.
+/// The rect keeps its size, so a move that reaches an edge stops there and never
+/// shrinks.
 fn shift(rect: Crop, delta: SurfaceVector, img: SurfaceSize) -> Crop {
     region::crop(
         (rect.min_x() + delta.x).clamp(0.0, (img.width - rect.width()).max(0.0)),
@@ -255,12 +246,10 @@ fn quad_area(quad: &[SurfacePoint; 4]) -> f32 {
 mod tests {
     use super::*;
 
-    /// A surface point, in the units of the plane.
     fn point(x: f32, y: f32) -> SurfacePoint {
         SurfacePoint::new(x, y)
     }
 
-    /// A window point, in the units of the pointer.
     fn cursor(x: f32, y: f32) -> WindowPoint {
         WindowPoint::new(x, y)
     }
@@ -279,7 +268,6 @@ mod tests {
         let out = drag(a).rect(point(500.0, 400.0), plane());
         assert_eq!((out.min_x(), out.min_y()), (200.0, 100.0));
         assert_eq!((out.width(), out.height()), (300.0, 300.0));
-        // A drag that runs up and to the left reads the same way.
         let back = drag(a).rect(point(50.0, 20.0), plane());
         assert_eq!((back.min_x(), back.min_y()), (50.0, 20.0));
         assert_eq!((back.width(), back.height()), (150.0, 80.0));
@@ -291,7 +279,6 @@ mod tests {
         let r = drag(a).rect(point(5000.0, -80.0), plane());
         assert_eq!((r.min_x(), r.min_y()), (200.0, 0.0));
         assert_eq!((r.width(), r.height()), (800.0, 100.0));
-        // An anchor that a resize pushed past the plane clamps too.
         let past = Drag::new(point(2000.0, 900.0), WindowPoint::zero(), false);
         let r = past.rect(point(2000.0, 900.0), plane());
         assert!(r.is_empty());
@@ -304,10 +291,8 @@ mod tests {
         let square = Drag::new(a, WindowPoint::zero(), true);
         let r = square.rect(point(500.0, 200.0), plane());
         assert_eq!((r.width(), r.height()), (300.0, 300.0));
-        // The taller travel wins the same way.
         let r = square.rect(point(260.0, 400.0), plane());
         assert_eq!((r.width(), r.height()), (300.0, 300.0));
-        // A corner past the plane still lands inside it.
         let r = square.rect(point(900.0, 400.0), plane());
         assert_eq!((r.min_x(), r.min_y()), (200.0, 100.0));
         assert_eq!((r.width(), r.height()), (400.0, 400.0));
@@ -315,13 +300,10 @@ mod tests {
 
     #[test]
     fn a_square_drag_shrinks_to_the_room_past_the_anchor() {
-        // The anchor sits 10 px from the right edge, so a square that grows
-        // rightward cannot pass it.
         let square = Drag::new(point(990.0, 10.0), WindowPoint::zero(), true);
         let r = square.rect(point(1500.0, 400.0), plane());
         assert_eq!((r.width(), r.height()), (10.0, 10.0));
         assert_eq!((r.min_x(), r.min_y()), (990.0, 10.0));
-        // The same anchor growing leftward keeps the room the left side has.
         let r = square.rect(point(0.0, 400.0), plane());
         assert_eq!((r.width(), r.height()), (490.0, 490.0));
         assert_eq!((r.min_x(), r.min_y()), (500.0, 10.0));
@@ -348,7 +330,6 @@ mod tests {
             false,
         );
         assert!(matches!(inside.press, VPress::Move { .. }));
-        // Shift only shapes a span, so a move reads the same with it.
         let shifted = press(
             point(300.0, 150.0),
             WindowPoint::zero(),
@@ -357,7 +338,6 @@ mod tests {
             true,
         );
         assert_eq!(shifted.press, inside.press);
-        // A press outside the region still spans a fresh rect.
         let outside = press(
             point(10.0, 10.0),
             WindowPoint::zero(),
@@ -366,7 +346,6 @@ mod tests {
             false,
         );
         assert!(matches!(outside.press, VPress::Span { square: false }));
-        // With no kept region every press spans.
         let fresh = press(point(10.0, 10.0), WindowPoint::zero(), img, None, true);
         assert!(matches!(fresh.press, VPress::Span { square: true }));
     }
@@ -377,18 +356,14 @@ mod tests {
         let kept = region::crop(100.0, 100.0, 200.0, 100.0);
         let grab = point(150.0, 150.0);
         let d = press(grab, WindowPoint::zero(), img, Some(kept), false);
-        // The rect follows the pointer and keeps its size.
         let moved = d.rect(point(250.0, 250.0), img);
         assert_eq!(
             (moved.min_x(), moved.min_y(), moved.width(), moved.height()),
             (200.0, 200.0, 200.0, 100.0)
         );
-        // A move past the edge stops there and never shrinks.
         let far = d.rect(point(5000.0, 5000.0), img);
         assert_eq!((far.max_x(), far.max_y()), (img.width, img.height));
         assert_eq!((far.width(), far.height()), (200.0, 100.0));
-        // A tap keeps the rect the move grabbed, and a span tap commits
-        // nothing.
         assert_eq!(d.tap_rect(), Some(kept));
         assert_eq!(Drag::new(grab, WindowPoint::zero(), false).tap_rect(), None);
     }
@@ -398,7 +373,6 @@ mod tests {
         let outer = region::crop(0.0, 0.0, 1000.0, 500.0);
         let inner = region::crop(100.0, 50.0, 200.0, 100.0);
         let bands = around(outer, inner);
-        // One band covers each side, with no band over the selection.
         assert_eq!(
             bands[0],
             [
@@ -456,8 +430,6 @@ mod property_tests {
     }
 
     proptest! {
-        /// The veil covers the plane outside the selection and nothing else,
-        /// whatever the rect.
         #[test]
         fn the_bands_hold_the_area_outside_the_selection(raw in rect()) {
             let outer = plane();
@@ -469,8 +441,6 @@ mod property_tests {
             prop_assert!((dimmed - want).abs() <= want * 1e-5 + 1.0);
         }
 
-        /// Every band stays on the plane, so the veil never darkens the
-        /// letterbox.
         #[test]
         fn the_bands_stay_on_the_plane(raw in rect()) {
             let outer = plane();
@@ -482,8 +452,6 @@ mod property_tests {
             }
         }
 
-        /// A move keeps the size of the rect it grabbed and stays on the
-        /// plane.
         #[test]
         fn a_move_keeps_the_size_and_stays_on_the_plane(
             x in 0.0f32..1000.0,
@@ -505,8 +473,6 @@ mod property_tests {
             prop_assert!(moved.max_y() <= img.height + 1e-3);
         }
 
-        /// A drag always answers a rect inside the plane, whatever the
-        /// pointer does.
         #[test]
         fn a_drag_stays_on_the_plane(
             ax in -500.0f32..1500.0,

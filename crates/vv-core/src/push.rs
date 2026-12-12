@@ -2,12 +2,9 @@
 //!
 //! A caller outside the process asks the view to draw something, then reads one
 //! of two answers: a [`Shown`] once the picture lands, or a [`Status`] of what
-//! the view holds now.
-//! Two crates that never name each other describe that answer, because
-//! `vv-view` builds it and `vv-mcp` reports it to a client, so the pair lives
-//! here with the rest of the plain data.
-//! `vv-view` re-exports the pair as `push::Shown` and `push::Status` beside the
-//! request it answers, and `vv-mcp` re-exports them beside its tools.
+//! the view holds now. Two crates that never name each other describe it,
+//! because `vv-view` builds it and `vv-mcp` reports it to a client, so the pair
+//! lives here with the rest of the plain data and both re-export it.
 //!
 //! Neither type names a texture, a plane buffer or a window, so a caller builds
 //! one with no device.
@@ -47,18 +44,13 @@ pub struct Status {
     /// first frame computes the fit.
     ///
     /// Two factors, because a view that states the box its window shows fills
-    /// the window on each axis at its own ratio, and one number would name
-    /// neither axis of such a view.
+    /// that box on each axis at its own ratio.
     pub scale: Option<Scale>,
     /// The box of the open plane the window shows, in surface units, or None
     /// before the first frame computes the layout.
     ///
-    /// [`Self::scale`] names the two ratios and this box names where they
-    /// land, so a caller that places its own content reads the framing back
-    /// instead of re-deriving the fit from a window size it does not own.
-    /// The box is the plane's own units, so a window resize or a pan shows as
-    /// this value alone.
-    /// It is not clamped into the plane: a window that shows the space past an
+    /// It is in the plane's own units, so a pan shows as this value alone, and
+    /// it is not clamped into the plane: a window that shows the space past an
     /// edge reads that space too.
     pub visible: Option<Crop>,
 }

@@ -1,15 +1,16 @@
 //! The drawing values of the viewer: a point, a color and a quad.
 //!
-//! [`Vec2`] is the one point type of the code. It measures window pixels in the
-//! draw code, surface units in the image view and pixels of a plane in the
-//! decoders, and every one of those units stays an `f32` pair.
-//! The type is `glam`'s, re-exported here, so the arithmetic, the rounding, the
-//! length and the interpolation come from that crate instead of a local copy.
+//! [`Vec2`] is `glam`'s point type, re-exported here, so the arithmetic, the
+//! rounding, the length and the interpolation come from that crate instead of a
+//! local copy. It measures window pixels in the draw code, surface units in the
+//! image view and pixels of a plane in the decoders, and every one of those
+//! units stays an `f32` pair.
+//!
 //! [`turned`] is the one helper beside it: `glam` measures a turn in radians
 //! counter-clockwise in a y-up space, and every draw rotation of the viewer
-//! names degrees clockwise in a y-down space.
-//! [`Color`] keeps the eight-bit channels the decoders write, so a tint or a
-//! background passes to a texture or to a fill without a conversion.
+//! names degrees clockwise in a y-down space. [`Color`] keeps the eight-bit
+//! channels the decoders write, so a tint or a background passes to a texture
+//! or to a fill without a conversion.
 //!
 //! Both types are plain values with no GPU handle, so the whole module is
 //! testable without a display.
@@ -22,9 +23,8 @@ use crate::dim::{self, Rect};
 /// The same vector turned by `degrees`, clockwise in a y-down space.
 ///
 /// The space grows down, so a positive angle turns toward the right of the
-/// screen, which is the sign every draw rotation of the viewer uses.
-/// `glam` measures radians counter-clockwise in a y-up space, so the two signs
-/// meet here, in one place.
+/// screen. `glam` measures radians counter-clockwise in a y-up space, so the two
+/// signs meet here, in one place.
 ///
 /// # Examples
 ///
@@ -41,9 +41,8 @@ pub fn turned(v: Vec2, degrees: f32) -> Vec2 {
 
 /// One color of the viewer, as four eight-bit channels.
 ///
-/// The channels are straight alpha: [`Color::a`] says how much of the color the
-/// draw keeps, and the renderer blends with `SRC_ALPHA` over
-/// `ONE_MINUS_SRC_ALPHA`.
+/// The channels are straight alpha: `a` says how much of the color the draw
+/// keeps, and the renderer blends with `SRC_ALPHA` over `ONE_MINUS_SRC_ALPHA`.
 /// The four channels cross the wire as the four named fields of the value, so a
 /// scene document states a color in the same bytes a decoder wrote.
 ///
@@ -64,18 +63,13 @@ pub fn turned(v: Vec2, degrees: f32) -> Vec2 {
 /// ```
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub struct Color {
-    /// The red channel.
     pub r: u8,
-    /// The green channel.
     pub g: u8,
-    /// The blue channel.
     pub b: u8,
-    /// The alpha channel, where 255 is opaque.
     pub a: u8,
 }
 
 impl Color {
-    /// A color from its four channels.
     #[must_use]
     pub const fn new(r: u8, g: u8, b: u8, a: u8) -> Self {
         Self { r, g, b, a }
@@ -83,8 +77,6 @@ impl Color {
 
     /// A color from a `#rrggbb` literal, read at compile time.
     ///
-    /// The parse panics on anything else, and the one caller is a `const`, so a
-    /// malformed literal fails the build instead of drawing the wrong color.
     /// A palette therefore reads as the hexadecimal it was picked in.
     ///
     /// # Panics
@@ -168,8 +160,8 @@ impl Color {
 
 /// The pivot of a turned draw: a point of the destination and an angle.
 ///
-/// Raylib's `DrawTexturePro` took the two as loose arguments, and a caller that
-/// swapped them drew a turned rect around the origin of the window.
+/// One value keeps the two together, so a caller can never pass the angle where
+/// the pivot belongs.
 #[derive(Debug, Clone, Copy, PartialEq, Default)]
 pub struct Turn {
     /// The pivot, in window pixels.
@@ -185,7 +177,6 @@ impl Turn {
         angle: 0.0,
     };
 
-    /// A turn about `origin`.
     #[must_use]
     pub const fn new(origin: Vec2, angle: f32) -> Self {
         Self { origin, angle }
@@ -218,13 +209,11 @@ pub struct Quad {
 }
 
 impl Quad {
-    /// A quad from its four corners, around the perimeter.
     #[must_use]
     pub const fn new(p: [Vec2; 4]) -> Self {
         Self { p }
     }
 
-    /// The quad of an axis-aligned rectangle.
     #[must_use]
     pub fn rect(rect: Rect) -> Self {
         let (x, y) = (rect.min_x(), rect.min_y());
@@ -239,10 +228,9 @@ impl Quad {
 
     /// The quad of a destination rect and its turn.
     ///
-    /// This is the mapping the draw had before the port: the rect is pulled
-    /// back by the origin, so the point the origin names lands on the dest
-    /// position, and the rect turns around that point.
-    /// A zero angle and a half-size origin therefore draw the plain rect.
+    /// The rect is pulled back by the origin, so the point the origin names
+    /// lands on the dest position and the rect turns around it. A zero angle and
+    /// a half-size origin therefore draw the plain rect.
     #[must_use]
     pub fn pro(dest: Rect, turn: Turn) -> Self {
         let pulled = dim::rect(
@@ -256,10 +244,8 @@ impl Quad {
 
     /// The quad of a rectangle turned `degrees` clockwise around `pivot`.
     ///
-    /// Raylib turned the quad around its destination position and pulled the
-    /// rect back by half its size, which is a turn around the rect center.
-    /// This call names the pivot, so the image turn and the Shift+R turn
-    /// around the pointer are the same helper.
+    /// The image turn and the Shift+R turn around the pointer are the same
+    /// helper.
     #[must_use]
     pub fn turned(rect: Rect, pivot: Vec2, degrees: f32) -> Self {
         let axis = Self::rect(rect);
@@ -269,7 +255,6 @@ impl Quad {
         Self::new(axis.p.map(|corner| pivot + turned(corner - pivot, degrees)))
     }
 
-    /// The quad of a triangle, with the last corner repeated.
     #[must_use]
     pub const fn triangle(a: Vec2, b: Vec2, c: Vec2) -> Self {
         Self::new([a, b, c, a])
@@ -307,7 +292,6 @@ const fn hex_digit(digit: u8) -> u8 {
     }
 }
 
-/// One channel from its two hexadecimal digits.
 const fn hex_byte(high: u8, low: u8) -> u8 {
     hex_digit(high) * 16 + hex_digit(low)
 }
@@ -316,7 +300,6 @@ const fn hex_byte(high: u8, low: u8) -> u8 {
 mod tests {
     use super::*;
 
-    /// The ops follow the arithmetic a caller writes.
     #[test]
     fn the_vector_ops_agree_with_the_parts() {
         let a = Vec2::new(2.0, 3.0);
@@ -330,21 +313,17 @@ mod tests {
         assert_eq!(a.lerp(b, 0.5), Vec2::new(0.5, 4.0));
     }
 
-    /// A dest rect and its origin land where the draw puts them.
     #[test]
     fn a_turned_dest_keeps_its_origin_on_the_position() {
         let dest = dim::rect(100.0, 50.0, 40.0, 20.0);
         let plain = Quad::pro(dest, Turn::new(Vec2::new(20.0, 10.0), 0.0));
         assert_eq!(plain.p[0], Vec2::new(80.0, 40.0));
         assert_eq!(plain.p[2], Vec2::new(120.0, 60.0));
-        // A quarter turn keeps the origin at the dest position and moves the
-        // corners a quarter around it.
         let turned = Quad::pro(dest, Turn::new(Vec2::new(20.0, 10.0), 90.0));
         assert!(turned.p[0].abs_diff_eq(Vec2::new(110.0, 30.0), 1e-5));
         assert!(turned.p[2].abs_diff_eq(Vec2::new(90.0, 70.0), 1e-5));
     }
 
-    /// A quarter turn maps the axes onto each other in a y-down space.
     #[test]
     fn a_quarter_turn_moves_the_axes() {
         let x = Vec2::new(1.0, 0.0);
@@ -353,19 +332,13 @@ mod tests {
         assert!(turned(x, 360.0).abs_diff_eq(x, 1e-5));
     }
 
-    /// A line is a quad of `thickness` around its segment, and a point is no
-    /// quad at all.
     #[test]
     fn a_line_spans_its_thickness() {
         let line = Quad::line(Vec2::new(10.0, 20.0), Vec2::new(30.0, 20.0), 4.0);
-        // A horizontal line grows up and down by half its thickness, so the
-        // corners sit on 18 and 22, in perimeter order from the start point.
         assert!(line.p[0].abs_diff_eq(Vec2::new(10.0, 22.0), 1e-6));
         assert!(line.p[1].abs_diff_eq(Vec2::new(30.0, 22.0), 1e-6));
         assert!(line.p[2].abs_diff_eq(Vec2::new(30.0, 18.0), 1e-6));
         assert!(line.p[3].abs_diff_eq(Vec2::new(10.0, 18.0), 1e-6));
-        // A zero-length line answers an empty quad at its point, so the draw
-        // never divides by zero.
         let point = Quad::line(Vec2::new(5.0, 5.0), Vec2::new(5.0, 5.0), 4.0);
         assert!(
             point
@@ -375,7 +348,6 @@ mod tests {
         );
     }
 
-    /// A tint scales every channel in integer arithmetic.
     #[test]
     fn a_tint_scales_each_channel() {
         let half = Color::new(128, 128, 128, 255);
@@ -387,7 +359,6 @@ mod tests {
         assert_eq!(Color::WHITE.tint(Color::new(0, 0, 0, 255)), Color::BLACK);
     }
 
-    /// The clear color keeps the bytes in 0..1.
     #[test]
     fn the_clear_color_is_the_byte_over_two_fifty_five() {
         let clear = Color::new(0, 51, 255, 255).to_unit();

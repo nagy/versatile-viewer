@@ -30,8 +30,7 @@
 //!
 //! A document may name the box of its plane the window shows, and then the
 //! window shows exactly that box: each axis takes the ratio of the window to the
-//! box, so a producer whose two axes scale differently states it here and the
-//! picture is right and not merely whole.
+//! box, so a producer whose two axes scale differently states it here.
 //! A document that states no viewport frames the whole plane, one factor on both
 //! axes, which is what a picture does.
 //! The box is in the plane's own units and says nothing about window pixels, so
@@ -67,25 +66,22 @@ use crate::{
 /// version 1 viewer refuses it by version rather than by an unknown field.
 pub const VERSION: u32 = 2;
 
-/// The oldest document version this tree still reads.
-///
-/// Version 1 is a version 2 document without a viewport: every other field
-/// means what it meant, so a document written before the viewport existed still
-/// paints.
+/// The oldest document version this tree still reads: version 1 is a version 2
+/// document without a viewport, so a document written before the viewport
+/// existed still paints.
 pub const OLDEST: u32 = 1;
 
 /// One scene document as a producer states it.
 ///
 /// The extent is the plane the list was written for, in the producer's own
-/// units: the list is in those units and carries no scale, so the viewer frames
-/// the extent — or the box the document states inside it — and a zoom is a
-/// change of the transform alone.
+/// units: the list carries no scale, so the viewer frames the extent — or the box
+/// the document states inside it — and a zoom is a change of the transform
+/// alone.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct SceneDoc {
     /// The document version, which must be [`OLDEST`] to [`VERSION`].
     pub version: u32,
-    /// The plane the list describes.
     pub plane: Extent,
     /// The box of the plane the window shows, or none for the whole plane.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -105,13 +101,9 @@ pub struct SceneDoc {
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Viewport {
-    /// The left edge of the box, in surface units.
     pub x0: f32,
-    /// The top edge of the box, in surface units.
     pub y0: f32,
-    /// The right edge of the box, in surface units.
     pub x1: f32,
-    /// The bottom edge of the box, in surface units.
     pub y1: f32,
 }
 
@@ -124,7 +116,6 @@ pub struct Viewport {
 /// would allocate a list it is about to drop.
 #[derive(Debug, Deserialize)]
 struct Header {
-    /// The document version, which must be [`OLDEST`] to [`VERSION`].
     version: u32,
 }
 
@@ -132,9 +123,7 @@ struct Header {
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Extent {
-    /// The width of the plane.
     pub width: f32,
-    /// The height of the plane.
     pub height: f32,
 }
 
@@ -152,42 +141,20 @@ pub struct Scene {
 /// Why a scene document could not be read.
 #[derive(Debug, Display, Error, From)]
 pub enum SceneError {
-    /// The file could not be opened or read.
     #[display("failed to read the scene file")]
     Open(#[from] std::io::Error),
-    /// The bytes are not a scene document.
     #[display("scene document: {_0}")]
     Parse(#[from] serde_json::Error),
-    /// The document states a version this tree does not read.
     #[display("scene document version {found}, and this tree reads {oldest} to {newest}")]
     Version {
-        /// The version the document states.
         found: u32,
-        /// The oldest version this tree reads.
         oldest: u32,
-        /// The newest version this tree reads.
         newest: u32,
     },
-    /// The viewport is not a box this viewer can frame.
     #[display("scene viewport {x0},{y0} to {x1},{y1} is not a positive box")]
-    Viewport {
-        /// The left edge the document states.
-        x0: f32,
-        /// The top edge the document states.
-        y0: f32,
-        /// The right edge the document states.
-        x1: f32,
-        /// The bottom edge the document states.
-        y1: f32,
-    },
-    /// The extent is not a plane this viewer can frame.
+    Viewport { x0: f32, y0: f32, x1: f32, y1: f32 },
     #[display("scene plane {width}x{height} is not a positive extent")]
-    Plane {
-        /// The width the document states.
-        width: f32,
-        /// The height the document states.
-        height: f32,
-    },
+    Plane { width: f32, height: f32 },
 }
 
 impl Scene {
@@ -200,9 +167,6 @@ impl Scene {
     /// [`SceneError::Plane`] when the extent it names cannot be framed, and
     /// [`SceneError::Viewport`] when the box it names cannot be.
     pub fn from_bytes(data: &[u8]) -> Result<Self, SceneError> {
-        // The version first, on its own: a document of another shape is refused
-        // by version and not by whichever field this tree happens to read
-        // before it.
         let header: Header = serde_json::from_slice(data)?;
         Self::check_version(header.version)?;
         Self::checked(serde_json::from_slice(data)?)
@@ -217,10 +181,7 @@ impl Scene {
     ///
     /// # Errors
     ///
-    /// Returns every error [`Self::from_bytes`] answers, and they mean the same
-    /// thing: the version is read out of the value on its own, so a document of
-    /// another shape is refused by version rather than by whichever field this
-    /// tree reaches first.
+    /// Returns every error [`Self::from_bytes`] answers.
     pub fn from_value(document: serde_json::Value) -> Result<Self, SceneError> {
         // The one field is copied out, so the list is never cloned to read a
         // number. A document that states no version at all falls through to the
@@ -270,17 +231,13 @@ impl Scene {
             h: doc.plane.height,
         };
         // A list with no plane to land on paints nothing and a fit over it has
-        // no ratio to compute, so the document is refused before a window opens
-        // rather than after a blank frame.
+        // no ratio to compute, so the document is refused before a window opens.
         if !(plane.w.is_finite() && plane.h.is_finite() && plane.w > 0.0 && plane.h > 0.0) {
             return Err(SceneError::Plane {
                 width: plane.w,
                 height: plane.h,
             });
         }
-        // A box of no width, of no height or of no number gives the fit a ratio
-        // it cannot compute, so the document is refused before a window opens
-        // over it rather than after a blank frame.
         // The extents are checked and not only the edges: two corners far enough
         // apart overflow to an infinity, and a box of infinite width fits at
         // zero and paints nothing.
@@ -316,9 +273,8 @@ mod tests {
         scene::{FillRule, Paint, Stroke},
     };
 
-    /// A document with one primitive of every kind a producer states, written as
-    /// text a producer would send rather than as this tree's own output, so a
-    /// renamed variant or a moved field fails here.
+    /// A document written the way a producer would send it, rather than as this
+    /// tree's own output, so a renamed variant or a moved field fails here.
     ///
     /// A path is kurbo's `Vec<PathEl>`, so a stroked line is a `MoveTo` and a
     /// `LineTo` under one placement transform.
@@ -347,8 +303,6 @@ mod tests {
       ]
     }"#;
 
-    /// A document reads into the plane and the list it states, and the
-    /// vocabulary arrives as the variants a producer emits.
     #[test]
     fn a_document_reads_into_a_plane_and_a_list() {
         let scene = Scene::from_bytes(DOC.as_bytes()).expect("the document reads");
@@ -359,8 +313,6 @@ mod tests {
         };
         assert_eq!((rect.x0, rect.y0, rect.x1, rect.y1), (1.0, 2.0, 3.0, 4.0));
         assert_eq!(paint, &Paint::Solid(Color::new(10, 20, 30, 255)));
-        // A solid stroke is a path with a style and a dashed one the same path
-        // with a dash pattern, so the width and the dashes travel with it.
         let Primitive::Path {
             path,
             stroke: Some(stroke),
@@ -374,12 +326,9 @@ mod tests {
         assert_eq!(*fill_rule, FillRule::NonZero);
         assert_eq!(stroke.style.width, 2.0);
         assert_eq!(&stroke.paint, &Paint::Solid(Color::new(255, 0, 0, 255)));
-        // The stack replays in paint order, so the clip closes last.
         assert!(matches!(scene.primitives[5], Primitive::PopClip));
     }
 
-    /// A file on disk reads the same as its bytes, which is the route the
-    /// command line takes.
     #[test]
     fn a_file_reads_the_same_as_its_bytes() {
         let dir = tempfile::tempdir().expect("a temporary directory");
@@ -390,9 +339,6 @@ mod tests {
         assert_eq!(scene, bytes);
     }
 
-    /// A document that arrives as JSON reads the same as its bytes, which is
-    /// the route a protocol takes: the fields are already parsed on the reader's
-    /// side and no second copy of the document exists.
     #[test]
     fn a_value_reads_the_same_as_its_bytes() {
         let value: serde_json::Value = serde_json::from_str(DOC).expect("the document parses");
@@ -401,9 +347,6 @@ mod tests {
         assert_eq!(scene, bytes);
     }
 
-    /// The version of a value is read before the shape, exactly as it is on the
-    /// wire: a producer that moved first reads why, and not whichever field
-    /// this tree stopped at.
     #[test]
     fn a_value_of_another_version_is_refused_by_version() {
         let value = serde_json::json!({
@@ -426,8 +369,6 @@ mod tests {
         assert!(err.to_string().contains("version"), "{err}");
     }
 
-    /// A version this tree does not read is refused by name, so a producer that
-    /// moved first never half-paints.
     #[test]
     fn another_version_is_refused_by_name() {
         let doc = DOC.replace("\"version\": 1", "\"version\": 3");
@@ -438,8 +379,6 @@ mod tests {
         );
     }
 
-    /// The version is read before the shape, so a producer that moved first
-    /// reads why, and not whichever field this tree stopped at.
     #[test]
     fn another_version_is_refused_before_the_shape_is_read() {
         let doc = r#"{ "version": 3, "plane": { "width": 1.0, "height": 1.0 },
@@ -451,8 +390,6 @@ mod tests {
         );
     }
 
-    /// A document that states the box its window shows reads as that box, and a
-    /// document that states none frames the whole plane.
     #[test]
     fn a_viewport_names_the_box_the_window_shows() {
         let doc = r#"{ "version": 2, "plane": { "width": 800.0, "height": 480.0 },
@@ -464,14 +401,11 @@ mod tests {
             Some(region::crop(100.0, 40.0, 200.0, 120.0)),
             "the box reads as the crop the view fits"
         );
-        // A version 1 document states no viewport at all, and that is the
-        // whole plane.
+        // A version 1 document states no viewport at all.
         let old = Scene::from_bytes(DOC.as_bytes()).expect("a version 1 document reads");
         assert_eq!(old.viewport, None);
     }
 
-    /// A box with no width, no height or no number is refused before a window
-    /// opens over it: the fit has no ratio to compute.
     #[test]
     fn a_viewport_of_no_extent_is_refused() {
         let doc = r#"{ "version": 2, "plane": { "width": 8.0, "height": 4.0 },
@@ -496,8 +430,6 @@ mod tests {
         assert!(err.to_string().contains("not a positive box"), "{err}");
     }
 
-    /// A picture leaf stays off the wire: a document that states one is refused
-    /// instead of painting every other primitive of the list.
     #[test]
     fn an_image_leaf_is_refused() {
         let doc = DOC.replace(
@@ -512,8 +444,6 @@ mod tests {
         );
     }
 
-    /// An unknown field is an error, so a producer and this reader agree on the
-    /// whole shape and never on the part they both know.
     #[test]
     fn an_unknown_field_is_refused() {
         let doc = DOC.replace(
@@ -524,9 +454,6 @@ mod tests {
         assert!(err.to_string().contains("unknown field"), "{err}");
     }
 
-    /// The same guard holds *inside* a primitive, which is where a producer
-    /// invents a field: dropping it silently would paint a picture nobody asked
-    /// for.
     #[test]
     fn an_unknown_field_inside_a_primitive_is_refused() {
         let doc = r#"{ "version": 1, "plane": { "width": 4.0, "height": 2.0 },
@@ -538,7 +465,6 @@ mod tests {
         assert!(err.to_string().contains("unknown field"), "{err}");
     }
 
-    /// A plane that no fit can frame is refused before a window opens over it.
     #[test]
     fn a_plane_of_no_extent_is_refused() {
         let doc = DOC.replace("\"width\": 800.0", "\"width\": 0.0");
@@ -546,8 +472,6 @@ mod tests {
         assert!(err.to_string().contains("not a positive extent"), "{err}");
     }
 
-    /// An empty list is a plane with nothing on it, which is a legal document:
-    /// a producer whose window shows nothing still states the plane it covers.
     #[test]
     fn an_empty_list_is_a_plane() {
         let doc = r#"{ "version": 1, "plane": { "width": 4.0, "height": 2.0 },
@@ -557,9 +481,6 @@ mod tests {
         assert_eq!(scene.plane, Size { w: 4.0, h: 2.0 });
     }
 
-    /// A picture leaf is refused on the way out as well as on the way in, so a
-    /// list this tree writes never holds one and a reader never has to guess
-    /// what a half-written document means.
     #[test]
     fn a_list_that_holds_a_picture_leaf_does_not_write() {
         use crate::{
@@ -575,8 +496,6 @@ mod tests {
         assert!(err.to_string().contains("Image"), "{err}");
     }
 
-    /// A stroke style is kurbo's, so a document states the dash pattern the
-    /// renderer draws and no second shape of the same style exists here.
     #[test]
     fn a_dash_pattern_crosses_the_wire() {
         let style = kurbo::Stroke::new(1.5).with_dashes(0.0, [3.0, 2.0]);
@@ -586,8 +505,6 @@ mod tests {
         assert_eq!(back.dash_pattern.len(), 2);
     }
 
-    /// The type is field-named, so a fixture an agent reads names the same
-    /// fields this tree does.
     #[test]
     fn a_written_document_reads_back() {
         let doc = SceneDoc {
@@ -610,8 +527,6 @@ mod tests {
         assert_eq!(scene.viewport, None);
     }
 
-    /// The stroke style's own serde is kurbo's, so a field this tree never
-    /// writes (a join kind) still reads.
     #[test]
     fn a_stroke_reads_from_the_documents_shape() {
         let stroke = Stroke {

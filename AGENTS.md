@@ -110,6 +110,7 @@ A format this viewer does not parse arrives only as a converter's answer, which 
 - The level says who reads the event: `error!` for a failure the viewer absorbed, `warn!` for one the user sees, `info!` for a startup fact, `debug!` for the input geometry and the slow frames, `trace!` for a per-frame press. Values ride the fields and the message stays a short constant event name.
 - A hot path reads `tracing::enabled!` once, and a synchronous worker enters a span with a named guard, because `.instrument()` serves an async future.
 - Put a note where its reader looks for it. A crate's layer note goes in `crates/<crate>/src/lib.rs`, a module's internals in the module `//!` docstring, and a rule that spans layers here. A note one function needs goes on that function.
+- A comment earns its line only when it names what the code cannot show: an external behavior, an invariant, a phase order, a failure the naive version has, or the one-line summary of a public item. A doc comment keeps its summary and its fenced examples; its body goes when the signature and the code already say it.
 - Write about the subject, not the document. No changelog, no measured history, and no restating a fact the README or a doc comment already states.
 
 ## Testing

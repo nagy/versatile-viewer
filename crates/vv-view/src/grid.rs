@@ -1,72 +1,45 @@
 //! Directory thumbnail grid.
-//! Square center-crop thumbnails fill the whole window, unlike the fixed
-//! thumbnail sizes of nsxiv.
-//! A two-tone ring marks the selection.
-//! The ring's outer band is black and its inner band white, so one of them
-//! always stands out: a coat of one color vanishes on a picture of that color,
-//! and no formula of the pixels can avoid it (see `draw_selection_ring`).
 //!
-//! A cell is an [`EntrySource`]: a file on disk, opened lazily at decode
-//! time.
+//! Square center-crop thumbnails fill the whole window.
+//! A two-tone ring marks the selection: black outside and white inside, so one
+//! band always stands out from the picture it covers (see `draw_selection_ring`).
+//!
+//! A cell is an [`EntrySource`], a file on disk, opened lazily at decode time.
 //! One file is one cell, so a document shows its cover page and nothing else:
 //! the image view is where its pages pair up into spreads.
-//! The grid has a Vim-style visual selection (see `Visual`).
-//! `v` selects charwise, `V` linewise, and `Ctrl+v` blockwise.
-//! The same key toggles its mode off, `o` swaps the anchor and the cursor,
-//! and ESC clears the selection.
-//! Every selected cell draws the same two-tone ring as the cursor.
-//! While a visual selection is active, every cell outside it draws dimmed
-//! with the `DIM_TINT` grey, so the selected set stands out.
-//! The plain cursor marking dims nothing.
-//! A left-button drag over the grid starts a blockwise visual selection,
-//! exactly like `Ctrl+v`.
+//! The grid has a Vim-style visual selection (see `Visual`), whose active set
+//! stands out while every cell outside it draws dimmed with the `DIM_TINT` grey;
+//! the plain cursor marking dims nothing.
+//! A left-button drag over the grid starts a blockwise visual selection.
 //!
-//! +/- zoom the thumbnails (the same 25% steps as the image-view free zoom).
+//! +/- zoom the thumbnails in the same 25% steps as the image-view free zoom.
 //! The default zoom fills the window exactly with the largest possible square
-//! thumbs.
-//! Zooming out re-fits with more, smaller thumbnails and still fills exactly.
-//! Zooming in grows the thumbs past that maximum, so the grid overflows
-//! vertically and scrolls with the mouse wheel.
-//! The code keeps the selection on screen while navigating.
+//! thumbs; zooming out re-fits with more, smaller thumbnails and still fills
+//! exactly, and zooming in grows the thumbs past that maximum, so the grid
+//! overflows vertically and scrolls with the mouse wheel.
 //!
-//! Decoding runs on the shared rayon pool, so several files decode in
-//! parallel.
-//! The main thread only drains finished decodes.
+//! Decoding runs on the shared rayon pool, so several files decode in parallel
+//! and the main thread only drains finished decodes.
 //! A decode worker uploads its own texture through `texture::Uploader`, because
 //! `wgpu::Queue` is `Send + Sync`, so no pixel copy lands on the main thread.
-//! The code dispatches jobs priority-first, and only for the cells the window
-//! shows.
-//! The neighbors of whatever is on screen (grid selection, or the open image
-//! in image view) decode first, then the rows of the window, prefetched one row
-//! above and below.
-//! A cell that leaves that span drops its thumbnail (see
-//! [`Grid::visible_range`]), so the grid follows the window and not the
-//! directory.
-//! While the open image still decodes in image view, the code pauses
-//! everything else, so the open image gets all the cores.
-//! This keeps frame times short.
-//! Decode stalls then never swallow key taps.
-//! The neighbors are ready to open at once.
+//! The code dispatches priority-first and only for the cells the window shows,
+//! one row above and below included (see [`Grid::visible_range`]), so the grid
+//! follows the window and not the directory.
+//! While the open image still decodes, the grid pauses everything else, so the
+//! open image gets all the cores and its neighbors are ready to open at once.
 //!
 //! Only the image view keeps full-resolution textures, for the open entry and
-//! its neighbors.
-//! The grid view keeps none, so a grid-only session never uploads a source
-//! texture of hundreds of megabytes.
+//! its neighbors, so a grid-only session never uploads a source texture of
+//! hundreds of megabytes.
 //!
 //! A cell reads its thumbnail from one of two cache entries: the raw sidecar at
 //! [`CELL_LONG_SIDE`] when that covers the square the cell draws, and the raw
-//! preview at [`THUMB_LONG_SIDE`] when the cell needs more than the sidecar's
-//! short side holds.
-//! Both are plain pixels, so a read costs the bytes and nothing else, and the
-//! two sizes are what keep a warm grid inside the write budget: a directory of
-//! a thousand cells reads and writes the sidecar, and only a cell the window
-//! draws big pays for the preview.
+//! preview at [`THUMB_LONG_SIDE`] when the cell needs more.
+//! Both are plain pixels, so a read costs the bytes and nothing else.
 //!
-//! Beside the decodes, one cheap worker per entry reads only the header of
-//! its cache entry and renders the [`crate::placeholder::Placeholder`] it
-//! holds (a `ThumbHash` of a few bytes).
-//! The grid uploads that tiny texture and draws it in the cell until the
-//! decoded thumb lands, so a warm launch paints the whole window from headers
+//! Beside the decodes, one cheap worker per entry reads only the header of its
+//! cache entry and renders the [`crate::placeholder::Placeholder`] it holds (a
+//! `ThumbHash` of a few bytes), so a warm launch paints the window from headers
 //! instead of a grey square per cell.
 //! A cold launch has no cache entry, so it keeps the grey cell.
 
@@ -99,8 +72,6 @@ use crate::{
 /// The source of a grid cell: a file on disk, opened (and sniffed) lazily at
 /// decode time.
 ///
-/// The type stays cheap to clone, and it keeps the seam for a future
-/// in-memory or network source.
 /// The path rides an [`Arc`], because a decode job outlives the borrow of the
 /// grid that names it, and a refcount bump beats one path copy per job.
 #[derive(Clone, Debug)]
@@ -131,10 +102,8 @@ impl EntrySource {
         self.path().display().to_string()
     }
 
-    /// The file, opened plain with its first plane.
-    ///
-    /// This is what a cell shows: a document cell holds page 0 and never its
-    /// second page.
+    /// The file, opened plain with its first plane, which is what a cell shows:
+    /// a document cell holds page 0 and never its second page.
     ///
     /// # Errors
     ///
@@ -149,7 +118,6 @@ impl EntrySource {
     ///
     /// A book is one plane of many spreads (see [`crate::book`]), so only a
     /// document makes one: a PDF, or a format a converter rule turns into one.
-    /// Every other file is a single plane.
     /// The test reads the header and the rules, never the content, so a cell can
     /// ask it before it decodes anything.
     #[must_use]
@@ -179,12 +147,11 @@ const SELECTION_RING: f32 = 8.0;
 const GRID_ZOOM_STEP: f32 = 1.25;
 /// Lower bound for the thumbnail side when the grid zooms out.
 const GRID_MIN_SIDE: f32 = 32.0;
-/// The maximum number of decodes in flight at once.
-/// Jobs run in parallel on the shared rayon pool.
-/// jxl-oxide parallelizes each decode further inside.
-/// The code allows one job per logical core, at least 2.
-/// JPEG and PNG decodes through the `image` crate use one thread per file.
-/// The cap therefore decides how many cores work on a large directory.
+/// The maximum number of whole-plane decodes in flight at once: one per logical
+/// core, at least 2.
+/// jxl-oxide parallelizes each decode further inside, and the `image` crate uses
+/// one thread per file, so this cap decides how many cores work on a large
+/// directory.
 fn max_inflight() -> usize {
     use std::sync::OnceLock;
     static N: OnceLock<usize> = OnceLock::new();
@@ -197,31 +164,21 @@ fn max_inflight() -> usize {
 
 /// Long side of the thumbnail texture stored per grid entry, in VRAM and on
 /// disk.
-/// The thumbnail holds the whole image with the aspect preserved, so the
-/// square crop for a grid cell happens at draw time.
-/// The decode worker downscales the full-resolution decode to this size, and
-/// the cache keeps the same size, so a warm cell and a cold one match.
-/// The image view also shows the thumb as a full-frame placeholder while a
-/// decode catches up.
-/// The thumbnail must cover the whole image, not only its center square.
-/// The cache holds it as plain pixels, so one entry costs 128 to 256 KiB on
-/// disk and the same again once uploaded, and the grid keeps only the cells the
-/// window shows (see [`Grid::visible_range`]).
+///
+/// The thumbnail holds the whole image with the aspect preserved, so the square
+/// crop for a grid cell happens at draw time.
+/// The decode worker downscales to this size and the cache keeps the same size,
+/// so a warm cell and a cold one match, and the image view shows the thumb as a
+/// full-frame placeholder while a decode catches up.
 const THUMB_LONG_SIDE: LongSide = LongSide::new(256);
 
 /// Long side of the sidecar a cell reads when the cell draws no bigger than
 /// this.
 ///
-/// A [`THUMB_LONG_SIDE`] entry covers a cell the window draws past 128 px, and
-/// a grid of a thousand files mostly draws cells below that, so those cells
-/// read the same thumbnail at this size instead
-/// ([`Cache::store`], RGB8 or RGBA8): a quarter of the bytes and a quarter of
-/// the VRAM of the preview.
-/// The cell falls back to [`THUMB_LONG_SIDE`] past this size, where the sidecar
-/// would be upscaled on screen.
-/// The image view draws an entry's thumbnail as its full-frame stand-in while
-/// the source decodes, so a small cell hands it the sidecar for that first
-/// moment, and the decode that follows leaves the preview in the cell.
+/// A [`THUMB_LONG_SIDE`] entry covers a cell the window draws past 128 px, and a
+/// grid of a thousand files mostly draws cells below that, so those cells read
+/// the same thumbnail at this size: a quarter of the bytes and a quarter of the
+/// VRAM of the preview.
 const CELL_LONG_SIDE: LongSide = LongSide::new(128);
 
 /// Whether the startup report of the cache has been said.
@@ -232,9 +189,8 @@ const CELL_LONG_SIDE: LongSide = LongSide::new(128);
 /// this layer is a window loop that never names one.
 static CACHE_REPORTED: std::sync::OnceLock<()> = std::sync::OnceLock::new();
 
-/// A finished background decode, matched to an entry by its unique id.
-/// Indices shift when entries come and go.
-/// Ids never shift.
+/// A finished background decode, matched to an entry by its unique id, because
+/// indices shift when entries come and go.
 #[derive(Debug)]
 struct DecodeResult {
     id: u64,
@@ -250,21 +206,18 @@ struct PlaceholderResult {
     id: u64,
     /// The source dimensions from the cache header, zero on a miss.
     image: (ImgW, ImgH),
-    /// The rendered placeholder, or None on a miss or a render failure.
-    /// The placeholder pass runs on a worker, so it uploads its own 32 px
-    /// texture when the grid holds a device.
+    /// The rendered placeholder, or None on a miss or a render failure: the
+    /// placeholder pass runs on a worker, so it uploads its own 32 px texture
+    /// when the grid holds a device.
     ready: Option<Ready>,
 }
 
 /// Successful decode payload: the thumbnail and the full-resolution image.
+///
 /// [`crate::surface::Surface::render`] caps the full image to the uploadable
 /// [`crate::MAX_TEXTURE_SIDE`] before it arrives here.
-/// The main thread uploads the thumb for every entry.
-/// It uploads the full texture only for keep-set entries (the open image and
-/// its prefetched neighbors) and drops the rest.
-/// The grid view keeps no keep set, so it uploads thumbs only.
-/// The buffers live only until the next frame drains them, bounded by
-/// `max_inflight()`.
+/// The full texture lands only for keep-set entries (the open image and its
+/// prefetched neighbors), so the grid view uploads thumbs only.
 #[derive(Debug)]
 struct DecodeOk {
     /// The whole image with the aspect preserved, at the long side the job was
@@ -275,19 +228,15 @@ struct DecodeOk {
     /// past it.
     thumb_side: LongSide,
     /// The source dimensions, as [`crate::surface::Surface::bounds`] reports
-    /// them (capped at [`crate::MAX_TEXTURE_SIDE`]).
-    /// The entry keeps them as the image size, not the thumb size, so the
-    /// image view fits and zooms the picture, not its thumbnail.
+    /// them (capped at [`crate::MAX_TEXTURE_SIDE`]), and not the thumb size, so
+    /// the image view fits and zooms the picture and not its thumbnail.
     image: (ImgW, ImgH),
-    /// The tiny blurred copy for the `VV_BLUR_BG` gimmick (None when off).
-    /// It stays pixels: it measures `VV_BLUR_PX` (128 by default) on its long
-    /// side, so the viewer uploads it in one cheap call when it needs it.
+    /// The tiny blurred copy for the `VV_BLUR_BG` gimmick, `None` when off.
+    /// It stays pixels: it measures `VV_BLUR_PX` on its long side, so the viewer
+    /// uploads it in one cheap call when it needs it.
     blur: Option<DecodedImage>,
-    /// The untouched full-resolution image.
-    /// The cache hit path sets it to None, because the entry needs only the
-    /// thumbnail.
-    /// A multi-plane source sets it to None too, because its cell holds page 0
-    /// and the image view renders the spread itself.
+    /// The untouched full-resolution image, which a cache hit leaves `None`
+    /// because the entry needs only the thumbnail, and a multi-plane source too.
     full: Option<Ready>,
     /// The source holds more than one plane, so no full-res texture helps this
     /// cell (see [`GridEntry::no_full`]).
@@ -296,7 +245,6 @@ struct DecodeOk {
 
 /// A decode job for one entry, as the worker sees it.
 /// The worker reads the cache first and decodes on a miss.
-/// The job holds an [`EntrySource`], so a job copy costs one refcount bump.
 #[derive(Debug)]
 struct Job {
     id: u64,
@@ -305,15 +253,12 @@ struct Job {
     /// [`CELL_LONG_SIDE`] for a cell the window draws small, and
     /// [`THUMB_LONG_SIDE`] for a large cell, which reads the preview.
     thumb: LongSide,
-    /// The job must return the full-resolution image, because the entry holds
-    /// a full-res texture: it belongs to the keep set of the image view (the
-    /// open entry and its prefetched neighbors).
-    /// A thumb-only job decodes outside that set, and the grid view has no set
-    /// at all.
+    /// The job must return the full-resolution image, because the entry belongs
+    /// to the keep set of the image view (the open entry and its prefetched
+    /// neighbors).
     want_full: bool,
-    /// The `VV_BLUR_BG` gimmick settings, parsed once by the grid.
-    /// A job blurs only when the gimmick is on, so one `Option` answers both
-    /// the flag and the size.
+    /// The `VV_BLUR_BG` gimmick settings, parsed once by the grid: one `Option`
+    /// answers both the flag and the size.
     blur: Option<blurbg::Config>,
 }
 
@@ -330,10 +275,8 @@ enum VisualMode {
 
 /// The grid visual selection, in the style of Vim.
 ///
-/// The code stores the anchor index and derives the selected set from the
-/// current layout every frame.
-/// A window resize or a +/- zoom therefore reflows the selection, exactly
-/// like Vim reflowing a wrapped selection.
+/// The code stores the anchor index and derives the selected set from the current
+/// layout every frame, so a window resize or a +/- zoom reflows the selection.
 #[derive(Debug, Clone, Copy)]
 struct Visual {
     mode: VisualMode,
@@ -344,10 +287,9 @@ struct Visual {
 impl Visual {
     /// The selection after a visual key press for `mode` at `cursor`.
     ///
-    /// A press for the active mode ends the selection, as in Vim.
-    /// A press for another mode keeps the anchor, so `v` on row 1 then down
-    /// two rows then `V` selects rows 1..=3.
-    /// With no active selection the press starts one at `cursor`.
+    /// A press for the active mode ends the selection, as in Vim, and a press for
+    /// another mode keeps the anchor, so `v` on row 1, two rows down, then `V`
+    /// selects rows 1..=3.
     #[must_use]
     fn pressed(current: Option<Self>, mode: VisualMode, cursor: usize) -> Option<Self> {
         match current {
@@ -391,8 +333,8 @@ impl Visual {
 /// A left-button hold that started on a grid cell.
 ///
 /// The travel over a second cell turns the hold into a blockwise visual
-/// selection anchored at [`Drag::anchor`], which is the `Ctrl+v` style.
-/// A hold that releases on its anchor cell stays a plain click.
+/// selection anchored at [`Drag::anchor`], which is the `Ctrl+v` style, and a
+/// hold that releases on its anchor cell stays a plain click.
 #[derive(Debug, Clone, Copy)]
 struct Drag {
     /// The entry index where the press landed.
@@ -425,8 +367,8 @@ type LayoutKey = (usize, u32, u32, u32);
 
 /// Why a grid entry failed to load.
 ///
-/// The code keeps the failed entry visible as a dimmed cell with an error
-/// glyph, so the grid count never lies.
+/// The code keeps the failed entry visible as a dimmed cell with an error glyph,
+/// so the grid count never lies.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, derive_more::Display, derive_more::Error)]
 #[error(ignore)]
 pub enum DecodeFailure {
@@ -444,30 +386,26 @@ pub enum DecodeFailure {
 /// or an error square, so no cell holds a thumb and a failure at the same time.
 #[derive(Debug)]
 pub enum Cell {
-    /// No decode has landed yet: the placeholder draws, or the cell stays
-    /// grey.
+    /// No decode has landed yet: the placeholder draws, or the cell stays grey.
     Pending {
-        /// The uploaded [`crate::placeholder::Placeholder`], so a warm launch
-        /// never shows a plain grey cell.
-        /// The decoded thumb drops it.
+        /// The uploaded [`crate::placeholder::Placeholder`], which the decoded
+        /// thumb drops.
         placeholder: Option<Texture>,
     },
     /// The decoded thumbnail.
     Thumb {
-        /// The uploaded thumbnail.
         tex: Texture,
         /// The thumbnail is the sidecar ([`CELL_LONG_SIDE`]) and not the
         /// preview, so a window that draws the cell bigger reads the preview
         /// once (see `Grid::dispatch`).
         sidecar: bool,
-        /// The placeholder this thumbnail replaced.
-        /// The cell keeps it, so a cell that leaves the window falls back to
-        /// its `ThumbHash` instead of a grey square (see `Cell::release_thumb`).
+        /// The placeholder this thumbnail replaced, kept so a cell that leaves
+        /// the window falls back to its `ThumbHash` instead of a grey square
+        /// (see `Cell::release_thumb`).
         placeholder: Option<Texture>,
     },
-    /// The decode or the texture upload failed.
-    /// The cell stays visible as a dimmed error square instead of vanishing,
-    /// so the grid count never lies.
+    /// The decode or the texture upload failed, and the cell stays visible as a
+    /// dimmed error square instead of vanishing.
     Failed(DecodeFailure),
 }
 
@@ -518,8 +456,7 @@ impl Cell {
     }
 
     /// Fall back from the thumbnail to the placeholder it replaced, for a cell
-    /// that left the window.
-    /// A cell without a thumbnail keeps what it shows.
+    /// that left the window, and leave a cell without a thumbnail as it is.
     fn release_thumb(&mut self) {
         if let Self::Thumb { placeholder, .. } = std::mem::replace(self, Self::cold()) {
             *self = Self::Pending { placeholder };
@@ -550,12 +487,8 @@ impl Cell {
 
 /// One grid cell: the source it shows plus its uploaded full-resolution
 /// texture.
-/// The code draws thumbs by cropping a center square, so a resize never
-/// needs a re-decode.
-/// The GPU scales the texture down every frame.
-///
-/// The cell keeps an [`EntrySource`], so a file and a future in-memory source
-/// both sit in a cell.
+/// The code draws thumbs by cropping a center square, so a resize never needs a
+/// re-decode, and the GPU scales the texture down every frame.
 #[derive(Debug)]
 pub struct GridEntry {
     pub source: EntrySource,
@@ -565,37 +498,24 @@ pub struct GridEntry {
     /// What the cell draws now: nothing, its few-byte
     /// [`crate::placeholder::Placeholder`], the decoded thumbnail, or an error
     /// square.
-    /// The thumbnail covers the whole image with the aspect preserved, long
-    /// side `THUMB_LONG_SIDE`, and the grid cell draws it center-cropped.
-    /// A small cell holds the sidecar at [`CELL_LONG_SIDE`] instead, which is
-    /// the same picture at a quarter of the VRAM.
-    /// The cell drops it once it leaves the window, so VRAM stays bounded on
-    /// large directories.
-    /// Full-resolution textures live in `full` only for the image-view keep
-    /// set.
     pub cell: Cell,
-    /// The full-resolution texture.
-    /// The code keeps it only for the open image and its prefetched neighbors
-    /// (see `load_pending`), so opening them is instant.
-    /// It drops as soon as the entry leaves that set.
-    /// The grid view keeps none, so a grid-only session uploads no large
-    /// texture.
+    /// The full-resolution texture, which the code keeps only for the open image
+    /// and its prefetched neighbors (see `load_pending`) and drops as soon as the
+    /// entry leaves that set.
     pub full: Option<Texture>,
     /// A unique, stable id used to match async decode results.
     pub id: u64,
     /// A decode job for this entry is queued or in flight.
     pub queued: bool,
     /// The texture the image view holds now (taken out of the grid).
-    /// The grid puts it back when the view ends and never re-dispatches it
-    /// in between.
+    /// The grid puts it back when the view ends and never re-dispatches it in
+    /// between.
     pub viewing: bool,
-    /// The tiny blurred copy for the `VV_BLUR_BG` background.
-    /// The grid keeps it while the texture is out in the image view.
-    /// The view clones it.
+    /// The tiny blurred copy for the `VV_BLUR_BG` background, kept while the
+    /// texture is out in the image view.
     pub blur: Option<DecodedImage>,
-    /// The source holds more than one plane, which the image view shows as
-    /// book spreads (see the spread column of the surface).
-    /// The cell therefore never keeps a full-res texture: the spread the view
+    /// The source holds more than one plane, which the image view shows as book
+    /// spreads, so the cell never keeps a full-res texture: the spread the view
     /// shows is not the page this cell holds, and the view loads it itself.
     pub no_full: bool,
 }
@@ -613,30 +533,26 @@ pub enum GridAction {
 /// window's cells decode, and whether that set holds full-resolution
 /// textures.
 ///
-/// The three facts travel together because they answer one question, so a
-/// caller names them instead of passing a bool beside a bool that compiles
-/// just as well when swapped.
-/// The indices to decode first stay outside the plan as a slice: that list is
-/// the one fact with a computed length, and a `Copy` value carries no buffer.
+/// The three facts travel together because they answer one question, so a caller
+/// names them instead of passing a bool beside a bool that compiles just as well
+/// when swapped.
+/// The indices to decode first stay outside the plan as a slice, because that is
+/// the one fact with a computed length.
 #[derive(Debug, Clone, Copy, Default)]
 pub struct Plan {
     /// The index of the open image in the image view, and of the selection in
-    /// the grid.
-    /// It is the entry the keep set holds even when the window scrolled away
+    /// the grid: the entry the keep set holds even when the window scrolled away
     /// from it, so the image view opens what the reader last saw.
     pub scan_start: usize,
     /// Whether the cells of the window decode at all.
     /// False dispatches only the priority entries and pauses the rest of the
-    /// window: the image view sets it while the open image still decodes, so
-    /// the visible image gets all the cores.
+    /// window, which is what the image view sets while the open image still
+    /// decodes.
     pub scan: bool,
     /// Whether the keep set holds full-resolution textures: the entry at
     /// `scan_start` plus the priority entries.
     /// The grid view answers false, so a grid-only session uploads thumbnails
-    /// and nothing else: a 50 MP neighbor would otherwise cost 200 MB of VRAM
-    /// and a 30 ms main-thread upload.
-    /// The image view answers true, so the open image and its neighbors open
-    /// at once.
+    /// and nothing else: a 50 MP neighbor would otherwise cost 200 MB of VRAM.
     pub preload_full: bool,
 }
 
@@ -648,8 +564,8 @@ pub struct Grid {
     result_tx: Sender<DecodeResult>,
     result_rx: Receiver<DecodeResult>,
     /// The placeholder pass of a launch (see [`PlaceholderResult`]).
-    /// The sender stays here so [`Grid::start`] can spawn the pass once the
-    /// GPU exists, which is after the window opens.
+    /// The sender stays here so [`Grid::start`] can spawn the pass once the GPU
+    /// exists, which is after the window opens.
     placeholder_tx: Sender<PlaceholderResult>,
     placeholder_rx: Receiver<PlaceholderResult>,
     /// The device handle that lets a decode worker upload its own texture.
@@ -662,31 +578,24 @@ pub struct Grid {
     /// (`Job::want_full`).
     /// Those are the jobs the strict cap counts, because each holds a
     /// full-resolution buffer (up to [`crate::MAX_TEXTURE_SIDE`] squared) until
-    /// the main thread drains it. A thumb-only job holds a thumbnail.
+    /// the main thread drains it.
     inflight_full: usize,
     /// Thumbnail size zoom (1.0 = exact-fill default, and +/- steps it).
     zoom: f32,
     /// The vertical scroll offset, used only when zoomed in past the exact
     /// fill.
     scroll: f32,
-    /// The active Vim-style visual selection, if any.
     visual: Option<Visual>,
-    /// The left-button hold in progress, if any.
     drag: Option<Drag>,
     /// The cached layout, keyed by (entry count, window size, zoom).
-    /// The code recomputes it only when one of those changes, because the
-    /// layout math is O(n).
-    /// The field uses interior mutability because `draw` takes &self.
-    /// The grid is the only owner of the value, so this is a memo of a pure
-    /// function of the key and not shared state: a `&mut self` layout would
-    /// have to reach `draw`, which holds the grid immutably for the whole
-    /// frame.
+    /// The code recomputes it only when one of those changes, because the layout
+    /// math is O(n), and the field uses interior mutability because `draw` takes
+    /// `&self`.
+    /// A `&mut self` layout would have to reach `draw`, which holds the grid
+    /// immutably for the whole frame.
     layout_cache: RefCell<Option<(LayoutKey, Layout)>>,
     /// The `VV_BLUR_BG` gimmick settings, read once.
-    /// Decode workers compute the tiny blurred copy only when the gimmick is
-    /// on, at this size.
     blur: Option<blurbg::Config>,
-    /// The thumbnail cache, shared with every decode worker.
     cache: Arc<Cache>,
 }
 
@@ -696,18 +605,16 @@ fn run_job(
     cache: &Cache,
     uploader: Option<&Uploader>,
 ) -> Result<DecodeOk, SurfaceError> {
-    // A miss is normal and stays silent, because the first launch of a
-    // directory misses once per file.
-    // A job that needs the full image skips the cache: the file decode
-    // carries the thumb as well, so a cache read would only add a read.
-    // An open file is sniffed at decode time, and its path keys the cache.
+    // A miss is normal and stays silent, because the first launch of a directory
+    // misses once per file.
+    // A job that needs the full image skips the cache: the file decode carries
+    // the thumb as well, so a cache read would only add a read.
     let path = job.source.path();
     if !job.want_full
         && let Some(hit) = cache.load(path, job.thumb).ok()
     {
         // The cached thumb already measures the side the job asked for, so the
         // code uploads it as is and the GPU scales it in the cell.
-        // A resample here would copy the buffer for nothing.
         let blur = job.blur.map(|config| config.blur(&hit.thumb));
         return Ok(DecodeOk {
             thumb: ready(hit.thumb, uploader),
@@ -722,8 +629,8 @@ fn run_job(
     }
     let (surface, plane) = job.source.open()?;
     // A multi-plane source (a document) opens as a spread in the image view,
-    // which a cell does not hold: the cell keeps page 0, and the view renders
-    // the spread through its own loader.
+    // which a cell does not hold: the cell keeps page 0, and the view renders the
+    // spread through its own loader.
     let no_full = surface.plane_count() > 1;
     // The plane size is the source size the entry keeps, so a vector file
     // measures its base raster and never its thumbnail.
@@ -733,7 +640,6 @@ fn run_job(
         ImgH::new(bounds.h.round() as u32),
     );
     if !job.want_full || no_full {
-        // Thumbnail only, so no full-resolution texture is needed.
         // A vector file paints the thumbnail size directly; a raster format
         // decodes in full and downscales inside the surface render, on the
         // worker.
@@ -758,8 +664,6 @@ fn run_job(
     let preview =
         crate::downscale_rgba_ref(full.as_rgba(), full.width(), full.height(), THUMB_LONG_SIDE);
     let thumb = store_thumbs(cache, path, preview, image, job.thumb);
-    // The keep-set refill is the only job that carries the full image to the
-    // main thread; otherwise the large buffer drops here.
     let full = job.want_full.then(|| ready(full, uploader));
     Ok(DecodeOk {
         thumb: ready(thumb, uploader),
@@ -774,9 +678,7 @@ fn run_job(
 /// Whether the cell at index `i` keeps its thumbnail this frame.
 ///
 /// It keeps it while the window (or its prefetch row) shows it, and while the
-/// image view holds its full-resolution texture: the open entry and its
-/// neighbors (see [`Plan::preload_full`]).
-/// The open entry keeps its thumbnail even after the grid scrolled away from it,
+/// image view holds its full-resolution texture (see [`Plan::preload_full`]),
 /// because the image view draws that thumbnail while the full image decodes.
 fn keeps_thumb(i: usize, id: u64, visible: &Range<usize>, keep: &HashSet<u64>) -> bool {
     visible.contains(&i) || keep.contains(&id)
@@ -785,8 +687,8 @@ fn keeps_thumb(i: usize, id: u64, visible: &Range<usize>, keep: &HashSet<u64>) -
 /// Whether the cell of `id` keeps its full-resolution texture this frame.
 ///
 /// Only the image view's keep set holds one: nothing outside the image view
-/// draws a whole plane, so a cell the window shows still drops it once it
-/// leaves that set.
+/// draws a whole plane, so a cell the window shows still drops it once it leaves
+/// that set.
 fn keeps_full(id: u64, keep: &HashSet<u64>) -> bool {
     keep.contains(&id)
 }
@@ -794,8 +696,7 @@ fn keeps_full(id: u64, keep: &HashSet<u64>) -> bool {
 /// The render scale that lands the long side of `bounds` on
 /// [`THUMB_LONG_SIDE`].
 ///
-/// The scale never goes past 1.0, so a small picture is not upscaled into its
-/// thumbnail.
+/// The scale never goes past 1.0, so a small picture is not upscaled.
 fn thumb_scale(bounds: crate::surface::Size) -> f32 {
     (THUMB_LONG_SIDE.raw() as f32 / bounds.w.max(bounds.h).max(1.0)).min(1.0)
 }
@@ -803,13 +704,11 @@ fn thumb_scale(bounds: crate::surface::Size) -> f32 {
 /// Put both entries of a fresh decode into the cache, and answer the thumbnail
 /// at `want`.
 ///
-/// `preview` measures [`THUMB_LONG_SIDE`], because that is the size a decode
-/// stops at: the vector backend paints it and a raster backend downscales to
-/// it.
-/// The preview goes into the cache at that size, which the image view reads as
-/// its full-frame placeholder, and the cell sidecar goes in at
-/// [`CELL_LONG_SIDE`], downscaled from the same buffer, so a small cell reads a
-/// quarter of the bytes.
+/// `preview` measures [`THUMB_LONG_SIDE`], the size a decode stops at: the vector
+/// backend paints it and a raster backend downscales to it.
+/// The preview goes into the cache as the image view's full-frame placeholder,
+/// and the cell sidecar goes in at [`CELL_LONG_SIDE`], downscaled from the same
+/// buffer, so a small cell reads a quarter of the bytes.
 /// A cache failure stays silent: the grid already holds the thumbnail, and a
 /// missing cache home is a normal setup.
 fn store_thumbs(
@@ -848,6 +747,8 @@ fn store_thumbs(
 /// covers the rest.
 fn wanted_side(draws: f32, image: (ImgW, ImgH)) -> LongSide {
     let (w, h) = (image.0.raw().max(1) as f32, image.1.raw().max(1) as f32);
+    // A cell the window draws small reads the sidecar, and a bigger one the
+    // preview.
     if draws * (w.max(h) / w.min(h)) > CELL_LONG_SIDE.raw() as f32 {
         THUMB_LONG_SIDE
     } else {
@@ -855,12 +756,11 @@ fn wanted_side(draws: f32, image: (ImgW, ImgH)) -> LongSide {
     }
 }
 
-/// Run one placeholder job on a worker: the cache header, then the DCT
-/// render.
+/// Run one placeholder job on a worker: the cache header, then the DCT render.
+///
 /// A miss is normal (a cold directory, a changed source, the cache off).
-/// A miss on a vector file still measures the source size, so its cell and
-/// the image-view fit know the shape before the decode lands.
-/// A miss anywhere else stays silent, and the grid keeps its grey cell.
+/// A miss on a vector file still measures the source size, so its cell and the
+/// image-view fit know the shape before the decode lands.
 fn run_placeholder(cache: &Cache, path: &Path) -> ((ImgW, ImgH), Option<DecodedImage>) {
     if let Ok((hash, image)) = cache.load_placeholder(path, THUMB_LONG_SIDE) {
         return (image, hash.render());
@@ -915,19 +815,16 @@ impl Grid {
     /// Build a grid over `paths`, in the order given, and start the background
     /// decode worker.
     ///
-    /// [`Grid::from_dir`] hands it a sorted directory listing.
-    /// A single-file launch hands it one path, which is a document that opens
-    /// as spreads: the one cell shows the cover page and ESC still has a grid
-    /// to return to.
+    /// A single-file launch hands it one path, which is a document that opens as
+    /// spreads: the one cell shows the cover page and ESC still has a grid to
+    /// return to.
     #[must_use]
     pub fn from_paths(paths: Vec<PathBuf>) -> Grid {
         let (res_tx, res_rx) = channel::<DecodeResult>();
         let cache = Arc::new(Cache::new());
-        // Where the cache lives, and whether it works at all, is the startup
-        // fact a support report asks for: an off cache and a read-only one both
-        // decode every file again, and nothing else tells them apart.
-        // A directory the user walks back to builds the grid again, so this
-        // `Once` says it once per run.
+        // Where the cache lives, and whether it works at all, is the startup fact
+        // a support report asks for: an off cache and a read-only one both decode
+        // every file again, and nothing else tells them apart.
         CACHE_REPORTED.get_or_init(|| {
             tracing::info!(dir = ?cache.dir(), on = cache.dir().is_some(), "thumbnail cache");
         });
@@ -955,14 +852,11 @@ impl Grid {
     /// Start the background passes that need a device.
     ///
     /// The grid lists a directory before the window opens, because the launch
-    /// title carries the count, and the GPU exists only after the window maps.
-    /// This call therefore starts the placeholder pass, and every decode that
-    /// follows uploads its own texture on its worker.
+    /// title carries the count, and the GPU exists only after the window maps,
+    /// so this call starts the placeholder pass once the device is there.
     ///
-    /// The placeholder pass runs one cheap worker per entry, so the grid paints
-    /// the window before the first decode lands.
-    /// A job reads one header of about 200 bytes and renders 32 px, so the pass
-    /// needs no inflight cap.
+    /// One cheap worker per entry runs it, each reading one header of about 200
+    /// bytes and rendering 32 px, so the pass needs no inflight cap.
     /// Without a cache directory there is no header to read, so the pass stays
     /// off.
     pub fn start(&mut self, uploader: Uploader) {
@@ -1011,19 +905,17 @@ impl Grid {
         }
     }
 
-    /// Drain finished background decodes, which upload textures on the main
-    /// thread, and hand out new jobs for one [`Plan`].
+    /// Drain finished background decodes and hand out new jobs for one [`Plan`].
+    ///
     /// `priority` names the indices to decode first: the selection, or the
     /// neighbors of the open image.
     /// `win` sizes the span of cells that decodes at all (see
     /// [`Self::visible_range`]).
-    /// The function runs every frame and never blocks.
-    /// It skips entries whose texture the image view holds now.
+    /// The function runs every frame, never blocks, and skips entries whose
+    /// texture the image view holds now.
     pub fn load_pending(&mut self, plan: Plan, priority: &[usize], win: (WinW, WinH)) {
-        // Ids that hold a full-resolution texture: the entry the
-        // scan starts at (the open image) plus the prefetch priorities (its
-        // neighbors).
-        // Everything else stores only the thumbnail.
+        // Ids that hold a full-resolution texture: the entry the scan starts at
+        // (the open image) plus the prefetch priorities (its neighbors).
         let keep: HashSet<u64> = if plan.preload_full {
             priority
                 .iter()
@@ -1043,18 +935,16 @@ impl Grid {
         let placeholders = self.drain_placeholders();
         let decodes = self.drain_results(&keep, &visible);
         self.dispatch(plan, priority, &keep, visible, draws);
-        // The directory, not the frame: a placeholder read and a decode both
-        // feed the cache counters and neither lands with the other, so the
-        // report waits for a frame that drained nothing and started nothing.
+        // A placeholder read and a decode both feed the cache counters and
+        // neither lands with the other, so the report waits for a frame that
+        // drained nothing and started nothing.
         if !placeholders && !decodes && self.inflight == 0 {
             self.report_cache();
         }
     }
 
-    /// Report what the cache did for this directory.
-    ///
-    /// One line per settled directory, because a line per file or per frame
-    /// would flood the very filter this is meant to be read under.
+    /// Report what the cache did for this directory, one line per settled
+    /// directory: a frame that drained nothing is the only one that reports.
     fn report_cache(&self) {
         let counts = self.cache.take_counts();
         if counts.total() > 0 {
@@ -1072,11 +962,9 @@ impl Grid {
     ///
     /// The answer says whether anything landed, so the caller reports the cache
     /// on a frame that drained nothing.
-    /// The worker already uploaded its texture, so a whole directory of
-    /// placeholders costs one channel drain and no pixel copy on this thread.
     /// An entry that already holds a thumb or a failure skips the texture, and
-    /// the source dimensions still land, because the image view fits the
-    /// picture before any decode.
+    /// the source dimensions still land, because the image view fits the picture
+    /// before any decode.
     fn drain_placeholders(&mut self) -> bool {
         let mut landed = false;
         while let Ok(res) = self.placeholder_rx.try_recv() {
@@ -1086,8 +974,6 @@ impl Grid {
             };
             let e = &mut self.entries[i];
             if e.width.raw() == 0 && res.image.0.raw() > 0 {
-                // The header carries the source dimensions, so the image view
-                // fits the picture before the first decode lands.
                 e.width = res.image.0;
                 e.height = res.image.1;
             }
@@ -1106,9 +992,6 @@ impl Grid {
 
     /// Land the decode of entry `i`: its thumb, its dimensions, its blur copy
     /// and, for a keep-set entry, its full-resolution texture.
-    ///
-    /// The worker already uploaded both textures, so this call only moves
-    /// handles: a cache hit and a fresh decode cost the same here.
     fn land_thumb(&mut self, i: usize, ok: DecodeOk, keep: &HashSet<u64>) {
         let DecodeOk {
             thumb,
@@ -1121,8 +1004,8 @@ impl Grid {
         let texture = thumb.into_texture();
         let e = &mut self.entries[i];
         if let Some(tex) = texture {
-            // The decoded thumb replaces the placeholder, and keeps it, so a
-            // cell that leaves the window falls back to it.
+            // The decoded thumb keeps the placeholder it replaced, so a cell
+            // that leaves the window falls back to it.
             let placeholder = e.cell.take_placeholder();
             e.cell = Cell::Thumb {
                 tex,
@@ -1146,12 +1029,11 @@ impl Grid {
     }
 
     /// Step 1 of [`Self::load_pending`]: apply finished decodes.
-    /// A failed decode marks its entry as failed (the cell stays visible,
-    /// dimmed, with an error mark) instead of deleting it, so the grid count
-    /// never lies.
+    ///
+    /// A failed decode marks its entry as failed and keeps the cell visible,
+    /// dimmed, with an error mark, so the grid count never lies.
     /// Textures arrive already uploaded, because the decode worker holds the
-    /// device.
-    /// The answer says whether anything landed, like
+    /// device, and the answer says whether anything landed, like
     /// [`Self::drain_placeholders`].
     fn drain_results(&mut self, keep: &HashSet<u64>, visible: &Range<usize>) -> bool {
         let mut landed = false;
@@ -1175,15 +1057,10 @@ impl Grid {
                     full: Some(full),
                     ..
                 }) => {
-                    // Re-decode of an entry that already shows a thumb
-                    // (keep-set refill).
-                    // The cell keeps its thumb, and takes the sharper one a
-                    // preview carries, because the image view draws that thumb
-                    // as its stand-in while the full image decodes.
-                    // The full-res texture lands only if the entry still stays
-                    // in the keep set (the selection possibly moved on
-                    // meanwhile), and the dimensions land either way, because
-                    // the image view fits the picture with them.
+                    // Re-decode of an entry that already shows a thumb, which is
+                    // the keep-set refill: the cell takes the sharper preview,
+                    // because the image view draws that thumb as its stand-in
+                    // while the full image decodes.
                     let e = &mut self.entries[i];
                     e.queued = false;
                     e.width = image.0;
@@ -1211,11 +1088,8 @@ impl Grid {
                     ..
                 }) => {
                     // A cell that already shows a thumb: nothing is left to
-                    // upload, but the source dimensions land, because the
-                    // cached thumb carries them, and a preview that landed
-                    // over a small sidecar replaces it, because the cell now
-                    // draws past that sidecar.
-                    // The image view then fits the picture, not its thumb.
+                    // upload, but a preview that landed over a small sidecar
+                    // replaces it, because the cell now draws past that sidecar.
                     let e = &mut self.entries[i];
                     e.queued = false;
                     e.width = image.0;
@@ -1246,22 +1120,15 @@ impl Grid {
         }
         self.selected = self.selected.min(self.entries.len().saturating_sub(1));
 
-        // Evict the full-res textures that dropped out of the keep set (the
-        // open entry and its neighbors moved on), and the thumbnails of the
-        // cells that left the window.
+        // Evict the full-res textures that dropped out of the keep set, and the
+        // thumbnails of the cells that left the window.
         // The two rules stay apart: the window keeps a thumbnail, and nothing
-        // outside the image view draws a full-resolution plane, so a cell in
-        // the window never holds one.
-        // A warm thumbnail still cost one decode and its pixels of VRAM, so
-        // VRAM follows the window and the directory no longer pays for it.
-        // The GPU context lives on this thread, so unloading is safe.
+        // outside the image view draws a full-resolution plane.
         for (i, e) in self.entries.iter_mut().enumerate() {
             if e.full.is_some() && !keeps_full(e.id, keep) {
                 drop(e.full.take());
             }
             if !keeps_thumb(i, e.id, visible, keep) {
-                // The cell falls back to the placeholder its thumb replaced,
-                // so a scroll back paints a ThumbHash and not a grey square.
                 e.cell.release_thumb();
             }
         }
@@ -1269,35 +1136,26 @@ impl Grid {
     }
 
     /// Step 2 of [`Self::load_pending`]: dispatch new jobs.
+    ///
     /// The code dispatches the `priority` indices first (the selection or the
     /// open image neighbors), then the cells of `visible`, then the keep set,
-    /// because the image view decodes the open entry and its neighbors even
-    /// when the grid scrolled them away.
+    /// because the image view decodes the open entry and its neighbors even when
+    /// the grid scrolled them away.
     /// A cell outside that span never decodes: a directory of a thousand files
     /// costs the window, not the directory.
-    /// Jobs run on the shared rayon pool, so several decodes proceed in
-    /// parallel.
-    /// Each job sends its result back over the channel for `drain_results` to
-    /// upload.
     /// The per-entry checks below (texture present, queued, viewing) make
-    /// revisiting an index from two sources harmless, so the code needs no
-    /// extra dedup bookkeeping: O(1) per entry.
+    /// revisiting an index from two sources harmless, so the code needs no extra
+    /// dedup bookkeeping.
     ///
     /// # The cap
     ///
     /// Only a `want_full` job counts against [`max_inflight`], because only it
-    /// holds a whole plane (up to [`crate::MAX_TEXTURE_SIDE`] squared) until
-    /// this thread drains the result.
-    /// A thumb-only job holds a thumbnail, and the grid keeps a texture for
-    /// every cell the window shows anyway, so piling the span up costs the VRAM
-    /// the window already spends.
+    /// holds a whole plane (up to [`crate::MAX_TEXTURE_SIDE`] squared) until this
+    /// thread drains the result.
     /// That matters because this call runs once per frame, so a cap over every
-    /// job turns the frame rate into a ceiling on how fast a directory loads:
-    /// a thousand warm cells would take `cells / cap` frames, which at a
-    /// vsynced 60 Hz is one second per five hundred files however fast the cache
-    /// answers.
-    /// Rayon's pool, not this counter, is what bounds how many decodes run at
-    /// once.
+    /// job turns the frame rate into a ceiling on how fast a directory loads: a
+    /// thousand warm cells would take `cells / cap` frames.
+    /// Rayon's pool, not this counter, bounds how many decodes run at once.
     fn dispatch(
         &mut self,
         plan: Plan,
@@ -1329,18 +1187,12 @@ impl Grid {
             if e.queued || e.viewing || e.cell.is_failed() {
                 continue;
             }
-            // Decode when there is no thumb yet.
-            // Re-decode a thumb-only entry when it stays in the keep set but
-            // its full-res texture is missing (its decode drained outside
-            // the keep set, so the code dropped the full texture then).
-            // A multi-plane source keeps no full texture at all, so it never
-            // re-decodes for one.
-            // The code never re-decodes thumb-only entries outside the keep
-            // set.
+            // Decode when there is no thumb yet, and re-decode a thumb-only
+            // entry that stays in the keep set while its full-res texture is
+            // missing.
             let wants_full = keep.contains(&e.id) && !e.no_full && e.full.is_none();
             // The cell holds the small sidecar and the window now draws it
-            // bigger: the preview carries the detail an upscaled sidecar
-            // cannot, so it decodes once.
+            // bigger: the preview carries the detail an upscaled sidecar cannot.
             let wanted = wanted_side(draws, (e.width, e.height));
             let wants_preview = e.cell.holds_sidecar() && wanted == THUMB_LONG_SIDE;
             if e.cell.thumb().is_some() && !wants_full && !wants_preview {
@@ -1365,8 +1217,6 @@ impl Grid {
                 } else {
                     wanted
                 },
-                // Only a keep-set entry needs the full texture. A cold entry
-                // outside it decodes for its thumbnail only.
                 want_full: keep.contains(&e.id),
                 blur: self.blur,
             };
@@ -1377,23 +1227,19 @@ impl Grid {
                 let id = job.id;
                 let want_full = job.want_full;
                 let res = run_job(&job, &cache, uploader.as_ref());
-                // Receiver gone (grid dropped): the code discards the
-                // result and the job simply ends.
                 let _ = tx.send(DecodeResult { id, want_full, res });
             });
         }
     }
 
-    /// The index range of the cells the window shows, one row above and one
-    /// row below included.
+    /// The index range of the cells the window shows, one row above and one row
+    /// below included.
     ///
-    /// The window shows whole rows, so one range names every cell it draws,
-    /// and the two rows beside it are the prefetch: a scroll of one row lands
-    /// on thumbs that already decoded.
+    /// The window shows whole rows, so one range names every cell it draws, and
+    /// the two rows beside it are the prefetch: a scroll of one row lands on
+    /// thumbs that already decoded.
     /// At the default zoom the whole directory fits the window, so the range is
     /// every entry.
-    /// The span is what [`Self::load_pending`] decodes and what `drain_results`
-    /// keeps, so VRAM follows the window and not the directory.
     #[must_use]
     fn visible_range(&self, win_w: WinW, win_h: WinH) -> Range<usize> {
         let n = self.entries.len();
@@ -1403,10 +1249,10 @@ impl Grid {
         let l = self.layout(win_w, win_h);
         let pitch = l.cell_h + GAP;
         let win_h = win_h.raw();
-        // The same test `draw` applies to one cell's band: the top of row `r`
-        // is `MARGIN + r * pitch - scroll`, so the row still reaches the window
-        // when that top plus one cell is at or past zero, and it starts before
-        // the bottom edge when that top is at or before `win_h`.
+        // The same test `draw` applies to one cell's band: the top of row `r` is
+        // `MARGIN + r * pitch - scroll`, so the row still reaches the window when
+        // that top plus one cell is at or past zero, and it starts before the
+        // bottom edge when that top is at or before `win_h`.
         let first = ((self.scroll - MARGIN - l.cell_h) / pitch).ceil().max(0.0) as usize;
         let first = first.saturating_sub(1);
         let last = ((self.scroll + win_h - MARGIN) / pitch).floor().max(0.0) as usize;
@@ -1437,9 +1283,8 @@ impl Grid {
         self.entries.iter().position(|e| e.id == id)
     }
 
-    /// Mark the entry with this stable id as failed (e.g. a streaming load
-    /// that errored in the middle).
-    /// The cell stays, dimmed, with an error mark.
+    /// Mark the entry with this stable id as failed (e.g. a streaming load that
+    /// errored in the middle), and keep the cell dimmed with an error mark.
     pub fn mark_failed(&mut self, id: u64, err: DecodeFailure) {
         if let Some(e) = self.entries.iter_mut().find(|e| e.id == id) {
             e.queued = false;
@@ -1447,10 +1292,9 @@ impl Grid {
         }
     }
 
-    /// The indices of the grid neighbors of `sel` (left, right, up, down, in
-    /// that order), as prefetch priority.
+    /// The indices of the grid neighbors of `sel` (left, right, up, down, in that
+    /// order), as prefetch priority, without duplicates or out-of-range indices.
     /// The function needs the window size for the column count.
-    /// It skips duplicates and out-of-range indices.
     #[must_use]
     pub fn prefetch_neighbors(&self, sel: usize, win_w: WinW, win_h: WinH) -> Vec<usize> {
         let n = self.entries.len();
@@ -1475,10 +1319,8 @@ impl Grid {
         v
     }
 
-    /// Scroll the selection into view.
-    /// The code uses this when it sets the selection (or the layout changed)
-    /// from outside the navigation code, for example when returning to the
-    /// grid from image view, or after a +/- zoom step.
+    /// Scroll the selection into view, for a selection set outside the
+    /// navigation code: returning to the grid from image view, or a +/- zoom.
     pub fn ensure_visible(&mut self, win_w: WinW, win_h: WinH) {
         if self.entries.is_empty() {
             return;
@@ -1499,29 +1341,23 @@ impl Grid {
     }
 
     /// Grid navigation.
-    /// h/j/k/l and the arrows move the selection, with auto-repeat while
-    /// held at the X server rate (xset r rate).
-    /// g/G jump to the first or last image.
-    /// Enter opens the selected image and q quits.
-    /// `v`, `V`, and `Ctrl+v` start (or stop) the charwise, linewise, and
-    /// blockwise visual selection at the current cell.
-    /// A press for another mode keeps the anchor, so the line selection
-    /// covers every row from the anchor row to the cursor row.
-    /// `o` swaps the anchor and the cursor, as in Vim.
-    /// ESC clears the visual selection, and stays inert when there is none,
-    /// because the grid is the home view.
-    /// `step` scales one press: Shift passes
-    /// [`crate::SHIFT_SPEED_MULTIPLIER`], so the selection jumps that many
-    /// cells.
-    /// A held left button that travels over the grid starts a blockwise
-    /// visual selection from the press cell, like `Ctrl+v`.
     ///
+    /// h/j/k/l and the arrows move the selection, with auto-repeat while held at
+    /// the X server rate (xset r rate), `g`/`G` jump to the first or last image,
+    /// Enter opens the selected image and `q` quits.
+    /// `v`, `V` and `Ctrl+v` start or stop the charwise, linewise and blockwise
+    /// visual selection at the current cell, `o` swaps the anchor and the cursor
+    /// as in Vim, and ESC clears the selection and stays inert without one,
+    /// because the grid is the home view.
+    /// `step` scales one press: Shift passes [`crate::SHIFT_SPEED_MULTIPLIER`], so
+    /// the selection jumps that many cells.
+    /// A held left button that travels over the grid starts a blockwise visual
+    /// selection from the press cell, like `Ctrl+v`.
     ///
     /// `None` means no action this frame.
     //
-    // One frame input pipeline (queue drain, repeat, zoom, scroll,
-    // navigation, mouse) is intentionally linear.
-    // See main() too.
+    // One frame input pipeline (queue drain, repeat, zoom, scroll, navigation,
+    // mouse) is intentionally linear. See main() too.
     #[allow(clippy::too_many_lines)]
     pub fn handle_input(
         &mut self,
@@ -1533,11 +1369,9 @@ impl Grid {
         if self.entries.is_empty() {
             return None;
         }
-        // Read the frame's edge set, not a polled held state.
-        // A press whose release lands within the same frame is invisible to a
-        // held-state poll (0 -> 0 nets out), and a crisp Enter tap fits inside
-        // one stalled frame.
-        // The input layer records every event, so nothing is lost.
+        // Read the frame's edge set, not a polled held state: a press whose
+        // release lands within the same frame nets out to 0 -> 0 there, and a
+        // crisp Enter tap fits inside one stalled frame.
         let mut enter = false;
         let mut quit = false;
         let mut left = false;
@@ -1563,8 +1397,6 @@ impl Grid {
                 KeyCode::Escape => escape = true,
                 KeyCode::KeyV => {
                     // Vim: `v` charwise, `V` linewise, `Ctrl+v` blockwise.
-                    // The same key again ends the visual selection, and a
-                    // different key switches its mode in place.
                     let mode = if input.is_key_down(KeyCode::ControlLeft)
                         || input.is_key_down(KeyCode::ControlRight)
                     {
@@ -1614,14 +1446,9 @@ impl Grid {
                 _ => {}
             }
         }
-        // Some input setups (IMEs, unusual X11 input methods) deliver Enter
-        // as a character event ('\n'/ '\r') instead of, or in addition to, a
-        // key-press event.
-        // The code accepts both.
-        // This drain also covers the +/- zoom characters, so nothing piles
-        // up.
-        // The code drains the queue every frame, so unmatched chars never
-        // accumulate.
+        // Some input setups (IMEs, unusual X11 input methods) deliver Enter as a
+        // character event (`\n`/`\r`) instead of, or in addition to, a key-press
+        // event, so the code accepts both.
         for typed in input.typed() {
             match typed.text {
                 '\n' | '\r' => enter = true,
@@ -1630,13 +1457,9 @@ impl Grid {
                 _ => {}
             }
         }
-        // +/- zoom the thumbnails (the same 25% steps and key detection as
-        // the image-view free zoom: the US-layout =/- keycodes, numpad
-        // included, plus the typed character for non-US layouts).
-        // The default zoom is the exact-fill layout.
-        // Zooming out re-fits with more, smaller thumbnails (still an exact
-        // fill).
-        // Zooming in overflows the window vertically and enables scrolling.
+        // +/- zoom the thumbnails, with the same key detection as the image-view
+        // free zoom: the US-layout =/- keycodes, numpad included, plus the typed
+        // character for non-US layouts.
         let n = self.entries.len();
         let mut follow = false;
         if let Some(mode) = start_visual {
@@ -1664,17 +1487,14 @@ impl Grid {
         let l = self.layout(win.0, win.1);
         let (cols, side) = (l.cols, l.side);
         let scroll_max = (l.content_h - win_h).max(0.0);
-        // Mouse wheel scrolls the grid (only meaningful once zoomed in past
-        // the exact-fill layout, where nothing overflows).
+        // Mouse wheel scrolls the grid, which only does something once zoomed in
+        // past the exact-fill layout.
         let wheel = input.wheel_move();
         if wheel != 0.0 && scroll_max > 0.0 {
             self.scroll = (self.scroll - wheel * (side + GAP) * 3.0).clamp(0.0, scroll_max);
         }
         let old_sel = self.selected;
         let mut sel = self.selected;
-        // `step` scales every press: Shift passes
-        // [`crate::SHIFT_SPEED_MULTIPLIER`], so one press moves that many
-        // cells.
         // The selection stays inside the entry list.
         let s = step.max(1) as usize;
         let cols_i = cols as i128;
@@ -1699,14 +1519,13 @@ impl Grid {
             sel = n - 1;
         }
         self.selected = sel;
-        // `o` swaps the anchor and the cursor, so the far end keeps growing
-        // the selection, as in Vim.
+        // `o` swaps the anchor and the cursor, so the far end keeps growing the
+        // selection, as in Vim.
         if swap_ends && let Some(v) = self.visual.as_mut() {
             v.anchor = std::mem::replace(&mut self.selected, v.anchor);
         }
         // Keep the selection on screen after it moved or the layout changed
-        // under it (+/- zoom).
-        // The code leaves manual wheel scrolling untouched.
+        // under it (+/- zoom), and leave manual wheel scrolling untouched.
         if self.selected != old_sel || follow {
             self.ensure_visible(win.0, win.1);
         }
@@ -1716,21 +1535,12 @@ impl Grid {
         if quit {
             return Some(GridAction::Quit);
         }
-        // Mouse: a click selects a cell.
-        // Clicking the already-selected cell opens it (first click selects,
-        // second opens, in the nsxiv style).
-        // `f` opens the cell under the cursor directly (a double-click
-        // without the clicking: select and open in one step).
-        //
-        // A held left button that travels over the grid starts a blockwise
-        // visual selection from the cell where the press landed, so a drag
-        // selects a rectangle exactly like `Ctrl+v`.
-        // A drag that ends where it started is still a plain click, and a
-        // click on the cursor cell still opens it.
+        // Mouse: a click selects a cell, and clicking the already-selected cell
+        // opens it (first click selects, second opens, in the nsxiv style).
         let mouse = input.cursor_position();
         let left_down = input.is_button_down(MouseButton::Left);
-        // A release ends the hold. The code clears on the held state, not on
-        // the release edge, so a frame that returns early never leaves a
+        // A release ends the hold, and the code clears on the held state rather
+        // than on the release edge, so a frame that returns early never leaves a
         // stale hold behind.
         if !left_down {
             self.drag = None;
@@ -1749,8 +1559,8 @@ impl Grid {
             && let Some(idx) = self.cell_at(mouse, win.0, win.1)
             && idx != drag.anchor
         {
-            // The press already selected the anchor cell, so a travel to a
-            // second cell starts the block there.
+            // The press already selected the anchor cell, so a travel to a second
+            // cell starts the block there.
             self.visual = Some(Visual {
                 mode: VisualMode::Block,
                 anchor: drag.anchor,
@@ -1787,10 +1597,6 @@ impl Grid {
     }
 
     /// Draw every visible thumbnail cell.
-    ///
-    /// An empty grid draws nothing: the window title already carries the count
-    /// (`(0 image(s)) – <dir> – versatile-viewer`), so the grid needs no text
-    /// layer to say it.
     pub fn draw(&self, r: &mut Renderer, win: (WinW, WinH)) {
         let win_h = win.1.raw();
         if self.entries.is_empty() {
@@ -1799,8 +1605,6 @@ impl Grid {
         let l = self.layout(win.0, win.1);
         let (cols, cw, ch, side) = (l.cols, l.cell_w, l.cell_h, l.side);
         let visual = self.visual;
-        // A visual selection dims every cell outside it, so the selected set
-        // stands out. Plain cursor marking dims nothing.
         let dim_others = visual.is_some();
         // A recolored page's paper is the window background, which is also what
         // the gaps between cells show, so a themed cell needs a plate to end
@@ -1812,7 +1616,7 @@ impl Grid {
             let row = i / cols;
             let cx = MARGIN + col as f32 * (cw + GAP);
             let cy = MARGIN + row as f32 * (ch + GAP) - self.scroll;
-            // Offscreen (scrolled out) cells: skip the draw work.
+            // A cell scrolled out of the window skips the draw work.
             if cy + ch < 0.0 || cy > win_h {
                 continue;
             }
@@ -1830,24 +1634,17 @@ impl Grid {
                 r.fill_rect(dim::rect(cx, cy, cw, ch), PLATE.tint(tint));
             }
             if let Some(tex) = e.cell.thumb() {
-                // The thumb texture keeps the aspect ratio of the image.
-                // The square cell shows its center crop (draw-time crop, so a
-                // resize never needs a re-decode).
                 let src = dim::center_square(dim::whole(tex.width() as f32, tex.height() as f32));
                 r.texture_pro(tex, src, thumb, Turn::NONE, tint, Filter::Linear);
             } else if e.cell.is_failed() {
-                // Decode failed: dim red placeholder with an error mark.
-                // The file stays visible instead of vanishing silently.
                 r.fill_rect(thumb, Color::new(72, 26, 26, 255).tint(tint));
                 draw_failure_mark(r, thumb, tint);
             } else if let Some(tex) = e.cell.placeholder() {
-                // The few-byte ThumbHash placeholder, until the decoded thumb
-                // lands.
-                // It holds the whole image, so the draw crops it like a thumb.
+                // The few-byte ThumbHash placeholder, which holds the whole
+                // image, so the draw crops it like a thumb.
                 let src = dim::center_square(dim::whole(tex.width() as f32, tex.height() as f32));
                 r.texture_pro(tex, src, thumb, Turn::NONE, tint, Filter::Linear);
             } else {
-                // Still decoding: placeholder square.
                 r.fill_rect(thumb, Color::new(28, 28, 28, 255).tint(tint));
             }
             if in_selection {
@@ -1859,15 +1656,14 @@ impl Grid {
 
 /// Draw the ring that marks a selected cell: black outside, white inside.
 ///
-/// A ring of one color — white, or the complement of the picture it covers —
-/// disappears on a picture of that color, and every thumbnail is something: a
-/// document's page is white, a photograph can be any shade, and the complement
-/// of a mid-grey page is the same mid-grey.
+/// A ring of one color, whether white or the complement of the picture it
+/// covers, disappears on a picture of that color: a document's page is white, a
+/// photograph can be any shade, and the complement of a mid-grey page is the
+/// same mid-grey.
 /// No formula of the pixels can avoid that, because a continuous map of the
 /// color cube onto itself leaves some color where it was (the complement leaves
 /// the whole 50% diagonal), and a hue rotation leaves a grey page grey.
-/// Two tones answer it without reading the picture: whichever band the page
-/// matches, the other one stands against it.
+/// Two tones answer it without reading the picture.
 fn draw_selection_ring(r: &mut Renderer, thumb: Rect) {
     let band = SELECTION_RING / 2.0;
     r.stroke_rect(thumb, band, Color::BLACK);
@@ -1881,10 +1677,8 @@ fn draw_selection_ring(r: &mut Renderer, thumb: Rect) {
     r.stroke_rect(inner, band, Color::WHITE);
 }
 
-/// Draw the failure mark of a cell whose decode failed.
-///
-/// The mark is an exclamation built from two rectangles: a bar and a dot.
-/// The grid owns no font, so the cell shows a shape instead of a glyph.
+/// Draw the failure mark of a cell whose decode failed: an exclamation built from
+/// two rectangles, a bar and a dot, because the grid owns no font.
 fn draw_failure_mark(r: &mut Renderer, thumb: Rect, tint: Color) {
     let color = Color::new(214, 92, 92, 255).tint(tint);
     let stroke = (thumb.width() * 0.08).max(2.0);
@@ -1900,8 +1694,7 @@ fn draw_failure_mark(r: &mut Renderer, thumb: Rect, tint: Color) {
 ///
 /// `delta` is the index change of a single step: -1 and +1 for h and l, and
 /// -cols and +cols for k and j.
-/// The result stays inside `0..n`, and it clamps instead of wrapping.
-/// A step of 0 counts as 1.
+/// The result stays inside `0..n` and clamps instead of wrapping.
 #[must_use]
 fn step_selection(sel: usize, n: usize, step: usize, delta: i128) -> usize {
     if n == 0 {
@@ -1917,14 +1710,11 @@ fn step_selection(sel: usize, n: usize, step: usize, delta: i128) -> usize {
 /// The list is the formats this build routes by content, plus every path a
 /// converter rule of this process claims (`src/convert.rs`), so a configured
 /// format appears in the grid too.
-/// A PDF carries no image extension but opens as a page grid, so the filter
-/// accepts it too.
-/// A `.treemap` carries no content but opens as a map, so the filter accepts
-/// it beside the pictures of a directory.
-/// A format with no rule of its own stays out: the viewer names no program of
-/// the user, so a `.typ` source or a `.mmd` diagram lists only when a rule
-/// claims it, while a `.dot` graph lists through the built-in rule of
-/// [`crate::dot`].
+/// A PDF and a `.treemap` carry no image content the viewer reads but both open,
+/// so the filter accepts them beside the pictures.
+/// A format with no rule of its own stays out: a `.typ` source or a `.mmd`
+/// diagram lists only when a rule claims it, while a `.dot` graph lists through
+/// the built-in rule of [`crate::dot`].
 fn is_image_path(path: &Path) -> bool {
     is_image_path_in(path, crate::convert::rules())
 }
@@ -1960,11 +1750,11 @@ fn is_image_extension(path: &Path) -> bool {
     })
 }
 
-/// The largest exact-fill square thumbnail side for `n` entries in an
-/// `aw` x `ah` available area.
-/// The code takes the best over all column counts.
-/// Ties prefer the column count whose cells stay closest to square, that is,
-/// the least empty space.
+/// The largest exact-fill square thumbnail side for `n` entries in an `aw` x `ah`
+/// available area.
+///
+/// The code takes the best over all column counts, and ties prefer the column
+/// count whose cells stay closest to square.
 /// This is also the zoom-1.0 reference size for +/- zooming.
 fn best_fill_side(n: usize, aw: f32, ah: f32) -> f32 {
     let n = n.max(1);
@@ -1983,26 +1773,19 @@ fn best_fill_side(n: usize, aw: f32, ah: f32) -> f32 {
     best_side
 }
 
-/// Compute the grid layout for `n` entries at zoom `zoom` (1.0 = default):
-/// how many columns, the cell size, the square thumbnail side, and the total
-/// content height.
-/// The content height can exceed the window when zoomed in, and the caller
-/// scrolls by the excess.
+/// Compute the grid layout for `n` entries at zoom `zoom` (1.0 = default): how
+/// many columns, the cell size, the square thumbnail side, and the total content
+/// height, which can exceed the window when zoomed in.
 ///
 /// At the default zoom the layout is the exact fill described in
-/// [`best_fill_side`].
-/// Cells divide the available space, so the grid spans the whole window in
-/// both dimensions.
-///
-/// Zooming out shrinks the target thumbnail side and picks the column count
-/// whose fill-derived side lands closest to it.
-/// The grid still spans the window exactly, now with more smaller thumbnails.
-///
-/// Zooming in grows the target side past the largest exact-fill size, so the
-/// rows no longer fit vertically.
-/// Cells stay square at the target side and columns stretch a little so the
-/// grid still spans the width.
-/// Rows overflow and the caller scrolls.
+/// [`best_fill_side`], because the cells divide the available space and the grid
+/// spans the whole window in both dimensions.
+/// Zooming out shrinks the target thumbnail side and picks the column count whose
+/// fill-derived side lands closest to it, so the grid still spans the window
+/// exactly, now with more smaller thumbnails.
+/// Zooming in grows the target side past the largest exact-fill size: cells stay
+/// square at the target side, columns stretch a little so the grid still spans
+/// the width, and the rows overflow for the caller to scroll.
 fn grid_layout_at(n: usize, win_w: f32, win_h: f32, zoom: f32) -> Layout {
     let n = n.max(1);
     let aw = (win_w - 2.0 * MARGIN).max(1.0);
@@ -2011,11 +1794,8 @@ fn grid_layout_at(n: usize, win_w: f32, win_h: f32, zoom: f32) -> Layout {
     let base = best_fill_side(n, aw, ah);
     let target = (base * zoom).max(GRID_MIN_SIDE);
     if target <= base {
-        // Exact fill: pick the column count whose fill-derived side is
-        // closest to the target (at zoom 1.0 this reproduces the exact-fill
-        // optimum).
-        // Ties prefer the least empty space, that is, the smaller
-        // max(cw, ch)).
+        // Exact fill: pick the column count whose fill-derived side is closest to
+        // the target, and prefer the smaller max(cw, ch) on a tie.
         let mut best = (1usize, aw, ah);
         let mut best_key = (f32::INFINITY, f32::INFINITY);
         for cols in 1..=n {
@@ -2039,9 +1819,8 @@ fn grid_layout_at(n: usize, win_w: f32, win_h: f32, zoom: f32) -> Layout {
             content_h,
         }
     } else {
-        // Overflow: square cells at the target side, as many columns as fit
-        // the width.
-        // The rows scroll vertically.
+        // Overflow: square cells at the target side, as many columns as fit the
+        // width, and the rows scroll vertically.
         let target = target.min(aw.min(ah));
         let cols = (((aw + GAP) / (target + GAP)).floor() as usize).clamp(1, n);
         let cw = ((aw - (cols - 1) as f32 * GAP) / cols as f32).max(target);
@@ -2092,17 +1871,15 @@ mod tests {
         // The second job takes the cached thumbnail and decodes nothing.
         let hit = run_job(&job, &cache, None).expect("cache hit");
         assert!(hit.full.is_none());
-        // The entry is raw, so the hit hands back the pixels the decode
-        // uploaded, sample for sample.
+        // The entry is raw, so the hit hands back the same samples.
         assert_eq!(hit.thumb.dims(), miss.thumb.dims());
         assert_eq!(
             hit.thumb.pixels().unwrap().as_rgba(),
             miss.thumb.pixels().unwrap().as_rgba()
         );
-        // The hit still reports the source dimensions, so the image view fits
-        // the picture and not the cached thumb.
+        // The hit still reports the source dimensions, so the image view fits the
+        // picture and not the cached thumb.
         assert_eq!(hit.image, miss.image);
-        // A keep-set job ignores the cache, because it needs the full image.
         let keep = Job {
             want_full: true,
             ..job
@@ -2129,8 +1906,7 @@ mod tests {
             want_full: false,
             blur: None,
         };
-        // The cold cell decodes once and fills both entries, then answers the
-        // side it was asked for.
+        // The cold cell decodes once and fills both entries.
         let miss = run_job(&job, &cache, None).expect("decode");
         assert_eq!(miss.thumb.dims(), (128, 128), "a small cell takes 128 px");
         assert_eq!(miss.thumb_side, CELL_LONG_SIDE);
@@ -2143,7 +1919,6 @@ mod tests {
             cache.load(&png, THUMB_LONG_SIDE).is_ok(),
             "the decode stores the preview as well"
         );
-        // Both sizes then read from the cache, and the raw one is exact.
         let _ = cache.take_counts();
         let raw = run_job(&job, &cache, None).expect("cache hit");
         assert_eq!(raw.thumb.dims(), (128, 128));
@@ -2152,7 +1927,6 @@ mod tests {
             raw.thumb.pixels().unwrap().as_rgba()[..4],
             [12, 34, 56, 255]
         );
-        // A cell the window draws past the sidecar asks for the preview.
         let big = Job {
             thumb: THUMB_LONG_SIDE,
             ..job
@@ -2173,11 +1947,10 @@ mod tests {
         let photo = (ImgW::new(3000), ImgH::new(2000));
         let panorama = (ImgW::new(10000), ImgH::new(1000));
         // A many-file grid draws small cells, which the sidecar covers for a
-        // square or a 3:2 image.
+        // square or a 3:2 image, and a square image spends the whole long side on
+        // the cell, so the sidecar covers a cell up to its own size.
         assert_eq!(wanted_side(48.0, square), CELL_LONG_SIDE);
         assert_eq!(wanted_side(48.0, photo), CELL_LONG_SIDE);
-        // A square image spends the whole long side on the cell, so the
-        // sidecar covers a cell up to its own size.
         assert_eq!(
             wanted_side(CELL_LONG_SIDE.raw() as f32, square),
             CELL_LONG_SIDE
@@ -2186,15 +1959,12 @@ mod tests {
             wanted_side(CELL_LONG_SIDE.raw() as f32 + 1.0, square),
             THUMB_LONG_SIDE
         );
-        // A 3:2 photo crops a square of 85 px out of a 128 px sidecar, so the
-        // cell needs the preview before a square image does.
+        // A 3:2 photo crops a square of 85 px out of a 128 px sidecar, so the cell
+        // needs the preview before a square image does, and a panorama never has
+        // enough short side at all.
         assert_eq!(wanted_side(80.0, photo), CELL_LONG_SIDE);
         assert_eq!(wanted_side(100.0, photo), THUMB_LONG_SIDE);
-        // A panorama never has enough short side, so it takes the preview
-        // even in a small cell.
         assert_eq!(wanted_side(48.0, panorama), THUMB_LONG_SIDE);
-        // A cell whose header has not landed yet counts as square, which the
-        // decode corrects.
         assert_eq!(
             wanted_side(100.0, (ImgW::new(0), ImgH::new(0))),
             CELL_LONG_SIDE
@@ -2223,14 +1993,14 @@ mod tests {
         };
         let miss = run_job(&job, &cache, None).expect("decode");
         assert!(miss.full.is_none());
-        // The thumbnail paints at the cell size, and the entry keeps the
-        // base raster size, clamped up to the minimum side.
+        // The thumbnail paints at the cell size, and the entry keeps the base
+        // raster size, clamped up to the minimum side.
         assert_eq!(miss.thumb.dims(), (256, 128));
         assert_eq!(miss.image, (ImgW::new(1024), ImgH::new(512)));
         let hit = run_job(&job, &cache, None).expect("cache hit");
         assert_eq!(hit.image, miss.image);
-        // The keep-set refill paints the base raster, so the open image zooms
-        // on more pixels than the cell shows.
+        // The keep-set refill paints the base raster, so the open image zooms on
+        // more pixels than the cell shows.
         let keep = Job {
             want_full: true,
             ..job
@@ -2254,13 +2024,12 @@ mod tests {
             </svg>"##,
         )
         .unwrap();
-        // A cache directory with no entry for the file: a cold launch.
+        // A cache directory with no entry for the file is a cold launch.
         let cache = Cache::in_dir(dir.path().join("cache"));
         let (image, rgba) = run_placeholder(&cache, &svg);
         assert_eq!(image, (ImgW::new(1024), ImgH::new(341)));
         assert!(rgba.is_none(), "a cold cell keeps the grey cell");
-        // A raster file still reports nothing, because its decode carries the
-        // size.
+        // A raster file reports nothing, because its decode carries the size.
         let png = dir.path().join("photo.png");
         image::RgbaImage::from_pixel(4, 2, image::Rgba([9, 9, 9, 255]))
             .save(&png)
@@ -2287,7 +2056,7 @@ mod tests {
 
     #[test]
     fn grid_layout_default_single_image_fills_smaller_side() {
-        // One image, 100x100 window, 8px margin -> 84x84 cell and thumb.
+        // One image in a 100x100 window with an 8px margin: 84x84 cell and thumb.
         let l = grid_layout_at(1, 100.0, 100.0, 1.0);
         assert_eq!(l.cols, 1);
         assert_eq!(l.cell_w, 84.0);
@@ -2298,9 +2067,8 @@ mod tests {
 
     #[test]
     fn grid_layout_default_spans_full_window() {
-        // At the default zoom, the code sizes cells to divide the available
-        // space, so the grid must span the whole window in both dimensions
-        // and the content height must equal the window height.
+        // At the default zoom the cells divide the available space, so the grid
+        // spans the whole window in both dimensions.
         for (n, win_w, win_h) in [(1, 100.0, 100.0), (7, 1200.0, 700.0), (100, 1600.0, 900.0)] {
             let l = grid_layout_at(n, win_w, win_h, 1.0);
             let rows = n.div_ceil(l.cols);
@@ -2324,9 +2092,8 @@ mod tests {
 
     #[test]
     fn grid_layout_zoom_out_keeps_exact_fill_with_smaller_thumbs() {
-        // 9 images in a 640x640 window: default is 3x3 with ~208px thumbs.
-        // Zooming out must shrink the thumbs, add columns, and still span
-        // the window exactly (no scrolling).
+        // 9 images in a 640x640 window: the default is 3x3 with ~208px thumbs,
+        // and zooming out shrinks them and adds columns without scrolling.
         let default = grid_layout_at(9, 640.0, 640.0, 1.0);
         let l = grid_layout_at(9, 640.0, 640.0, 0.8);
         assert!(
@@ -2348,8 +2115,7 @@ mod tests {
     #[test]
     fn grid_layout_zoom_in_overflows_and_grows_thumbs() {
         // Zooming in grows thumbs past the largest exact-fill size: fewer
-        // columns, square thumbs at the zoomed size, content taller than
-        // the window (scrollable).
+        // columns, square thumbs, content taller than the window.
         let default = grid_layout_at(9, 640.0, 640.0, 1.0);
         let l = grid_layout_at(9, 640.0, 640.0, 2.0);
         assert!(
@@ -2372,15 +2138,14 @@ mod tests {
 
     #[test]
     fn visual_mode_switch_keeps_the_anchor() {
-        // 3x3 grid: start charwise on row 0, move the cursor two rows down,
-        // then press V. The line selection must cover rows 0..=2.
+        // Start charwise on row 0 of a 3x3 grid, move the cursor two rows down,
+        // then press V.
         let v = Visual::pressed(None, VisualMode::Char, 1).unwrap();
         let v = Visual::pressed(Some(v), VisualMode::Line, 7).unwrap();
         assert_eq!(v.anchor, 1);
         assert_eq!(v.mode, VisualMode::Line);
         let picked: Vec<usize> = (0..9).filter(|&i| v.contains(i, 7, 3)).collect();
         assert_eq!(picked, (0..9).collect::<Vec<_>>());
-        // The same mode again ends the selection.
         assert!(Visual::pressed(Some(v), VisualMode::Line, 7).is_none());
     }
 
@@ -2390,10 +2155,9 @@ mod tests {
             mode: VisualMode::Char,
             anchor: 4,
         };
-        // 3x3 grid: cursor below and to the right of the anchor.
+        // A 3x3 grid, with the cursor below and to the right of the anchor.
         let picked: Vec<usize> = (0..9).filter(|&i| v.contains(i, 7, 3)).collect();
         assert_eq!(picked, vec![4, 5, 6, 7]);
-        // The range works in both directions.
         let picked: Vec<usize> = (0..9).filter(|&i| v.contains(i, 2, 3)).collect();
         assert_eq!(picked, vec![2, 3, 4]);
     }
@@ -2404,10 +2168,9 @@ mod tests {
             mode: VisualMode::Line,
             anchor: 4,
         };
-        // 3x3 grid: rows 1..=2, every column.
+        // A 3x3 grid: rows 1..=2, every column.
         let picked: Vec<usize> = (0..9).filter(|&i| v.contains(i, 6, 3)).collect();
         assert_eq!(picked, vec![3, 4, 5, 6, 7, 8]);
-        // The cursor in the same row selects that row only.
         let picked: Vec<usize> = (0..9).filter(|&i| v.contains(i, 3, 3)).collect();
         assert_eq!(picked, vec![3, 4, 5]);
     }
@@ -2418,10 +2181,9 @@ mod tests {
             mode: VisualMode::Block,
             anchor: 1,
         };
-        // 3x3 grid: anchor column 1, cursor column 2, rows 0..=2.
+        // A 3x3 grid, with the anchor in column 1 and the cursor in column 2.
         let picked: Vec<usize> = (0..9).filter(|&i| v.contains(i, 8, 3)).collect();
         assert_eq!(picked, vec![1, 2, 4, 5, 7, 8]);
-        // A narrower block over two rows.
         let picked: Vec<usize> = (0..9).filter(|&i| v.contains(i, 4, 3)).collect();
         assert_eq!(picked, vec![1, 4]);
     }
@@ -2469,7 +2231,6 @@ mod tests {
             grid.prefetch_neighbors(4, WinW::new(640.0), WinH::new(640.0)),
             vec![3, 5, 1, 7]
         );
-        // Top-left corner: only right (1) and down (3) exist.
         assert_eq!(
             grid.prefetch_neighbors(0, WinW::new(640.0), WinH::new(640.0)),
             vec![1, 3]
@@ -2478,8 +2239,7 @@ mod tests {
 
     /// A grid over `n` paths that no test opens, with its own cache directory.
     ///
-    /// The paths do not exist, so a job this test dispatches fails on a worker
-    /// and the grid never writes an entry.
+    /// The paths do not exist, so a job this test dispatches fails on a worker.
     fn grid_of(n: usize, dir: &Path) -> Grid {
         let entries = (0..n)
             .map(|i| GridEntry {
@@ -2509,16 +2269,15 @@ mod tests {
 
     /// The span names every cell the window draws, plus one row each side.
     ///
-    /// The grid walks a whole directory only when the window holds it: zoomed
-    /// in, a cell nobody can see waits for the scroll instead of decoding.
+    /// The grid walks a whole directory only when the window holds it: zoomed in,
+    /// a cell nobody can see waits for the scroll instead of decoding.
     #[test]
     fn visible_range_covers_the_window_and_one_row_each_side() {
         let n = 100;
         let dir = TempDir::new().unwrap();
         let mut grid = grid_of(n, dir.path());
         let (w, h) = (WinW::new(800.0), WinH::new(600.0));
-        // The default zoom fills the window with the whole directory, so every
-        // cell is on screen and every cell decodes.
+        // The default zoom fills the window with the whole directory.
         assert_eq!(grid.visible_range(w, h), 0..n, "the default zoom fits");
         for (zoom, scrolled) in [(2.0f32, 0.0f32), (2.0, 0.35), (2.0, 1.0), (3.0, 0.6)] {
             grid.zoom = zoom;
@@ -2527,7 +2286,8 @@ mod tests {
             grid.scroll = (l.content_h - h.raw()).max(0.0) * scrolled;
             let span = grid.visible_range(w, h);
             let rows = n.div_ceil(l.cols);
-            // The rows whose band meets the window, the test the draw applies.
+            // The rows whose band meets the window, which is the test the draw
+            // applies.
             let shown: Vec<usize> = (0..rows)
                 .filter(|&r| {
                     let top = MARGIN + r as f32 * pitch - grid.scroll;
@@ -2544,8 +2304,7 @@ mod tests {
                     );
                 }
             }
-            // And never more than one row beyond them, so a scroll of one row
-            // lands on thumbs that already decoded.
+            // And never more than one row beyond them.
             let first = shown.first().unwrap() * l.cols;
             let last = ((shown.last().unwrap() + 2) * l.cols).min(n);
             assert_eq!(span, first.saturating_sub(l.cols)..last, "zoom {zoom}");
@@ -2598,9 +2357,6 @@ mod tests {
     /// The frame rate is not a ceiling on how fast a directory loads: one
     /// `dispatch` hands out the whole span, because a thumb-only job holds a
     /// thumbnail and nothing bigger.
-    /// The cap is what once made a warm thousand-file grid cost `cells / cores`
-    /// frames, which is one second per five hundred files at a vsynced 60 Hz
-    /// however fast the cache answered.
     #[test]
     fn a_whole_warm_directory_dispatches_in_one_call() {
         let dir = TempDir::new().unwrap();
@@ -2626,8 +2382,6 @@ mod tests {
 
     /// The cap counts the jobs that carry a whole plane, and only those: the
     /// cells beside them decode without waiting for it.
-    /// A keep-set entry the cap turned away stays unqueued, so the next frame
-    /// offers it again.
     #[test]
     fn the_full_resolution_cap_counts_only_the_whole_planes() {
         let dir = TempDir::new().unwrap();
@@ -2692,8 +2446,6 @@ mod tests {
         // plain list leaves them out.
         assert!(!is_image_extension(Path::new("doc.typ")));
         assert!(!is_image_extension(Path::new("DOC.TYP")));
-        // A Mermaid source needs a converter rule, so the plain list leaves
-        // it out.
         assert!(!is_image_extension(Path::new("diagram.mmd")));
         assert!(!is_image_extension(Path::new("DIAGRAM.MMD")));
         assert!(!is_image_extension(Path::new("notes.txt")));
@@ -2710,7 +2462,6 @@ mod tests {
         )
         .expect("a rule table");
         assert!(is_image_path_in(Path::new("photo.EXR"), &table));
-        // The rule claims the Mermaid source too, so the filter keeps it.
         assert!(is_image_path_in(Path::new("diagram.mmd"), &table));
         assert!(!is_image_path_in(Path::new("notes.txt"), &table));
         // The built-in rule claims the Graphviz suffixes, and lists no other
@@ -2719,8 +2470,6 @@ mod tests {
         assert!(!is_image_path_in(Path::new("diagram.mmd"), &builtin));
         assert!(is_image_path_in(Path::new("graph.dot"), &builtin));
         assert!(is_image_path_in(Path::new("photo.png"), &builtin));
-        // A treemap carries no content of its own, so its extension lists it
-        // with no rule at all.
         assert!(is_image_path_in(Path::new("map.treemap"), &builtin));
     }
 
@@ -2728,7 +2477,6 @@ mod tests {
     fn from_dir_lists_images_sorted_ignores_others() {
         let dir = TempDir::new().unwrap();
         let dir = dir.path();
-        // Tiny valid PNG (1x1 red) through the image crate.
         let png = image::DynamicImage::new_rgb8(1, 1);
         png.save(dir.join("b.png")).unwrap();
         std::fs::write(dir.join("a.txt"), "not an image").unwrap();
@@ -2753,7 +2501,6 @@ mod tests {
 
     #[test]
     fn from_dir_sorts_naturally() {
-        // Natural order: img2 comes before img10, as in file managers.
         let dir = TempDir::new().unwrap();
         let dir = dir.path();
         let png = image::DynamicImage::new_rgb8(1, 1);
@@ -2856,8 +2603,8 @@ mod tests {
 
     #[test]
     fn from_paths_builds_a_one_cell_grid() {
-        // A single-file launch over a document keeps one cell, so ESC has a
-        // grid to return to and the cell shows page 0.
+        // A single-file launch over a document keeps one cell, so ESC has a grid
+        // to return to.
         let dir = TempDir::new().unwrap();
         let path = dir.path().join("doc.pdf");
         std::fs::write(&path, crate::fixtures::TWO_PAGE_PDF).unwrap();
@@ -2894,14 +2641,13 @@ mod tests {
         let path = dir.path().join("doc.pdf");
         std::fs::write(&path, crate::fixtures::TWO_PAGE_PDF).unwrap();
         let source = EntrySource::new(path);
-        // The cell keeps page 0, so a decode measures the page.
         let (plain, plane) = source.open().unwrap();
         assert_eq!((plain.plane_count(), plane), (2, 0));
         assert_eq!(
             plain.bounds(0).unwrap(),
             crate::surface::Size { w: 612.0, h: 792.0 }
         );
-        // The image view shows the book: the cover spread over page 1 alone.
+        // The image view shows the book, which is the cover spread over page 1.
         let (book, plane) = source.open_book().unwrap();
         assert_eq!(plane, 0);
         assert_eq!(book.plane_count(), 1);
@@ -2910,8 +2656,7 @@ mod tests {
     }
 
     /// Only a document can arrive as a book, and the header says so before the
-    /// cell decodes anything: a cell asks this to know whether the picture it
-    /// holds is the one the image view shows.
+    /// cell decodes anything.
     #[test]
     fn only_a_document_may_arrive_as_a_book() {
         let dir = TempDir::new().unwrap();

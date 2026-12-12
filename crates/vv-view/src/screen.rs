@@ -4,15 +4,14 @@
 //! `UnmapNotify`: a minimize sends one, and so does the hide of a tiling window
 //! manager that keeps no iconified state at all (`EXWM` calls `UnmapWindow` and
 //! sets `WM_STATE` to `IconicState` beside it).
-//! Neither signal reaches this process as a window event.
-//! winit's X11 backend handles `MapNotify` and `VisibilityNotify` and drops
-//! `UnmapNotify`, and a window manager may clear the window's event mask around
-//! its own unmap, so even a listener that selected `StructureNotifyMask` misses
-//! the event: `EXWM` sets the mask to `NoEvent`, unmaps, and restores it after.
+//! Neither signal reaches this process as a window event: winit's X11 backend
+//! handles `MapNotify` and `VisibilityNotify` and drops `UnmapNotify`, and a
+//! window manager may clear the window's event mask around its own unmap, so
+//! even a listener that selected `StructureNotifyMask` misses it (`EXWM` sets
+//! the mask to `NoEvent`, unmaps, and restores it after).
 //! The graphics stack says nothing either, because a Vulkan surface carries no
 //! notion of occlusion: an unmapped window keeps completing presents at the
-//! display's refresh rate, so every frame of the loop still rasterizes,
-//! uploads and composites a picture that no display shows.
+//! display's refresh rate.
 //!
 //! The map state is the one fact that cannot be lost, because it is read
 //! instead of delivered: [`OnScreen`] asks for the window's attributes and
@@ -21,9 +20,7 @@
 //! embedded pane needs no read of its own.
 //! One read is one round trip, so it happens at most once per [`MAP_POLL`]
 //! while the window is on screen and on every frame while it is not: the frame
-//! that carries the `Expose` of a window coming back reads the state that
-//! follows it and paints at once, where a hidden window's own rate would leave
-//! the picture stale until the next poll.
+//! that carries the `Expose` of a window coming back then paints at once.
 
 use std::time::{Duration, Instant};
 
@@ -37,10 +34,7 @@ use crate::pane::PaneError;
 /// How often a window that is on screen is read again.
 ///
 /// A hidden window is read on every frame instead, so this rate only says how
-/// late a hide is noticed while the loop still paints: one frame, because the
-/// loop runs faster than this.
-/// The read is one round trip, and ten of them a second cost less than the
-/// frame they ride on.
+/// late a hide is noticed while the loop still paints.
 pub const MAP_POLL: Duration = Duration::from_millis(100);
 
 /// Whether the window is on screen, read from the X server.
@@ -52,12 +46,8 @@ pub const MAP_POLL: Duration = Duration::from_millis(100);
 pub struct OnScreen {
     /// The display, or `None` once a read failed.
     conn: Option<RustConnection>,
-    /// The X11 window the viewer draws into, as a top-level window or as the
-    /// child of a host.
     window: Window,
-    /// The answer of the last read.
     shown: bool,
-    /// When the next read is due while the window is on screen.
     next: Instant,
 }
 
@@ -101,8 +91,7 @@ impl OnScreen {
 
     /// Is a read due?
     ///
-    /// A window that is off screen is read on every frame, so the frame that
-    /// brings it back paints in the same frame as the `Expose` that woke it.
+    /// A window that is off screen is read on every frame.
     fn due(&self, now: Instant) -> bool {
         !self.shown || now >= self.next
     }
@@ -157,8 +146,8 @@ mod tests {
         let now = Instant::now();
         let shown = without_a_display(true, now + MAP_POLL);
         assert!(!shown.due(now));
-        // A frame that is later than the poll reads again, and the deadline
-        // keeps one read per poll however fast the frames come.
+        // A frame later than the poll reads again, and the deadline keeps one
+        // read per poll however fast the frames come.
         assert!(shown.due(now + MAP_POLL));
     }
 

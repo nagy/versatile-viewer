@@ -1,22 +1,20 @@
 //! Image rotation angles: the `r` hold, the quarter-turn snap and the
 //! inverse turn of a mouse point.
 //!
-//! The angle is a free value in degrees.
-//! A held `r` adds clockwise degrees as the mouse travels down, and
-//! subtracts them as it travels up.
-//! A release keeps the angle, so the image stays turned.
+//! The angle is a free value in degrees: a held `r` adds clockwise degrees as
+//! the mouse travels down and subtracts them as it travels up, and a release
+//! keeps the angle, so the image stays turned.
 //!
-//! The drawn angle stays free while the `r` hold runs, so a drag turns
-//! smoothly.
-//! A release snaps the angle to the nearest quarter turn when it lands
-//! within [`SNAP_DEGREES`] of one, so a near right angle ends exactly.
-//! The snap runs on the release only, never during the drag.
-//! A positive angle turns clockwise on screen, because the view space is y-down.
+//! The drawn angle stays free while the `r` hold runs, so a drag turns smoothly,
+//! and a release snaps it to the nearest quarter turn when it lands within
+//! [`SNAP_DEGREES`] of one. The snap runs on the release only, never during the
+//! drag. A positive angle turns clockwise on screen, because the view space is
+//! y-down.
 //!
-//! A plain `r` hold turns the image around its own center.
-//! A Shift+R hold turns it around the mouse point that the press showed, and
-//! [`pivot`] moves the pan so that point keeps its window spot.
-//! The pivot stays a draw transform: no pixel moves.
+//! A plain `r` hold turns the image around its own center. A Shift+R hold turns
+//! it around the mouse point that the press showed, and [`pivot`] moves the pan
+//! so that point keeps its window spot. The pivot stays a draw transform: no
+//! pixel moves.
 
 use crate::draw::Vec2;
 
@@ -26,9 +24,8 @@ pub const SNAP_DEGREES: f32 = 2.0;
 
 /// The degrees of turn for one frame of vertical mouse travel.
 ///
-/// `delta_y` is the frame travel in window pixels, and down is positive.
-/// `span` is the travel, in window pixels, for one full turn.
-/// A span of zero turns nothing.
+/// `delta_y` is the frame travel in window pixels, and down is positive; `span`
+/// is the travel for one full turn, and a span of zero turns nothing.
 ///
 /// # Examples
 ///
@@ -70,9 +67,9 @@ pub fn normalize_deg(deg: f32) -> f32 {
 
 /// Add one frame of mouse travel to the angle the image shows now.
 ///
-/// The result is normalized into `[0, 360)`, so a hold adds to the current
-/// angle instead of replacing it.
-/// A second hold therefore continues from where the first one left off.
+/// The result is normalized into `[0, 360)`, so a hold adds to the current angle
+/// instead of replacing it and a second hold continues from where the first one
+/// left off.
 ///
 /// # Examples
 ///
@@ -96,9 +93,9 @@ pub fn apply_turn(angle_deg: f32, delta_y: f32, span: f32) -> f32 {
 /// Snap an angle to the nearest quarter turn when it sits within
 /// [`SNAP_DEGREES`] of one.
 ///
-/// The code calls this once, when the hold ends, so a drag turns freely and
-/// the image lands on the quarter turn only on release.
-/// The result is normalized into `[0, 360)`.
+/// The caller calls this once, when the hold ends, so a drag turns freely and the
+/// image lands on the quarter turn only on release. The result is normalized
+/// into `[0, 360)`.
 ///
 /// # Examples
 ///
@@ -123,16 +120,12 @@ pub fn snap_deg(deg: f32) -> f32 {
 
 /// The pan that turns the image around `pivot` instead of its center.
 ///
-/// `pivot` is the window point that must keep the image point it shows while
-/// the angle runs from `from_deg` to `to_deg`.
-/// `center` is the window middle with no pan, so `pan` shifts the draw.
-///
-/// The draw puts the image point that sits on the image middle at
-/// `center + pan`, and a turn by `deg` runs every image point around that
-/// origin.
-/// A plain turn therefore sweeps the image point under the pivot off its
-/// window spot, and the returned pan pulls the drawn image back by that
-/// travel.
+/// `pivot` is the window point that must keep the image point it shows while the
+/// angle runs from `from_deg` to `to_deg`, and `center` is the window middle with
+/// no pan. The draw puts the image point that sits on the image middle at
+/// `center + pan` and turns every other one around that origin, so a plain turn
+/// sweeps the image point under the pivot off its window spot and the returned
+/// pan pulls the drawn image back by that travel.
 ///
 /// # Examples
 ///
@@ -151,7 +144,6 @@ pub fn snap_deg(deg: f32) -> f32 {
 #[must_use]
 pub fn pivot(pivot: Vec2, center: Vec2, from_deg: f32, to_deg: f32, pan: Vec2) -> Vec2 {
     let (sin, cos) = (to_deg - from_deg).to_radians().sin_cos();
-    // The offset from the drawn center to the pivot, in window pixels.
     let off = pivot - center - pan;
     // A plain turn sweeps that offset around, so the pan pulls it back.
     let swept = Vec2::new(off.x * cos - off.y * sin, off.x * sin + off.y * cos);
@@ -160,7 +152,7 @@ pub fn pivot(pivot: Vec2, center: Vec2, from_deg: f32, to_deg: f32, pan: Vec2) -
 
 /// Turn a window point around a draw origin, exactly like the draw does.
 ///
-/// The code checks the pivot with this: the image point under the pivot keeps
+/// The frame checks the pivot with this: the image point under the pivot keeps
 /// its window spot at every angle.
 ///
 /// # Examples
@@ -183,13 +175,10 @@ pub fn turn_point(p: Vec2, origin: Vec2, deg: f32) -> Vec2 {
 
 /// Turn a window point back into the unrotated image space.
 ///
-/// `center` is the window point that the image turns around, and `deg` is the
-/// drawn angle.
-/// The code uses this to hit-test a turned image against its plain
-/// axis-aligned rectangle.
-///
-/// A pivot shifts the pan, so the draw and the hit test both take the center
-/// as the window middle plus the pan, and the pivot changes neither.
+/// `center` is the window point that the image turns around, and `deg` the drawn
+/// angle, so a turned image hit-tests against its plain axis-aligned rectangle.
+/// A pivot shifts the pan, so the draw and the hit test both take the center as
+/// the window middle plus the pan, and the pivot changes neither.
 ///
 /// # Examples
 /// ```
@@ -224,32 +213,25 @@ mod tests {
 
     #[test]
     fn apply_turn_continues_from_the_current_angle() {
-        // A second hold adds to the angle the image shows, never resets it.
         let once = apply_turn(0.0, 25.0, 100.0);
         let twice = apply_turn(once, 25.0, 100.0);
         assert!((twice - 180.0).abs() < 1e-4, "got {twice}");
-        // Releasing keeps the angle, and a hold that travels nowhere keeps it
-        // too.
         assert!((apply_turn(twice, 0.0, 100.0) - twice).abs() < 1e-4);
     }
 
     #[test]
     fn snap_keeps_the_far_angles() {
-        // Only the zone around each quarter turn snaps.
         assert!((snap_deg(45.0) - 45.0).abs() < 1e-4);
         assert!((snap_deg(90.0 + SNAP_DEGREES + 1.0) - 93.0).abs() < 1e-4);
-        // The zone spans SNAP_DEGREES on both sides of a quarter turn.
         assert!((snap_deg(90.0 - SNAP_DEGREES) - 90.0).abs() < 1e-4);
         assert!((snap_deg(90.0 - SNAP_DEGREES - 0.5) - 87.5).abs() < 1e-4);
     }
 
     #[test]
     fn unrotate_turns_backwards() {
-        // A clockwise drawn turn comes back as a counter-clockwise one.
         let c = Vec2::new(0.0, 0.0);
         let p = unrotate_point(Vec2::new(10.0, 0.0), c, 90.0);
         assert!(p.x.abs() < 1e-3 && (p.y + 10.0).abs() < 1e-3);
-        // A round trip over four quarter turns comes back to the start.
         let mut q = Vec2::new(7.0, 3.0);
         for _ in 0..4 {
             q = unrotate_point(q, c, 90.0);
@@ -259,9 +241,6 @@ mod tests {
 
     #[test]
     fn pivot_holds_the_image_point() {
-        // A pixel at the upright offset `u` from the image middle lands at
-        // `center + pan + R(deg) u`. The pivot pan must keep the pixel under
-        // the pivot at the pivot window point.
         let c = Vec2::new(100.0, 80.0);
         let pan = Vec2::new(12.0, -7.0);
         let p = Vec2::new(140.0, 55.0);
@@ -275,14 +254,11 @@ mod tests {
                 "{from}->{to}: {before:?} against {after:?}"
             );
         }
-        // The image middle as the pivot is the plain centered turn.
         let still = pivot(c + pan, c, 0.0, 137.0, pan);
         assert!((still.x - pan.x).abs() < 1e-3 && (still.y - pan.y).abs() < 1e-3);
     }
 
     proptest::proptest! {
-        /// The normalized angle stays in range, and the snap never lands far
-        /// from the input.
         #[test]
         fn snap_stays_inside_the_zone(deg in -10000.0f32..10000.0) {
             let n = normalize_deg(deg);
@@ -294,7 +270,6 @@ mod tests {
             prop_assert!(diff <= SNAP_DEGREES + 1e-3 || (360.0 - diff) <= SNAP_DEGREES + 1e-3);
         }
 
-        /// A pivot keeps the image point under it, whatever the angle.
         #[test]
         fn pivot_holds_any_image_point(
             px in -5000.0f32..5000.0,
@@ -321,7 +296,6 @@ mod tests {
             prop_assert!((before.y - after.y).abs() < slack);
         }
 
-        /// One span of travel is one full turn, in either direction.
         #[test]
         fn one_span_is_one_turn(span in 1.0f32..4000.0) {
             prop_assert!((turn_deg(span, span) - 360.0).abs() < 1e-2);

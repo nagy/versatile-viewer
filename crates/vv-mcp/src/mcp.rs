@@ -1,63 +1,47 @@
 //! The MCP (Model Context Protocol) server.
 //!
-//! The binary starts this server when the user passes `--mcp`.
-//! It runs on a background thread and owns stdin and stdout.
-//! The viewer window runs as usual on the main thread.
+//! The binary starts it with `--mcp`: the server owns stdin and stdout on a
+//! background thread, and the window runs as usual on the main thread.
 //!
-//! The server implements one protocol revision: `2026-07-28`.
-//! That revision is stateless.
-//! There is no `initialize` handshake and no session state.
-//! Each request carries its protocol version and client capabilities in the
-//! `io.modelcontextprotocol/*` `_meta` fields, and `server/discover` replaces
-//! the handshake.
-//! The server advertises that single revision, so an older client fails fast
-//! on `UnsupportedProtocolVersion`.
+//! One protocol revision: `2026-07-28`. It is stateless, so there is no
+//! `initialize` handshake and no session state: each request carries its version
+//! and capabilities in `_meta`, `server/discover` replaces the handshake, and an
+//! older client fails fast on `UnsupportedProtocolVersion`.
 //!
-//! The server advertises five tools, and every one of them reaches the picture
-//! through the [`Sink`] the binary installs.
-//! `vv_show_image_bytes` shows a picture that never touches the disk, so
+//! ## The tools
+//!
+//! Every tool reaches the picture through the [`Sink`] the binary installs, so
 //! `vv --mcp` with no path runs entirely on pushed content.
+//!
+//! - `vv_show_image_bytes(data_base64)` decodes a picture from memory, routing
+//!   on the content, and answers the plane count and the size of plane 0.
+//! - `vv_show_image(path)` opens a local file the same way; a document opens as a
+//!   book.
+//! - `vv_show_scene(document)` installs a plane and a display list a caller wrote,
+//!   so the picture is the shapes and no raster lands behind it.
+//! - `vv_clear()` returns to the blank view.
+//! - `vv_get_status()` reports the mode, the plane count, the source label, the
+//!   plane size, the two scale factors and the box the window shows.
 //!
 //! ## Adding a tool
 //!
 //! Add one entry to [`tools`] and one arm in `call_tool`.
-//! Two rules come from the community MCP server checklist.
 //!
-//! Name the tool `vv_<action>` in snake case.
-//! An agent session often runs several MCP servers side by side, and a bare
-//! `show_image` collides with another server and confuses tool ownership.
-//! Renaming a tool later breaks the agent configs that name it.
+//! Name it `vv_<action>` in snake case: an agent session often runs several
+//! servers side by side, and a bare `show_image` collides. Renaming a tool later
+//! breaks the agent configs that name it.
 //!
-//! State the four hints on every tool.
-//! `read_only_hint` is true only for a getter.
-//! `destructive_hint` is true only when the tool removes data.
-//! `idempotent_hint` is true when the same arguments repeat the same state.
-//! `open_world_hint` is true only when the tool reaches outside the process.
+//! State the four hints: `read_only_hint` only for a getter,
+//! `destructive_hint` only for a removal, `idempotent_hint` when the same
+//! arguments repeat the same state, `open_world_hint` only when the tool reaches
+//! outside the process.
 //!
-//! Return a decode or I/O failure as a tool result and not as a protocol
-//! error, because the caller reads a tool result.
-//! Reserve the protocol error for a request this server cannot route.
-//!
-//! ## The tools
-//!
-//! - `vv_show_image_bytes(data_base64)` decodes a picture from memory and
-//!   shows it.
-//!   The content decides the format, so the call carries no extension: a JPEG
-//!   XL codestream, a PNG, an SVG document and a PDF page all route on their
-//!   own bytes.
-//!   The call answers once the plane exists, and the answer names the plane
-//!   count and the size of plane 0.
-//! - `vv_show_image(path)` opens a local file the same way, and a document
-//!   opens as a book.
-//! - `vv_show_scene(document)` installs a plane and a display list that a
-//!   program outside this process wrote, so the picture is the shapes and no
-//!   raster lands behind it.
-//! - `vv_clear()` returns to the blank view.
-//! - `vv_get_status()` reports the mode, the plane count, the source label,
-//!   the plane size, the two scale factors and the box the window shows.
+//! Return a decode or I/O failure as a tool result and reserve the protocol error
+//! for a request this server cannot route, because the caller reads a tool result.
 //!
 //! Every diagnostic rides `tracing`, which the binary sends to stderr, because
-//! stdout carries only protocol frames.
+//! stdout carries protocol frames. The server runs a tokio current-thread runtime,
+//! and a failure to start or run it never stops the viewer.
 //!
 //! Client configuration (stdio transport):
 //!
@@ -67,10 +51,6 @@
 //!   "args": ["--mcp", "/path/to/images"]
 //! }
 //! ```
-//!
-//! The server runs a tokio current-thread runtime.
-//! A failure to start or run the server never stops the viewer; the module
-//! reports the problem and returns.
 
 use std::{borrow::Cow, sync::Arc};
 
@@ -82,26 +62,24 @@ use rmcp::{
     service::RequestContext,
     transport::stdio,
 };
-// The answer vocabulary of a pushed picture, which this crate shares with the
-// view layer: one shape for the reply a tool returns.
+// The reply vocabulary is shared with the view layer.
 pub use vv_core::push::{Shown, Status};
 
 /// The only protocol revision this server implements.
 ///
-/// The revision dropped the `initialize` handshake (SEP-2567) and deprecated
-/// the `logging` feature (SEP-2577).
+/// It dropped the `initialize` handshake (SEP-2567) and deprecated `logging`
+/// (SEP-2577).
 const PROTOCOL: ProtocolVersion = ProtocolVersion::V_2026_07_28;
 
-/// Instructions the server sends to a client.
 const INSTRUCTIONS: &str = "Shows images. Push a picture from memory with `vv_show_image_bytes`, \
                             open a file with `vv_show_image`, hand over a display list with \
                             `vv_show_scene`, read what shows with `vv_get_status`, and return to \
                             the blank view with `vv_clear`.";
 
-/// The largest byte payload one `vv_show_image_bytes` call accepts.
+/// The largest payload one `vv_show_image_bytes` call accepts.
 ///
-/// The cap matches `convert::max_output`, so one push fits a photo-grade PNG
-/// or a JPEG XL image and a runaway client stops before it eats the pipe.
+/// It matches `convert::max_output`, so one push fits a photo-grade PNG, and a
+/// runaway client stops before it fills the pipe.
 pub const MAX_PUSH_BYTES: usize = 64 * 1024 * 1024;
 
 /// Why the MCP server thread could not start.
@@ -114,39 +92,36 @@ pub enum SpawnError {
 
 /// What the server asks of the viewer.
 ///
-/// The binary implements this over the viewer's own push seam, so this crate
-/// names no GPU type, no texture and no window: a test drives the tools with a
-/// sink of its own, and the protocol layer stays testable without a device.
+/// The binary implements it over the view's push seam, so this crate names no GPU
+/// type, no texture and no window, and a test drives the tools with a sink of its
+/// own.
 pub trait Sink: Send + Sync + 'static {
     /// Show a picture that exists only in memory.
     ///
     /// # Errors
     ///
-    /// The function answers the decoder's reason when the bytes hold no
-    /// picture this viewer reads.
+    /// The function answers the decoder's reason when the bytes hold no picture this
+    /// viewer reads.
     fn show_bytes(&self, data: Vec<u8>) -> Result<Shown, String>;
 
-    /// Show the file at `path` as one picture, or as a book when it holds
-    /// pages.
+    /// Show the file at `path` as one picture, or as a book when it holds pages.
     ///
     /// # Errors
     ///
-    /// The function answers the open reason when the file cannot be read or
-    /// decoded.
+    /// The function answers the open reason when the file cannot be read or decoded.
     fn show_path(&self, path: std::path::PathBuf) -> Result<Shown, String>;
 
     /// Show a plane and a display list that a caller built outside the process.
     ///
-    /// The document arrives as the fields it states, because the wire already
-    /// holds them: this crate names no geometry and no version of its own, so
-    /// the fields travel whole to the layer that reads a document, which is the
-    /// same reader `vv --scene <file>` drives.
+    /// The document arrives as the fields it states: this crate names no geometry and
+    /// no version of its own, so the fields travel whole to the reader `vv --scene
+    /// <file>` drives.
     ///
     /// # Errors
     ///
-    /// The function answers why the document is not one this viewer reads: a
-    /// version it does not know, a plane or a box it cannot frame, a field the
-    /// shape does not have, or a picture leaf in the list.
+    /// The function answers why the document is not one this viewer reads: an unknown
+    /// version, a plane or a box it cannot frame, a field the shape does not have, or
+    /// a picture leaf in the list.
     fn show_scene(&self, document: serde_json::Value) -> Result<Shown, String>;
 
     /// Return to the blank view.
@@ -183,10 +158,8 @@ fn reads() -> rmcp::model::ToolAnnotations {
         .open_world(false)
 }
 
-/// The tool surface the server advertises.
-///
-/// The list and the arms of `call_tool` move together, so a name here always
-/// has one arm there.
+/// The tool surface the server advertises. The list and the arms of `call_tool`
+/// move together.
 fn tools() -> Vec<rmcp::model::Tool> {
     vec![
         rmcp::model::Tool::new(
@@ -238,11 +211,9 @@ fn tools() -> Vec<rmcp::model::Tool> {
 
 /// The `vv_show_scene` tool.
 ///
-/// Its document schema is stated field by field, because the fields are what a
-/// producer reads: the version it writes, the extent its units cover, the box
-/// its window shows and the list. A primitive is stated as an object and not as
-/// this tree's variant table, so a variant the reader gains is one this schema
-/// describes no less and a producer needs no second copy of it.
+/// The document schema is stated field by field, because those fields are what a
+/// producer reads. A primitive is an object and not this tree's variant table, so
+/// a variant the reader gains is one the schema describes no less.
 fn scene_tool() -> rmcp::model::Tool {
     rmcp::model::Tool::new(
         "vv_show_scene",
@@ -303,10 +274,7 @@ fn scene_tool() -> rmcp::model::Tool {
     .with_annotations(writes())
 }
 
-/// The MCP server.
-///
-/// The server keeps the sink the binary installed, so every tool call has one
-/// route to the picture.
+/// The server keeps the sink the binary installed.
 struct ViewerMcpServer<S: Sink> {
     sink: Arc<S>,
 }
@@ -316,9 +284,7 @@ struct ViewerMcpServer<S: Sink> {
 // The lint fires on the trait shape, not on the code.
 #[allow(clippy::unused_async_trait_impl)]
 impl<S: Sink> ServerHandler for ViewerMcpServer<S> {
-    /// Advertise the five tools at the sole supported revision.
-    ///
-    /// The server advertises no resources and no prompts.
+    /// Advertise the five tools at the sole revision, with no resources and no prompts.
     fn get_info(&self) -> ServerConfig {
         ServerConfig::new(ServerCapabilities::builder().enable_tools().build())
             .with_server_info(
@@ -328,18 +294,12 @@ impl<S: Sink> ServerHandler for ViewerMcpServer<S> {
             .with_protocol_version(PROTOCOL)
     }
 
-    /// Only `2026-07-28` is implemented.
-    ///
-    /// An older revision fails fast on `UnsupportedProtocolVersion` instead of
-    /// negotiating a legacy session this server does not implement.
+    /// Only `2026-07-28` is implemented, so an older client fails fast.
     fn supported_protocol_versions(&self) -> Cow<'static, [ProtocolVersion]> {
         Cow::Borrowed(std::slice::from_ref(&PROTOCOL))
     }
 
-    /// Return the tool list.
-    ///
-    /// The result states the cache hints that the revision defines, because
-    /// the schema marks them as required there.
+    /// Return the tool list, with the cache hints the revision marks as required.
     async fn list_tools(
         &self,
         _request: Option<rmcp::model::PaginatedRequestParams>,
@@ -358,10 +318,8 @@ impl<S: Sink> ServerHandler for ViewerMcpServer<S> {
 
     /// Route one tool call to the sink.
     ///
-    /// A tool that this server does not advertise is a protocol error, because
-    /// the request names something that cannot exist here.
-    /// A decode, an open or a bad argument is a tool result, because the
-    /// caller reads it.
+    /// A tool this server does not advertise is a protocol error; a decode, an open or
+    /// a bad argument is a tool result, because the caller reads it.
     async fn call_tool(
         &self,
         request: rmcp::model::CallToolRequestParams,
@@ -415,9 +373,8 @@ impl<S: Sink> ServerHandler for ViewerMcpServer<S> {
 ///
 /// # Errors
 ///
-/// The function answers a missing argument, a payload past
-/// [`MAX_PUSH_BYTES`], bytes that are not base64, or the decode failure the
-/// sink reports.
+/// The function answers a missing argument, a payload past [`MAX_PUSH_BYTES`],
+/// bytes that are not base64, or the decode failure the sink reports.
 fn show_bytes(
     sink: &dyn Sink,
     arguments: &serde_json::Map<String, serde_json::Value>,
@@ -455,8 +412,7 @@ fn show_bytes(
 ///
 /// # Errors
 ///
-/// The function answers a missing argument or the open failure the sink
-/// reports.
+/// The function answers a missing argument or the open failure the sink reports.
 fn show_path(
     sink: &dyn Sink,
     arguments: &serde_json::Map<String, serde_json::Value>,
@@ -474,8 +430,8 @@ fn show_path(
 ///
 /// # Errors
 ///
-/// The function answers a missing argument, an argument that is not an object,
-/// or the reason the sink reports for a document this viewer does not read.
+/// The function answers a missing argument, one that is not an object, or the
+/// reason the sink reports.
 fn show_scene(
     sink: &dyn Sink,
     arguments: &serde_json::Map<String, serde_json::Value>,
@@ -535,11 +491,10 @@ fn shown_status(status: &Status) -> serde_json::Value {
     })
 }
 
-/// Start the MCP stdio server on a background thread.
+/// Start the MCP stdio server on a background thread and return at once.
 ///
-/// The function returns as soon as the thread runs.
-/// `sink` is the route to the picture, which the binary implements over the
-/// viewer's push seam.
+/// `sink` is the route to the picture, which the binary implements over the view's
+/// push seam.
 ///
 /// # Errors
 ///
@@ -590,11 +545,8 @@ mod tests {
     #[derive(Default)]
     struct Fake {
         calls: Mutex<Vec<String>>,
-        /// The bytes the last `show_bytes` call carried.
         bytes: Mutex<Vec<u8>>,
-        /// The document the last `show_scene` call carried.
         document: Mutex<serde_json::Value>,
-        /// The defect `show_bytes` and `show_path` answer, if any.
         failure: Option<String>,
     }
 
@@ -673,14 +625,12 @@ mod tests {
         }
     }
 
-    /// The server under test.
     fn server() -> ViewerMcpServer<Fake> {
         ViewerMcpServer {
             sink: Arc::new(Fake::default()),
         }
     }
 
-    /// A tokio runtime for the duplex tests.
     fn runtime() -> tokio::runtime::Runtime {
         tokio::runtime::Builder::new_current_thread()
             .enable_all()
@@ -741,7 +691,6 @@ mod tests {
         (client_side, sink)
     }
 
-    /// Call one tool and read the response.
     fn call(
         rt: &tokio::runtime::Runtime,
         name: &str,
@@ -759,7 +708,6 @@ mod tests {
         ))
     }
 
-    /// `server/discover` names the sole revision and the server identity.
     #[test]
     fn discover_names_the_sole_revision() {
         let rt = runtime();
@@ -789,7 +737,6 @@ mod tests {
         );
     }
 
-    /// The server advertises the five tools, each with the four hints.
     #[test]
     fn tools_list_names_the_five_tools() {
         let rt = runtime();
@@ -831,8 +778,6 @@ mod tests {
         assert_eq!(tools[0]["annotations"]["readOnlyHint"], false);
     }
 
-    /// A display list reaches the sink as the document its caller stated, field
-    /// for field, and the answer names the plane it covers.
     #[test]
     fn show_scene_passes_the_document_whole() {
         let rt = runtime();
@@ -862,7 +807,6 @@ mod tests {
         assert_eq!(*sink.document.lock().unwrap(), document);
     }
 
-    /// A call that names no document fails before the sink sees it.
     #[test]
     fn a_scene_call_without_a_document_is_a_tool_error() {
         let rt = runtime();
@@ -870,8 +814,6 @@ mod tests {
         assert_eq!(response["result"]["isError"], true, "{response}");
     }
 
-    /// A document the sink refuses, because this viewer does not read its
-    /// version, is a tool result with the reason.
     #[test]
     fn a_refused_document_is_a_tool_result() {
         let rt = runtime();
@@ -911,7 +853,6 @@ mod tests {
         );
     }
 
-    /// The bytes of a push reach the sink, and the answer names the plane.
     #[test]
     fn show_image_bytes_pushes_the_bytes() {
         let rt = runtime();
@@ -935,8 +876,6 @@ mod tests {
         assert_eq!(sink.bytes.lock().unwrap().as_slice(), &[1, 2, 3]);
     }
 
-    /// A decode failure reaches the caller as a tool error, not as a protocol
-    /// error.
     #[test]
     fn a_decode_failure_is_a_tool_result() {
         let rt = runtime();
@@ -973,7 +912,6 @@ mod tests {
         );
     }
 
-    /// Bytes that are not base64 fail the call before the sink sees them.
     #[test]
     fn a_bad_payload_is_a_tool_error() {
         let rt = runtime();
@@ -985,7 +923,6 @@ mod tests {
         assert_eq!(response["result"]["isError"], true, "{response}");
     }
 
-    /// A status call reports the mode and the plane.
     #[test]
     fn status_reports_the_view() {
         let rt = runtime();
@@ -1002,7 +939,6 @@ mod tests {
         assert_eq!(status["visible"]["y1"], 1.5);
     }
 
-    /// A call to a tool the server does not advertise fails as a client error.
     #[test]
     fn unknown_tool_is_a_client_error() {
         let rt = runtime();
@@ -1029,8 +965,6 @@ mod tests {
         );
     }
 
-    /// A request for another revision fails fast, because the server implements
-    /// only `2026-07-28`.
     #[test]
     fn a_foreign_revision_is_refused() {
         let rt = runtime();
@@ -1054,7 +988,6 @@ mod tests {
         );
     }
 
-    /// `get_info` pins the revision and the identity.
     #[test]
     fn info_pins_the_revision() {
         let info = server().get_info();
@@ -1068,7 +1001,6 @@ mod tests {
         assert!(info.capabilities.logging.is_none());
     }
 
-    /// The server supports exactly one revision.
     #[test]
     fn one_revision_only() {
         assert_eq!(server().supported_protocol_versions().as_ref(), &[PROTOCOL]);

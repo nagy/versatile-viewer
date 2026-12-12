@@ -3,20 +3,8 @@
 //! The module owns every `wgpu` object that outlives one frame, so no view code
 //! ever names an `Instance`, an `Adapter` or a `SurfaceConfiguration`.
 //!
-//! # Startup
-//!
-//! The backend is Vulkan only (`Backends::VULKAN`), and the build carries only
-//! the `vulkan` and `wgsl` features of `wgpu`.
-//! That keeps a DX12, Metal or GL instance out of the process, so no library is
-//! opened for one.
-//! The Vulkan loader's ICD scan dominates the first frame, so the backend
-//! selection is the one startup knob that matters.
-//!
-//! # Color
-//!
 //! The swapchain takes a non-sRGB format when the adapter offers one, so the
 //! bytes a decoder writes reach the screen unchanged.
-//! [`Gpu::format`] answers the format the pipeline must target.
 
 use std::sync::{Arc, OnceLock};
 
@@ -26,8 +14,7 @@ use winit::window::Window;
 /// How the swapchain hands a frame to the compositor.
 ///
 /// The default is `Fifo`, which never tears and paces the frame loop to the
-/// monitor refresh rate.
-/// `VV_PRESENT` picks another mode for a latency experiment.
+/// monitor refresh rate. `VV_PRESENT` picks another.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum Present {
     /// One image per refresh, from a queue. Classic vsync, never tears.
@@ -43,9 +30,6 @@ pub enum Present {
 
 impl Present {
     /// Read `VV_PRESENT`, where an unset or unknown value answers the default.
-    ///
-    /// The environment is read here, at the boundary, and the rest of the code
-    /// carries the chosen mode.
     #[must_use]
     pub fn from_env() -> Self {
         let Ok(value) = std::env::var("VV_PRESENT") else {
@@ -60,7 +44,6 @@ impl Present {
         }
     }
 
-    /// The wgpu mode of this choice.
     #[must_use]
     fn mode(self) -> wgpu::PresentMode {
         match self {
@@ -75,13 +58,12 @@ impl Present {
 /// The frames the swapchain may queue, on top of the one on screen.
 ///
 /// One keeps the classic double buffer: the picture trails the pointer by about
-/// one frame, and no frame waits behind two.
+/// one frame.
 pub const DEFAULT_LATENCY: u32 = 1;
 
 /// What the boundary decides about the GPU stack.
 #[derive(Debug, Clone, Copy, Default)]
 pub struct GpuSettings {
-    /// The present mode.
     pub present: Present,
     /// The swapchain image count minus one.
     pub latency: u32,
@@ -90,13 +72,10 @@ pub struct GpuSettings {
 /// Why the GPU stack did not come up.
 #[derive(Debug, Display, Error, From)]
 pub enum GpuError {
-    /// The window cannot carry a swapchain.
     #[display("cannot create a surface: {_0}")]
     Surface(#[from] wgpu::CreateSurfaceError),
-    /// No device answered the request.
     #[display("no adapter answered: {_0}")]
     Adapter(#[from] wgpu::RequestAdapterError),
-    /// The adapter refused to open a device.
     #[display("no device: {_0}")]
     Device(#[from] wgpu::RequestDeviceError),
     /// The adapter offers no swapchain for this surface.
@@ -106,23 +85,18 @@ pub enum GpuError {
 
 /// Why no frame came out of the swapchain.
 ///
-/// The caller skips the frame, and a [`FrameError::Outdated`] or
-/// [`FrameError::Lost`] asks it to configure the swapchain again.
+/// The caller skips the frame, and an `Outdated` or `Lost` asks it to configure
+/// the swapchain again.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Display, Error)]
 pub enum FrameError {
-    /// The acquire waited too long.
     #[display("the surface timed out")]
     Timeout,
-    /// The window is minimized or hidden.
     #[display("the window is occluded")]
     Occluded,
-    /// The swapchain no longer matches the window.
     #[display("the swapchain is outdated")]
     Outdated,
-    /// The surface died and needs a new one.
     #[display("the surface was lost")]
     Lost,
-    /// A validation error interrupted the acquire.
     #[display("a validation error interrupted the acquire")]
     Validation,
 }
@@ -145,11 +119,10 @@ pub struct Gpu {
     present: wgpu::PresentMode,
     /// Why the device died, when it did.
     ///
-    /// A driver reset, an OOM reset or a validation failure can take the whole
-    /// device down, and every later submit then fails. The callback records the
-    /// reason once, and [`Self::lost_reason`] hands it to the frame loop, which
-    /// stops with a readable error instead of drawing nothing forever.
-    /// The device's own `destroy` is not a loss: the process is on its way out.
+    /// A driver reset, an OOM reset or a validation failure takes the whole
+    /// device down and every later submit fails, so the frame loop stops with
+    /// this reason instead of drawing nothing forever. A `destroy` is not a
+    /// loss: the process is on its way out.
     lost: Arc<OnceLock<String>>,
 }
 
@@ -207,22 +180,16 @@ impl Gpu {
         config.present_mode = if caps.present_modes.contains(&wanted) {
             wanted
         } else {
-            // A mode the surface cannot configure is a request this stack does
-            // not serve, so the fallback is a warning and not a trace.
             tracing::warn!(wanted = ?wanted, "present mode unsupported, using Fifo");
             wgpu::PresentMode::Fifo
         };
         config.desired_maximum_frame_latency = settings.latency.max(1);
-        // A host that composites a picture of its own copies it into the
-        // swapchain image (`examples/viewer_host.rs` paints a `Viewer` texture
-        // and carries it here), so the image accepts a copy as well as a
-        // render pass. Both uses cost nothing on a compositor.
+        // A host that composites a picture of its own copies it in, so the image
+        // accepts a copy as well as a render pass.
         config.usage |= wgpu::TextureUsages::COPY_DST;
         surface.configure(&device, &config);
         let present = config.present_mode;
 
-        // One event with one field per fact: a filter reads `vv_gpu::gpu` for
-        // the stack, and a report carries the numbers without a parse.
         tracing::info!(
             backend = ?info.backend,
             adapter = %info.name,
@@ -280,9 +247,8 @@ impl Gpu {
 
     /// The largest texture side this adapter takes.
     ///
-    /// [`crate::MAX_TEXTURE_SIDE`] stays the decode policy, so a picture
-    /// decodes to the same size on every host; the upload clamps to this
-    /// smaller adapter limit when one exists.
+    /// [`crate::MAX_TEXTURE_SIDE`] stays the decode policy, so a picture decodes
+    /// to the same size on every host; the upload clamps to this limit.
     #[must_use]
     pub fn max_texture_side(&self) -> u32 {
         self.max_texture_side
@@ -290,11 +256,7 @@ impl Gpu {
 
     /// The reason the device died, when it did.
     ///
-    /// A lost device cannot draw again: every resource of it is gone, and the
-    /// frame loop answers this with a readable error instead of a black window.
-    /// Recovering means building a new [`Gpu`] and a new [`crate::render::Renderer`]
-    /// plus every texture, which is the same work as a fresh open; that path is
-    /// not written yet.
+    /// A lost device cannot draw again: every resource of it is gone.
     #[must_use]
     pub fn lost_reason(&self) -> Option<&str> {
         self.lost.get().map(String::as_str)
@@ -339,10 +301,8 @@ impl Gpu {
 
 /// Pick a non-sRGB swapchain format that the surface offers.
 ///
-/// `Bgra8Unorm` is the byte order of the usual X11 surface, and `Rgba8Unorm`
-/// is its portable fallback.
-/// An sRGB-only surface keeps its first format, and the draw then goes through
-/// an sRGB target, which the pixel comparison must know.
+/// `Bgra8Unorm` is the byte order of the usual X11 surface, `Rgba8Unorm` its
+/// portable fallback, and an sRGB-only surface keeps its first format.
 fn pick_format(formats: &[wgpu::TextureFormat]) -> wgpu::TextureFormat {
     let wanted = [
         wgpu::TextureFormat::Bgra8Unorm,
@@ -363,7 +323,6 @@ fn pick_format(formats: &[wgpu::TextureFormat]) -> wgpu::TextureFormat {
 mod tests {
     use super::*;
 
-    /// A surface that offers the plain byte order gets it, not its sRGB twin.
     #[test]
     fn a_linear_format_wins() {
         let formats = [
@@ -374,21 +333,18 @@ mod tests {
         assert_eq!(pick_format(&formats), wgpu::TextureFormat::Bgra8Unorm);
     }
 
-    /// A surface with no linear format keeps a format it offers.
     #[test]
     fn an_srgb_only_surface_keeps_its_format() {
         let formats = [wgpu::TextureFormat::Bgra8UnormSrgb];
         assert_eq!(pick_format(&formats), wgpu::TextureFormat::Bgra8UnormSrgb);
     }
 
-    /// The default present mode is the one that never tears.
     #[test]
     fn the_default_present_mode_is_fifo() {
         assert_eq!(Present::default(), Present::Fifo);
         assert_eq!(Present::default().mode(), wgpu::PresentMode::Fifo);
     }
 
-    /// Only a stale or lost surface asks for a new configuration.
     #[test]
     fn only_a_stale_surface_needs_reconfiguring() {
         assert!(FrameError::Outdated.needs_reconfigure());
@@ -398,7 +354,6 @@ mod tests {
         assert!(!FrameError::Validation.needs_reconfigure());
     }
 
-    /// The latency never reaches zero, which Vulkan rejects.
     #[test]
     fn the_latency_floor_is_one() {
         assert_eq!(DEFAULT_LATENCY, 1);

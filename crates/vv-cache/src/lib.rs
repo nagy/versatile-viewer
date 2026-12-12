@@ -1,9 +1,6 @@
 // Pixel and coordinate math lives in f32 (window and source units) and
-// indices in usize and u32.
-// The casts between them belong to that boundary.
-// Every value here (window pixels, texture dimensions) stays far below
-// the f32 exact-integer range.
-// The pedantic cast lints are therefore noise.
+// indices in usize and u32, and every value here stays far below the f32
+// exact-integer range, so the pedantic cast lints are noise.
 #![allow(
     clippy::cast_precision_loss,
     clippy::cast_possible_truncation,
@@ -16,58 +13,28 @@
 //!
 //! The crate holds both entry kinds the viewer derives from a source file: the
 //! grid thumbnails (`vv/thumbnails`) and the answers of a converter rule
-//! (`vv/converted`).
-//! It sits below both consumers, so `vv-source` stores a converted answer and
-//! `vv-view` stores a grid thumb through one type, and no edge points back up.
+//! (`vv/converted`). It sits below both consumers, so `vv-source` stores a
+//! converted answer and `vv-view` stores a grid thumb through one type, and no
+//! edge points back up.
 //!
-//! The cache keeps the grid thumbnails of a whole directory on disk, so a
-//! second launch of the same directory uploads textures instead of decoding
-//! files.
+//! The file name is the SHA-256 of the canonical image path, hex encoded. The
+//! content carries the source stamp (length and modification time), the image
+//! dimensions and the [`Placeholder`] in a fixed header, so a changed source file
+//! never shows a stale thumbnail and a launch paints a warm grid from a header
+//! read per file, before any decode.
 //!
-//! The file name is the SHA-256 of the canonical image path plus the
-//! thumbnail long side, hex encoded, with a `.thumb` extension.
-//! The content carries the source stamp (length and modification time) and
-//! the image dimensions in a fixed header, so a changed source file never
-//! shows a stale thumbnail.
-//! A vector source stores its base raster size there, because the file
-//! declares no pixel size of its own.
-//! The header also carries the [`Placeholder`] of the thumbnail: a `ThumbHash`
-//! of at most 32 bytes.
-//! A launch reads that header only (see [`Cache::load_placeholder`]), so a
-//! warm grid paints every cell from a 200 byte read per file, before any
-//! decode.
+//! A thumbnail follows the header as raw pixels, one of two [`Codec`]s: a read is
+//! then the file read and nothing else, because a codestream would cost about
+//! 15 ms of decode per read, which is a warm cell's whole time. The pixels take
+//! their size on disk, so a source keeps two entries, and [`WRITE_BUDGET`] is what
+//! keeps a burst of directories from filling the disk.
 //!
-//! A thumbnail follows the header as raw pixels, one of two [`Codec`]s: RGB8
-//! when no pixel is transparent and RGBA8 when one is, so a photograph pays
-//! three bytes a pixel and a transparent PNG keeps its alpha plane.
-//! A read is the file read and nothing else, because no decoder runs.
-//! A codestream would cost about 15 ms of decode per read, which is a warm
-//! cell's whole time, so the pixels are the cheaper side of the trade.
-//! They take their size on disk, so a source keeps two entries, the small
-//! sidecar a cell draws and the preview the image view shows while a decode
-//! catches up, and [`WRITE_BUDGET`] is what keeps a burst of directories from
-//! filling the disk.
+//! Without a cache home or with `VV_CACHE=0` the cache is off, and the grid
+//! decodes every file like before. The directory is created on the first write,
+//! so a viewer that only reads never creates it, and a stale entry answers with
+//! [`CacheError::Stale`] and re-decodes.
 //!
-//! The cache lives in `$XDG_CACHE_HOME/vv/thumbnails`, which is `~/.cache`
-//! when the variable is unset.
-//! Without a home directory the cache is off, and the grid decodes every file
-//! like before.
-//! `VV_CACHE=0` turns the cache off too, so every launch decodes every file.
-//! The cache directory is created on the first write, so a viewer that only
-//! reads never creates it.
-//! The cache keeps every entry past the exit of the viewer, so the next launch
-//! starts warm.
-//! A stale entry answers with [`CacheError::Stale`] and re-decodes, and an
-//! entry whose source is gone stays unread.
-//! The cache directory is user-private and the source path is user-private, so
-//! the entries hold no data from another user.
-//!
-//! The cache also counts what it did: one counter per read it answered, read it
-//! could not answer, entry the source outran, and entry it wrote (see
-//! [`Counts`]).
-//! A decode worker counts on the shared `Cache` and the grid reads the answer
-//! when its directory settles, so a warm launch reports one line and not one
-//! per file.
+//! [`Counts`] names what the cache did, for the one line a warm launch reports.
 //! The counters only feed that report: nothing reads one to decide anything.
 
 use std::{
@@ -94,17 +61,14 @@ use crate::{
 const DIR: &str = "vv/thumbnails";
 /// The directory of the converted answers, beside the thumbnails.
 const CONVERTED_DIR: &str = "vv/converted";
-/// File extension of a converted answer.
 const CONVERTED_EXT: &str = "conv";
-/// File extension of a cached thumbnail.
 const EXT: &str = "thumb";
-/// `b"VVTH"`: the cache file magic.
 const MAGIC: [u8; 4] = *b"VVTH";
 /// The header layout version.
-/// Change it when the header or the entry payload changes, so old files never
-/// load.
-/// A file of another format never matches the magic, so a change of the
-/// payload needs a version bump only for a build that reads the same magic.
+///
+/// Bump it when the header or the entry payload changes, so old files never
+/// load. A file of another format never matches the magic, so a payload change
+/// needs a bump only for a build that reads the same magic.
 const FORMAT: u32 = 5;
 /// Header bytes before the source path: the size of [`Header`].
 const HEADER: usize = size_of::<Header>();
@@ -112,10 +76,9 @@ const HEADER: usize = size_of::<Header>();
 const MAX_PATH: usize = 4096;
 /// Writes beyond this budget stop for the rest of the run, so a burst of
 /// directories never fills the disk in one launch.
-/// A later run starts the budget over.
 const WRITE_BUDGET: u64 = 256 * 1024 * 1024;
-/// A half-written temporary file older than this is dead, and the next write
-/// of its key removes it.
+/// A half-written temporary file older than this is dead, and the next write of
+/// its key removes it.
 const TMP_MAX_AGE: Duration = Duration::from_secs(3600);
 
 /// How an entry carries its thumbnail.
@@ -124,12 +87,11 @@ const TMP_MAX_AGE: Duration = Duration::from_secs(3600);
 /// answers every one without asking which it is.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Codec {
-    /// Raw RGB8, for a thumbnail with no transparent pixel.
-    /// A photograph has no alpha plane to keep, and three bytes per pixel is
-    /// a quarter less disk than [`Self::Rgba`].
+    /// Raw RGB8, for a thumbnail with no transparent pixel, so a photograph has
+    /// no alpha plane to keep and pays three bytes per pixel.
     Rgb,
-    /// Raw RGBA8, straight alpha.
-    /// A thumbnail with one transparent pixel keeps its alpha plane.
+    /// Raw RGBA8, straight alpha, so a thumbnail with one transparent pixel
+    /// keeps its alpha plane.
     Rgba,
 }
 
@@ -151,8 +113,7 @@ impl Codec {
 
 /// Why a cache file did not load or store.
 ///
-/// A miss is normal, and the grid then decodes the file.
-/// Every variant means the grid decodes the file.
+/// A miss is normal, so every variant means the grid decodes the file.
 #[derive(Debug, Display, Error, From)]
 pub enum CacheError {
     /// The cache is off: no cache home, or `VV_CACHE=0`.
@@ -165,20 +126,18 @@ pub enum CacheError {
     /// The cache file or directory cannot be read or written.
     #[display("cache I/O failed")]
     Io(#[from] std::io::Error),
-    /// The cache file holds another path, size or mtime, so the source
-    /// changed.
+    /// The cache file holds another path, size or mtime, so the source changed.
     #[display("cache entry is stale")]
     Stale,
     /// The cache file bytes do not match the format.
     #[display("cache file is corrupt")]
     Corrupt,
-    /// The cache file holds no placeholder payload, so a launch shows the
-    /// plain grey cell until the decode lands.
+    /// The cache file holds no placeholder payload, so a launch shows the plain
+    /// grey cell until the decode lands.
     #[display("cache entry holds no placeholder")]
     #[from(skip)]
     NoPlaceholder,
-    /// This run already wrote `WRITE_BUDGET` bytes, so the cache stops
-    /// storing. A later run starts the budget over.
+    /// This run already wrote `WRITE_BUDGET` bytes, so the cache stops storing.
     #[display("cache write budget is spent")]
     Full,
 }
@@ -195,13 +154,11 @@ pub struct CachedThumb {
 
 /// The thumbnail cache.
 ///
-/// The code shares one `&Cache` with every decode worker.
-/// The write budget is atomic, so no lock guards it.
+/// One `&Cache` is shared by every decode worker, and the write budget is atomic,
+/// so no lock guards it.
 #[derive(Debug)]
 pub struct Cache {
-    /// The cache directory, or None when the cache is off.
     dir: Option<PathBuf>,
-    /// The directory of the converted answers, or None when the cache is off.
     converted: Option<PathBuf>,
     /// The bytes this run wrote so far, against `WRITE_BUDGET`.
     written: AtomicU64,
@@ -211,7 +168,6 @@ pub struct Cache {
     misses: AtomicU64,
     /// Misses whose entry named another stamp, so the source was rewritten.
     stale: AtomicU64,
-    /// Entries this run wrote.
     stored: AtomicU64,
     /// Set by the first write that fails, so a read-only cache home, a spent
     /// budget or a full disk warns once and not once per file.
@@ -220,9 +176,9 @@ pub struct Cache {
 
 /// The work a [`Cache`] did since the last [`Cache::take_counts`].
 ///
-/// A decode worker counts on the shared cache and the grid reads the answer
-/// when its batch settles, so a directory of a thousand files reports as one
-/// event and not a thousand.
+/// A decode worker counts on the shared cache and the grid reads the answer when
+/// its batch settles, so a directory of a thousand files reports as one event
+/// and not a thousand.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct Counts {
     /// Reads the cache answered from disk, so those cells painted before any
@@ -232,7 +188,6 @@ pub struct Counts {
     pub misses: u64,
     /// Misses whose entry named another length or modification time.
     pub stale: u64,
-    /// Entries written in that span.
     pub stored: u64,
 }
 
@@ -257,8 +212,8 @@ impl Default for Cache {
 impl Cache {
     /// Open the cache under `$XDG_CACHE_HOME/vv/thumbnails`.
     ///
-    /// The function never fails and never creates a directory.
-    /// A missing home directory turns the cache off.
+    /// The function never fails and never creates a directory. A missing home
+    /// directory turns the cache off.
     #[must_use]
     pub fn new() -> Self {
         let off = std::env::var_os("VV_CACHE").is_some_and(|v| v == "0");
@@ -296,11 +251,9 @@ impl Cache {
 
     /// A cache over `dir`, which bypasses the cache home lookup.
     ///
-    /// The directory is created on the first write, like the real one.
-    /// A test uses this to keep its files inside a temporary directory, so it
-    /// never fills the cache of the user.
-    /// The converted answers live in a `converted` directory under `dir`, so a
-    /// test holds both kinds of entry in one throwaway tree.
+    /// The directory is created on the first write, like the real one, and the
+    /// converted answers live in a `converted` directory under `dir`, so a test
+    /// holds both kinds of entry in one throwaway tree.
     #[must_use]
     pub fn in_dir(dir: impl Into<PathBuf>) -> Self {
         let dir = dir.into();
@@ -318,8 +271,8 @@ impl Cache {
 
     /// The work this cache did since the last call, with every counter reset.
     ///
-    /// The counters are the answer to the one question a warm grid asks: did
-    /// this directory paint from the disk, or decode every file again.
+    /// The counters answer the one question a warm grid asks: did this directory
+    /// paint from the disk, or decode every file again.
     #[must_use]
     pub fn take_counts(&self) -> Counts {
         Counts {
@@ -330,7 +283,6 @@ impl Cache {
         }
     }
 
-    /// Count one read, and the stale entries among the misses.
     fn counted<T>(&self, answer: Result<T, CacheError>) -> Result<T, CacheError> {
         if answer.is_ok() {
             self.hits.fetch_add(1, Ordering::Relaxed);
@@ -345,9 +297,9 @@ impl Cache {
 
     /// Count one write, and report the first failure the user reads about.
     ///
-    /// A failure that repeats is the normal shape of a read-only cache home or
-    /// a spent budget, so it rides WARN once: the picture is already in hand
-    /// either way, and only the next launch pays for it.
+    /// A failure that repeats is the normal shape of a read-only cache home or a
+    /// spent budget, so it rides WARN once: the picture is already in hand either
+    /// way, and only the next launch pays for it.
     fn counted_store(&self, answer: Result<(), CacheError>) -> Result<(), CacheError> {
         if let Err(err) = &answer {
             if reports(err) && !self.warned.swap(true, Ordering::Relaxed) {
@@ -368,8 +320,8 @@ impl Cache {
     /// Read the cached thumbnail of `path` at `long_side`.
     ///
     /// The file must match the source length and modification time, so a
-    /// rewritten image never shows the old thumbnail.
-    /// Run this on a decode worker, never on the main thread.
+    /// rewritten image never shows the old thumbnail. Run this on a decode
+    /// worker, never on the main thread.
     ///
     /// # Errors
     ///
@@ -378,7 +330,7 @@ impl Cache {
         self.counted(self.read_thumb(path, long_side))
     }
 
-    /// The body of [`Self::load`], which the wrapper counts.
+    /// The body of [`Self::load`].
     fn read_thumb(&self, path: &Path, long_side: LongSide) -> Result<CachedThumb, CacheError> {
         let canonical = Self::canonical_source(path)?;
         let file = self.entry_file(&canonical, long_side)?;
@@ -395,18 +347,16 @@ impl Cache {
     /// Read the placeholder of `path` at `long_side`, plus the source
     /// dimensions.
     ///
-    /// The function reads the fixed header and the source path only, so it
-    /// never touches the pixels and never decodes an image.
-    /// That makes it the cheap first pass of a launch: one open per file,
-    /// about 200 bytes of reads, and a DCT render of 32 px on the worker.
-    /// The file must match the source length and modification time, like
-    /// [`Self::load`].
-    /// Run this on a decode worker, never on the main thread.
+    /// The function reads the fixed header and the source path only, so it never
+    /// touches the pixels and never decodes an image. That makes it the cheap
+    /// first pass of a launch: one open per file, about 200 bytes of reads, and a
+    /// DCT render of 32 px on the worker. The file must match the source length
+    /// and modification time, like [`Self::load`], and it runs on a decode worker.
     ///
     /// # Errors
     ///
-    /// The function errors on a miss, a changed source, a corrupt header, or
-    /// an entry without a placeholder payload.
+    /// The function errors on a miss, a changed source, a corrupt header, or an
+    /// entry without a placeholder payload.
     pub fn load_placeholder(
         &self,
         path: &Path,
@@ -415,7 +365,7 @@ impl Cache {
         self.counted(self.read_placeholder(path, long_side))
     }
 
-    /// The body of [`Self::load_placeholder`], which the wrapper counts.
+    /// The body of [`Self::load_placeholder`].
     fn read_placeholder(
         &self,
         path: &Path,
@@ -447,20 +397,17 @@ impl Cache {
 
     /// Store the thumbnail of `path` at `long_side`, as raw pixels.
     ///
-    /// The entry carries RGB8 when no pixel is transparent and RGBA8 when one
-    /// is ([`Codec::Rgb`] and [`Codec::Rgba`]), so a photograph pays three
-    /// bytes a pixel and a transparent PNG keeps its alpha plane, and a read
-    /// hands either back without a decoder.
-    /// The function writes a temporary file first and renames it, so a reader
-    /// never sees a half-written file.
-    /// Two writers of one key write the same bytes, so the last rename wins
-    /// with no harm.
-    /// Run this on a decode worker.
+    /// The entry carries RGB8 when no pixel is transparent and RGBA8 when one is
+    /// ([`Codec::Rgb`] and [`Codec::Rgba`]), and a read hands either back without
+    /// a decoder. The function writes a temporary file first and renames it, so a
+    /// reader never sees a half-written file, and two writers of one key write the
+    /// same bytes, so the last rename wins with no harm. Run this on a decode
+    /// worker.
     ///
     /// # Errors
     ///
-    /// The function errors when the cache is off, the source cannot be
-    /// stamped, the buffer does not match its dimensions, or the write fails.
+    /// The function errors when the cache is off, the source cannot be stamped,
+    /// the buffer does not match its dimensions, or the write fails.
     pub fn store(
         &self,
         path: &Path,
@@ -471,7 +418,7 @@ impl Cache {
         self.counted_store(self.write_thumb(path, long_side, thumb, image))
     }
 
-    /// The body of [`Self::store`], which the wrapper counts.
+    /// The body of [`Self::store`].
     fn write_thumb(
         &self,
         path: &Path,
@@ -512,8 +459,8 @@ impl Cache {
         Ok(())
     }
 
-    /// The cache file for `path` at `long_side`, or None when the cache is
-    /// off or the path does not resolve.
+    /// The cache file for `path` at `long_side`, or None when the cache is off
+    /// or the path does not resolve.
     #[must_use]
     pub fn file(&self, path: &Path, long_side: LongSide) -> Option<PathBuf> {
         let canonical = Self::canonical_source(path).ok()?;
@@ -523,12 +470,11 @@ impl Cache {
     /// The converted answer of `key`, when one is stored.
     ///
     /// The answer is an SVG document or a PDF, and the converter table of
-    /// `vv-source` decides by its head, so the entry carries no kind.
-    /// The key is the one that table builds from the argv and the source
-    /// bytes, so a changed rule or a changed source misses.
-    /// The call reads the whole payload, which a diagram or a short document
-    /// keeps at a few hundred kilobytes.
-    /// Run this on a decode worker, never on the main thread.
+    /// `vv-source` decides by its head, so the entry carries no kind. The key is
+    /// the one that table builds from the argv and the source bytes, so a changed
+    /// rule or a changed source misses. The call reads the whole payload, which a
+    /// diagram or a short document keeps at a few hundred kilobytes, on a decode
+    /// worker.
     #[must_use]
     pub fn load_converted(&self, key: &str) -> Option<Vec<u8>> {
         let answer = self.read_converted(key);
@@ -540,7 +486,7 @@ impl Cache {
         answer
     }
 
-    /// The body of [`Self::load_converted`], which the wrapper counts.
+    /// The body of [`Self::load_converted`].
     fn read_converted(&self, key: &str) -> Option<Vec<u8>> {
         let file = self
             .converted
@@ -552,12 +498,10 @@ impl Cache {
     /// Store the converted answer of `key`.
     ///
     /// The function writes a temporary file first and renames it, so a reader
-    /// never sees a half-written file.
-    /// A payload counts against the same `WRITE_BUDGET` as a thumbnail, so a
-    /// run stops storing either kind when it writes too much.
-    /// A converted document has no source stamp: the key already covers the
-    /// bytes it came from.
-    /// Run this on a decode worker.
+    /// never sees a half-written file. A payload counts against the same
+    /// `WRITE_BUDGET` as a thumbnail, so a run stops storing either kind when it
+    /// writes too much. A converted document has no source stamp: the key already
+    /// covers the bytes it came from. Run this on a decode worker.
     ///
     /// # Errors
     ///
@@ -567,7 +511,7 @@ impl Cache {
         self.counted_store(self.write_converted(key, bytes))
     }
 
-    /// The body of [`Self::store_converted`], which the wrapper counts.
+    /// The body of [`Self::store_converted`].
     fn write_converted(&self, key: &str, bytes: &[u8]) -> Result<(), CacheError> {
         let dir = self.converted.as_ref().ok_or(CacheError::Off)?;
         let file = dir.join(format!("{key}.{CONVERTED_EXT}"));
@@ -598,8 +542,8 @@ impl Cache {
 
     /// The cache file of `canonical` at `long_side`.
     ///
-    /// The key hashes the canonical path, so the name is independent of the
-    /// launch directory, and the file header stores the same path.
+    /// The key hashes the canonical path, so the name is independent of the launch
+    /// directory, and the file header stores the same path.
     ///
     /// # Errors
     ///
@@ -609,8 +553,7 @@ impl Cache {
         Ok(dir.join(format!("{}.{EXT}", key(canonical, long_side))))
     }
 
-    /// The source path as the cache keys it, or an error when it does not
-    /// resolve.
+    /// The source path as the cache keys it.
     fn canonical_source(path: &Path) -> Result<PathBuf, CacheError> {
         Ok(fs::canonicalize(path)?)
     }
@@ -618,21 +561,20 @@ impl Cache {
 
 /// Whether a failed write is news to the user.
 ///
-/// A spent budget and a cache home the process cannot write are the two a
-/// report answers: the first says why the next launch is cold, and the second
-/// says the cache never lands at all.
-/// `Off` is the documented `VV_CACHE=0` knob or a host with no cache home, so
-/// it never reaches WARN on a run the user configured on purpose.
+/// A spent budget and a cache home the process cannot write are the two a report
+/// answers: the first says why the next launch is cold, and the second says the
+/// cache never lands at all. `Off` is the documented `VV_CACHE=0` knob or a host
+/// with no cache home, so it never reaches WARN on a run the user configured on
+/// purpose.
 fn reports(err: &CacheError) -> bool {
     matches!(err, CacheError::Full | CacheError::Io(_))
 }
 
 /// Remove the half-written temporary files of killed workers from `dir`.
 ///
-/// A crash leaves its temporary file behind, and no sweep runs on exit.
-/// The next store drops the dead ones, so they never fill the cache home.
-/// A `*.thumb` entry is never removed: a stale entry answers
-/// [`CacheError::Stale`] and the source re-decodes.
+/// A crash leaves its temporary file behind, and no sweep runs on exit, so the
+/// next store drops the dead ones. A `*.thumb` entry is never removed: a stale
+/// entry answers [`CacheError::Stale`] and the source re-decodes.
 fn sweep_dead_tmp(dir: &Path) {
     let Ok(entries) = fs::read_dir(dir) else {
         return;
@@ -662,8 +604,8 @@ fn sweep_dead_tmp(dir: &Path) {
 
 /// The hex SHA-256 of the canonical path and the thumbnail long side.
 ///
-/// The path bytes go in as `OsStr` bytes, so a non-UTF-8 name keeps a
-/// distinct key.
+/// The path bytes go in as `OsStr` bytes, so a non-UTF-8 name keeps a distinct
+/// key.
 #[must_use]
 pub fn key(path: &Path, long_side: LongSide) -> String {
     use std::os::unix::ffi::OsStrExt;
@@ -681,7 +623,6 @@ pub fn key(path: &Path, long_side: LongSide) -> String {
 
 /// The source stamp: length and modification time.
 ///
-/// A cached entry carries the stamp of the file it came from.
 /// A rewrite changes the length or the mtime, so the entry stops matching.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct Stamp {
@@ -771,24 +712,18 @@ fn is_opaque(thumb: &DecodedImage) -> bool {
 
 /// The fixed header of an entry, laid out as the file carries it.
 ///
-/// The struct is packed and holds no padding, so its size is [`HEADER`] and
-/// the first bytes of an entry read as one value.
-/// Every number is little-endian, so an entry reads the same on any host that
-/// shares the cache directory.
+/// The struct is packed and holds no padding, so its size is [`HEADER`] and the
+/// first bytes of an entry read as one value. Every number is little-endian, so
+/// an entry reads the same on any host that shares the cache directory.
 #[repr(C, packed)]
 #[derive(Clone, Copy, Pod, Zeroable)]
 struct Header {
     /// [`MAGIC`], so a foreign file answers `Corrupt`.
     magic: [u8; 4],
-    /// The [`FORMAT`] version of the entry.
     format: u32,
-    /// The thumbnail width.
     thumb_w: u32,
-    /// The thumbnail height.
     thumb_h: u32,
-    /// The source width.
     image_w: u32,
-    /// The source height.
     image_h: u32,
     /// The source length, in bytes.
     src_len: u64,
@@ -887,8 +822,8 @@ impl Header {
 
 /// The fixed header of an entry, parsed.
 ///
-/// Every field is a plain number or a copy of one, so the parse result travels
-/// by value.
+/// Every field is a plain number or a copy of one, so the parse result travels by
+/// value.
 #[derive(Debug, Clone, Copy)]
 struct Head {
     /// The thumbnail dimensions.
@@ -907,8 +842,8 @@ struct Head {
 
 /// Parse the fixed [`HEADER`] bytes of an entry.
 ///
-/// The function reads no bytes beyond the header, so a caller that needs only
-/// the placeholder reads that much and stops.
+/// The function reads no bytes beyond the header, so a caller that needs only the
+/// placeholder reads that much and stops.
 fn parse_head(bytes: &[u8]) -> Result<Head, CacheError> {
     let head = bytes.get(..HEADER).ok_or(CacheError::Corrupt)?;
     bytemuck::pod_read_unaligned::<Header>(head).head()
@@ -938,8 +873,8 @@ fn decode_entry(bytes: &[u8], stamp: &Stamp, path: &Path) -> Result<CachedThumb,
     })
 }
 
-/// The pixels of a raw entry of `width` bytes per pixel, which needs no
-/// decoder: the buffer is the pixels.
+/// The pixels of a raw entry of `width` bytes per pixel, which needs no decoder:
+/// the buffer is the pixels.
 fn decode_raw(
     payload: &[u8],
     (w, h): (ImgW, ImgH),
@@ -957,8 +892,6 @@ fn decode_raw(
         return Err(CacheError::Corrupt);
     }
     if width == 4 {
-        // The payload already is the buffer the type holds, so it passes
-        // straight through.
         return DecodedImage::new(w, h, payload.to_vec()).map_err(|_| CacheError::Corrupt);
     }
     let mut rgba = Vec::with_capacity(dims.0 * dims.1 * 4);
@@ -974,7 +907,6 @@ mod tests {
 
     use super::*;
 
-    /// A cache in a fresh temporary directory, plus that directory.
     fn temp_cache() -> (tempfile::TempDir, Cache) {
         let dir = tempfile::tempdir().expect("tempdir");
         let cache = Cache::in_dir(dir.path().join("cache"));
@@ -985,8 +917,6 @@ mod tests {
         DecodedImage::from_exact(ImgW::new(w), ImgH::new(h), vec![v; (w * h * 4) as usize])
     }
 
-    /// A thumbnail with a smooth color ramp and a transparent gradient, so a
-    /// lost channel or a broken alpha plane shows up in a comparison.
     fn varied_thumb(w: u32, h: u32) -> DecodedImage {
         let mut data = Vec::with_capacity((w * h * 4) as usize);
         for y in 0..h {
@@ -1002,10 +932,6 @@ mod tests {
         DecodedImage::from_exact(ImgW::new(w), ImgH::new(h), data)
     }
 
-    /// Assert that a loaded thumb keeps the shape, the pixels and the alpha
-    /// plane.
-    /// A raw entry carries no quantisation, so the comparison is exact: a warm
-    /// cell draws the bytes the cold one drew.
     fn assert_exact_match(out: &DecodedImage, src: &DecodedImage) {
         assert_eq!((out.width(), out.height()), (src.width(), src.height()));
         assert_eq!(out.as_rgba(), src.as_rgba());
@@ -1038,8 +964,6 @@ mod tests {
         let out = cache.load(&src, LongSide::new(512)).expect("load");
         assert_exact_match(&out.thumb, &image);
         assert_eq!(out.image, (ImgW::new(64), ImgH::new(32)));
-        // A second key in the same run takes its own temporary name, so the
-        // two workers never write over each other's file.
         let other = dir.path().join("other.png");
         fs::write(&other, b"not really a png either").expect("write");
         for p in [&src, &other] {
@@ -1055,15 +979,11 @@ mod tests {
         }
     }
 
-    /// A raw entry hands back exactly the pixels it stored, and it drops the
-    /// alpha plane only when no pixel needs it.
     #[test]
     fn an_entry_is_exact_and_drops_an_opaque_alpha_plane() {
         let (dir, cache) = temp_cache();
         let long = LongSide::new(128);
         let image = (ImgW::new(64), ImgH::new(32));
-        // A photograph: no transparent pixel, so the entry is three bytes a
-        // pixel and the load restores alpha 255.
         let opaque = varied_thumb(16, 8);
         let opaque = DecodedImage::from_exact(
             opaque.width(),
@@ -1084,8 +1004,6 @@ mod tests {
         let out = cache.load(&photo, long).expect("load").thumb;
         assert_exact_match(&out, &opaque);
 
-        // A transparent PNG keeps its alpha plane, so the same thumbnail costs
-        // one byte a pixel more and still comes back exact.
         let alpha = varied_thumb(16, 8);
         let png = dir.path().join("alpha.png");
         fs::write(&png, b"bytes").expect("write");
@@ -1100,7 +1018,6 @@ mod tests {
         );
     }
 
-    /// A raw entry of the wrong size is corrupt, never a stretched picture.
     #[test]
     fn a_short_raw_entry_is_corrupt() {
         let (dir, cache) = temp_cache();
@@ -1131,8 +1048,6 @@ mod tests {
         cache
             .store(&src, LongSide::new(512), &image, want)
             .expect("store");
-        // The header alone answers the source dimensions and a payload, so a
-        // launch paints the cell without reading the pixels.
         let (hash, got) = cache
             .load_placeholder(&src, LongSide::new(512))
             .expect("placeholder");
@@ -1141,7 +1056,6 @@ mod tests {
         assert!(hash.len() <= crate::placeholder::MAX_BYTES);
         let rendered = hash.render().expect("render");
         assert!(rendered.width().raw() > 0 && rendered.height().raw() > 0);
-        // The payload of the same entry is stable, so two reads agree.
         let (again, _) = cache
             .load_placeholder(&src, LongSide::new(512))
             .expect("placeholder");
@@ -1177,7 +1091,6 @@ mod tests {
         fs::write(&src, b"x").expect("write");
         let file = cache.file(&src, LongSide::new(512)).expect("cache on");
         fs::create_dir_all(file.parent().expect("parent")).expect("mkdir");
-        // A header cut in the middle of the placeholder field.
         fs::write(&file, b"VVTH").expect("write");
         assert!(matches!(
             cache.load_placeholder(&src, LongSide::new(512)),
@@ -1258,7 +1171,6 @@ mod tests {
             cache.load(&src, LongSide::new(512)),
             Err(CacheError::Corrupt)
         ));
-        // A truncated payload is corrupt too.
         let valid = encode_entry(
             &Stamp::of(&src).expect("stamp"),
             &src,
@@ -1272,7 +1184,6 @@ mod tests {
             cache.load(&src, LongSide::new(512)),
             Err(CacheError::Corrupt)
         ));
-        // An empty payload is corrupt too.
         let mut bad = Vec::new();
         bad.extend_from_slice(&MAGIC);
         bad.extend_from_slice(&FORMAT.to_le_bytes());
@@ -1283,11 +1194,8 @@ mod tests {
         bad.extend_from_slice(&stamp.len.to_le_bytes());
         bad.extend_from_slice(&stamp.secs.to_le_bytes());
         bad.extend_from_slice(&stamp.nanos.to_le_bytes());
-        // A matching path, so the header-only payload reaches the decoder.
         let src_bytes = src.as_os_str().as_bytes();
         bad.extend_from_slice(&(src_bytes.len() as u32).to_le_bytes());
-        // No placeholder payload, then the codec, the path and a payload too
-        // short for the thumbnail the header names.
         bad.push(0);
         bad.push(Codec::Rgb as u8);
         bad.extend_from_slice(&[0; crate::placeholder::MAX_BYTES]);
@@ -1327,8 +1235,8 @@ mod tests {
     #[test]
     fn an_image_without_pixels_does_not_store() {
         // `DecodedImage::new` already refuses a buffer that disagrees with its
-        // dimensions, so the only buffer the cache can still reject is one
-        // with no pixels at all.
+        // dimensions, so the only buffer the cache can still reject is one with
+        // no pixels at all.
         let (dir, cache) = temp_cache();
         let src = dir.path().join("img.png");
         fs::write(&src, b"x").expect("write");
@@ -1383,7 +1291,6 @@ mod tests {
         fs::write(&src, b"one").expect("write");
         let side = LongSide::new(512);
         let size = (ImgW::new(2), ImgH::new(2));
-        // A cold read is a miss and nothing else.
         assert!(cache.load(&src, side).is_err());
         let cold = cache.take_counts();
         assert_eq!(
@@ -1391,18 +1298,14 @@ mod tests {
             (0, 1, 0, 0)
         );
         assert_eq!(cold.total(), 1);
-        // A read resets them, so the next span starts from zero.
         assert_eq!(cache.take_counts().total(), 0);
         cache
             .store(&src, side, &thumb(2, 2, 1), size)
             .expect("store");
         assert_eq!(cache.take_counts().stored, 1);
-        // The same entry now answers, which is the warm launch.
         assert!(cache.load(&src, side).is_ok());
         let warm = cache.take_counts();
         assert_eq!((warm.hits, warm.misses, warm.stored), (1, 0, 0));
-        // A source rewritten under the entry lands on `stale` as well as
-        // `misses`, so a report separates a cold directory from a moved one.
         let mut f = fs::File::create(&src).expect("create");
         f.write_all(b"much longer content").expect("write");
         drop(f);
@@ -1423,17 +1326,12 @@ mod tests {
         assert!(reports(&CacheError::Io(std::io::Error::from(
             std::io::ErrorKind::ReadOnlyFilesystem
         ))));
-        // A miss is not a write, and an entry the codec refused still leaves
-        // the grid holding its pixels.
         assert!(!reports(&CacheError::Stale));
         assert!(!reports(&CacheError::Corrupt));
     }
 
     #[test]
     fn the_counts_name_a_converted_answer() {
-        // A converted answer is an entry like a thumbnail and shares the same
-        // budget, so the same counters name it: a directory of diagrams would
-        // otherwise report a fraction of what the cache did.
         let (_dir, cache) = temp_cache();
         assert!(cache.load_converted("key").is_none());
         assert_eq!(cache.take_counts().misses, 1);
@@ -1474,7 +1372,6 @@ mod tests {
             ),
             Err(CacheError::Full)
         ));
-        // A refused write leaves the budget alone.
         assert_eq!(cache.written.load(Ordering::Relaxed), WRITE_BUDGET);
     }
 
@@ -1520,8 +1417,6 @@ mod tests {
         drop(dir);
     }
 
-    /// Set the mtime of `path` this far into the past, when the platform
-    /// allows it.
     fn filetime_ago(path: &Path, ago: Duration) -> bool {
         let past = SystemTime::now() - ago;
         let Ok(f) = fs::File::options().write(true).open(path) else {

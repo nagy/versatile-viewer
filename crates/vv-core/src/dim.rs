@@ -1,20 +1,14 @@
 //! Newtypes that keep pixel and window dimensions from swapping.
 //!
-//! [`ImgW`] and [`ImgH`] name the two axes of an image.
-//! [`WinW`] and [`WinH`] name the two axes of the window.
-//! [`LongSide`] wraps a pixel limit.
-//! [`PreviewPx`] wraps a progressive-preview pixel limit.
-//! [`Rate`] wraps the key-repeat rate.
-//! Each wrapper is a newtype over its primitive and costs nothing at runtime.
+//! [`ImgW`]/[`ImgH`] name the two axes of an image, [`WinW`]/[`WinH`] the two
+//! axes of the window, and [`LongSide`], [`PreviewPx`] and [`Rate`] wrap a pixel
+//! limit and the key-repeat rate. Each is a newtype over its primitive.
 //!
 //! [`Rect`] is `euclid`'s rectangle tagged with [`WindowSpace`], and
 //! [`SurfaceSpace`] tags the rectangle of a plane, so the compiler refuses to
-//! pass one where the other belongs.
-//! [`rect`], [`whole`], [`center_square`], [`center_origin`] and
-//! [`contains_point`] are the five readings the draw and the view make of a
-//! `Rect`, and `euclid` answers the edges and the size.
-//!
-//! [`center_origin`] keeps a turned draw in place.
+//! pass one where the other belongs. [`rect`], [`whole`], [`center_square`],
+//! [`center_origin`] and [`contains_point`] are the five readings the draw and
+//! the view make of a `Rect`, and `euclid` answers the edges and the size.
 
 use euclid::{point2, size2};
 
@@ -27,19 +21,16 @@ macro_rules! uint_newtype {
         pub struct $name(u32);
 
         impl $name {
-            /// Wrap a raw value.
             #[must_use]
             pub const fn new(value: u32) -> Self {
                 Self(value)
             }
 
-            /// The wrapped raw value.
             #[must_use]
             pub const fn raw(self) -> u32 {
                 self.0
             }
 
-            /// The wrapped value as `f32`.
             #[must_use]
             pub const fn as_f32(self) -> f32 {
                 self.0 as f32
@@ -55,13 +46,11 @@ macro_rules! float_newtype {
         pub struct $name(f32);
 
         impl $name {
-            /// Wrap a raw value.
             #[must_use]
             pub const fn new(value: f32) -> Self {
                 Self(value)
             }
 
-            /// The wrapped raw value.
             #[must_use]
             pub const fn raw(self) -> f32 {
                 self.0
@@ -123,8 +112,6 @@ pub const fn draw_window(point: WindowPoint) -> Vec2 {
 /// An axis-aligned rectangle in window pixels.
 ///
 /// The origin gives the top-left corner, and `y` grows down.
-/// `euclid` names the edges `min_x`/`max_x` and `min_y`/`max_y` and the extents
-/// `width`/`height`, so a rect carries no second set of names here.
 ///
 /// # Examples
 ///
@@ -141,7 +128,6 @@ pub const fn draw_window(point: WindowPoint) -> Vec2 {
 /// ```
 pub type Rect = euclid::Rect<f32, WindowSpace>;
 
-/// A window rectangle from its top-left corner and its size.
 #[must_use]
 pub const fn rect(x: f32, y: f32, width: f32, height: f32) -> Rect {
     Rect::new(point2(x, y), size2(width, height))
@@ -156,10 +142,9 @@ pub const fn whole(width: f32, height: f32) -> Rect {
 
 /// The origin that keeps a turned rect on its own `dest` position.
 ///
-/// The draw turns the quad around the rect position, and this origin pulls
-/// the rect back by half its size.
-/// A position at the image center therefore turns the image in place, and
-/// the same call draws the plain rect at zero degrees.
+/// The draw turns the quad around the rect position, and this origin pulls the
+/// rect back by half its size, so a position at the image center turns the
+/// image in place and the same call draws the plain rect at zero degrees.
 #[must_use]
 pub fn center_origin(outer: Rect) -> Vec2 {
     Vec2::new(outer.width() / 2.0, outer.height() / 2.0)
@@ -168,10 +153,8 @@ pub fn center_origin(outer: Rect) -> Vec2 {
 /// Is the point inside `outer`, edges included?
 ///
 /// `euclid`'s `contains` puts the far edge outside, while a press on the border
-/// of a grid cell or of a region must land in it, so the viewer reads its own
-/// test.
-/// The function takes either space tag, so a window rect and a crop share the
-/// one rule.
+/// of a grid cell or of a region must land in it. The function takes either
+/// space tag, so a window rect and a crop share the one rule.
 #[must_use]
 pub fn contains_point<Unit>(outer: &euclid::Rect<f32, Unit>, x: f32, y: f32) -> bool {
     x >= outer.min_x() && y >= outer.min_y() && x <= outer.max_x() && y <= outer.max_y()

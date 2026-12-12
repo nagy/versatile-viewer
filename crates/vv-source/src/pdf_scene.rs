@@ -15,9 +15,7 @@
 //! # What a list cannot express
 //!
 //! [`Unsupported`] names it, and the page then keeps the raster path whole —
-//! the same trade the SVG walk makes. That covers a soft mask (an intermediate
-//! buffer and a luminance pass), a blend mode other than `normal` (the backdrop),
-//! a tiling pattern (a repeated tile) and the shadings that a ramp cannot state.
+//! the same trade the SVG walk makes.
 //!
 //! # Shadings
 //!
@@ -26,16 +24,14 @@
 //! builds. `hayro` encodes the shading and samples its function into stops, so
 //! both paths read the same colours, and the transform the encoded shading
 //! carries already maps its own space into the page, because the interpreter
-//! pre-composes the pattern's matrix with the page — so the ramp's axis needs no
-//! placement of its own.
+//! pre-composes the pattern's matrix with the page.
 //!
 //! # Glyphs
 //!
 //! A PDF run arrives already shaped: `hayro` names each glyph and its placement,
-//! and `OutlineGlyph::outline` answers its contour in a 1000-unit em. So the walk
-//! bakes the placement into the outline and merges every glyph of a run into one
-//! path — one primitive per run rather than one per glyph, and no face to parse
-//! again. A Type 3 glyph is a drawing program instead of an outline, so it is
+//! and `OutlineGlyph::outline` answers its contour in a 1000-unit em, so the walk
+//! bakes the placement into the outline.
+//! A Type 3 glyph is a drawing program instead of an outline, so it is
 //! interpreted into this same device, which is the recursion `hayro` itself
 //! makes.
 
@@ -118,7 +114,7 @@ pub(crate) struct PdfScene {
     /// The feature that stopped the walk.
     ///
     /// The walk stops at the first one, because a page that needs it keeps the
-    /// raster path whole: no later primitive of it could be drawn by the list.
+    /// raster path whole.
     stop: Option<Unsupported>,
 }
 
@@ -179,9 +175,6 @@ impl PdfScene {
 
     /// A shading as a ramp in surface units, and the box it clips itself to.
     ///
-    /// `hayro` encodes the shading and approximates its colour function with
-    /// stops, so this walk and the raster path read the same function at the same
-    /// tolerance.
     /// A pattern's matrix is anchored in the default space of the page, not in
     /// the transform of the draw, and `hayro` pre-composes that space into the
     /// matrix, so the transform the encoded shading carries already lands in the
@@ -302,9 +295,8 @@ impl PdfScene {
 
     /// Append the fill of one glyph run, merged into one path.
     ///
-    /// The placement of every glyph is baked into its outline, so the run draws
-    /// as one shape and one primitive, and a translucent paint lands once
-    /// instead of once per glyph.
+    /// The placement of every glyph is baked into its outline, so a translucent
+    /// paint lands once instead of once per glyph.
     fn fill_run(&mut self, glyph_run: &GlyphRun<'_, '_>, props: &DrawProps<'_>, rule: FillRule) {
         let mut merged = BezPath::new();
         for glyph in glyph_run.glyphs() {
@@ -337,8 +329,7 @@ impl PdfScene {
     /// Append the stroke of one glyph run, one path per glyph.
     ///
     /// `hayro` strokes a glyph in its text space under the run's transform, so
-    /// the line width is measured there and not in the page, and one outline per
-    /// glyph says that exactly.
+    /// the line width is measured there and not in the page.
     fn stroke_run(
         &mut self,
         glyph_run: &GlyphRun<'_, '_>,
@@ -393,14 +384,13 @@ impl PdfScene {
     ///
     /// `scale` is the picture's own scale factors — 1.0 where the decoder
     /// answered the size the page named, and more where it answered a lower
-    /// resolution, so the picture covers the same box either way.
+    /// resolution.
     /// An [`Primitive::Image`] maps the picture's **pixels** onto the plane, so
-    /// the leaf already covers `width` by `height` of its own units and the
-    /// transform carries pixels to points (see [`scene::image_of`], which divides
-    /// a box by the picture's size for the same reason). `hayro` places the same
-    /// picture as a rect of that size under this transform, so a walk that also
-    /// composes the size into it squares the scale and throws the picture far
-    /// outside the page.
+    /// the transform carries pixels to points (see [`scene::image_of`], which
+    /// divides a box by the picture's size for the same reason). `hayro` places
+    /// the same picture as a rect of that size under this transform, so a walk
+    /// that also composes the size into it squares the scale and throws the
+    /// picture far outside the page.
     fn picture(&mut self, pixels: DecodedImage, scale: (f32, f32), transform: Affine) {
         let (scale_x, scale_y) = scale;
         self.out.push(Primitive::Image {
@@ -664,15 +654,12 @@ mod tests {
         surface::Surface,
     };
 
-    /// A one-page document with a line of text.
     fn text_page() -> PdfSurface {
         PdfSurface::from_bytes(MINIMAL_PDF.to_vec()).expect("the fixture parses")
     }
 
-    /// A one-page document that paints a red square under a `Multiply` blend.
-    ///
-    /// A blend needs the backdrop, which a list on a transparent base does not
-    /// have, so the page has to keep the raster path.
+    /// A one-page document that paints a red square under a `Multiply` blend:
+    /// a blend needs the backdrop, which a list does not have.
     fn blended_page() -> PdfSurface {
         const BLENDED: &[u8] = b"%PDF-1.4
 1 0 obj<</Type/Catalog/Pages 2 0 R>>endobj
@@ -690,7 +677,7 @@ trailer<</Root 1 0 R/Size 6>>";
     /// A one-page document with a two by one picture drawn in a 50 unit box.
     ///
     /// The page names the box in its own units, `q 50 0 0 50 10 20 cm`, so the
-    /// picture covers 10..60 by 20..70 points from the bottom left, whatever its
+    /// picture covers 10..60 by 20..70 points from the bottom left whatever its
     /// pixel count is.
     fn picture_page() -> PdfSurface {
         const PICTURE: &[u8] = b"%PDF-1.4
@@ -710,10 +697,8 @@ trailer<</Root 1 0 R/Size 6>>";
     }
 
     /// A one-page document whose whole page is painted by the shading `shading`
-    /// names, under the pattern `matrix`.
-    ///
-    /// The page is 200 by 100 and its shading covers all of it, so a ramp built
-    /// from it spans the page and is easy to read back.
+    /// names, under the pattern `matrix`. The page is 200 by 100 and its shading
+    /// covers all of it, so a ramp built from it spans the page.
     fn shaded_page(shading: &str, matrix: &str) -> PdfSurface {
         let content = "/Pattern cs /P1 scn 0 0 200 100 re f\n";
         let document = format!(
@@ -737,18 +722,15 @@ trailer<</Root 1 0 R/Size 8>>",
     /// A page painted by an axial shading from its left edge to its right.
     ///
     /// The shading runs in the page's own space with the y axis up, so the ramp
-    /// lands on the bottom edge of the render space, where the y axis points
-    /// down.
+    /// lands on the bottom edge of the render space, where y points down.
     fn axial_page(matrix: &str) -> PdfSurface {
         shaded_page("2/ColorSpace/DeviceRGB/Coords [0 0 200 0]", matrix)
     }
 
-    /// A page painted by a radial shading: one centre, two radii.
     fn radial_page(matrix: &str) -> PdfSurface {
         shaded_page("3/ColorSpace/DeviceRGB/Coords [0 0 0 0 0 1]", matrix)
     }
 
-    /// The one path a shaded page draws, with its fill.
     fn shaded_fill(surface: &PdfSurface) -> Paint {
         let list = surface
             .display(0)
@@ -758,7 +740,6 @@ trailer<</Root 1 0 R/Size 8>>",
             .iter()
             .filter_map(|primitive| match primitive {
                 Primitive::Path { fill, .. } => fill.clone(),
-                // Every other leaf lays down no fill.
                 Primitive::Rect { .. }
                 | Primitive::Image { .. }
                 | Primitive::Glyphs { .. }
@@ -772,11 +753,6 @@ trailer<</Root 1 0 R/Size 8>>",
         fills.into_iter().next().expect("one fill")
     }
 
-    /// An axial shading answers a ramp from one edge of the page to the other.
-    ///
-    /// The stop colours come from the shading's function, so the first is the
-    /// function's value at zero and the last its value at one — the same samples
-    /// `hayro` reads when it rasterizes the page.
     #[test]
     fn an_axial_shading_answers_a_ramp_across_the_page() {
         // The pattern's matrix is the identity, so the shading runs in points.
@@ -822,8 +798,6 @@ trailer<</Root 1 0 R/Size 8>>",
         );
     }
 
-    /// The pattern's matrix places the ramp, not only the colours.
-    ///
     /// The matrix maps the shading's own space onto the page's default space, so
     /// squeezing it by twenty shortens the ramp and moving it moves the ramp.
     #[test]
@@ -841,10 +815,9 @@ trailer<</Root 1 0 R/Size 8>>",
         );
     }
 
-    /// A one-page document painted by a shading `extra` describes.
-    ///
-    /// The entries go into the shading dictionary, so a test states the one it
-    /// cares about — a box of its own, an extend, or neither — and nothing else.
+    /// A one-page document painted by a shading `extra` describes: the entries
+    /// go into the shading dictionary, so a test states the one it cares about —
+    /// a box of its own, an extend, or neither.
     fn shading_with(extra: &str) -> PdfSurface {
         let content = "/Pattern cs /P1 scn 0 0 200 100 re f\n";
         let document = format!(
@@ -865,10 +838,9 @@ trailer<</Root 1 0 R/Size 8>>",
         PdfSurface::from_bytes(document.into_bytes()).expect("the fixture parses")
     }
 
-    /// A shading that names its own box clips the shape it paints to it.
-    ///
-    /// `hayro` hands the box to its rasterizer as a clip, so a list that ignored
-    /// it would paint the ramp's padding outside the box the page drew.
+    /// `hayro` hands a shading's own box to its rasterizer as a clip, so a list
+    /// that ignored it would paint the ramp's padding outside the box the page
+    /// drew.
     #[test]
     fn a_shading_clips_itself_to_its_box() {
         // The box covers the lower half of the page in the page's own space,
@@ -910,10 +882,8 @@ trailer<</Root 1 0 R/Size 8>>",
         );
     }
 
-    /// A shading that stops inside the shape keeps the raster path.
-    ///
-    /// A ramp pads past its last stop, so carrying this one would paint the
-    /// ramp's end colour over the whole page where the page paints nothing.
+    /// A ramp pads past its last stop, so carrying this shading would paint its
+    /// end colour over the whole page where the page paints nothing.
     #[test]
     fn a_shading_that_misses_its_shape_answers_no_list() {
         let surface = shading_with("/Extend [false false]");
@@ -923,10 +893,6 @@ trailer<</Root 1 0 R/Size 8>>",
         );
     }
 
-    /// A radial shading answers its circles and the space they live in.
-    ///
-    /// The shading states a unit circle and the pattern's matrix places it, so
-    /// the ramp keeps that circle and carries the placement in its own space.
     #[test]
     fn a_radial_shading_answers_a_circle() {
         let fill = shaded_fill(&radial_page("100 0 0 100 100 50"));
@@ -959,11 +925,6 @@ trailer<</Root 1 0 R/Size 8>>",
         );
     }
 
-    /// A radial shading squeezed by its matrix keeps its circles and its squash.
-    ///
-    /// The squash belongs to the ramp's space, where the renderer draws the
-    /// ellipse the page names, so the page rides the list instead of keeping the
-    /// raster path.
     #[test]
     fn a_squeezed_radial_shading_carries_its_matrix() {
         let fill = shaded_fill(&radial_page("200 0 0 50 0 0"));
@@ -981,7 +942,6 @@ trailer<</Root 1 0 R/Size 8>>",
         );
     }
 
-    /// A tiling pattern keeps the raster path, because a tile has to repeat.
     #[test]
     fn a_tiling_pattern_answers_no_list() {
         const TILED: &[u8] = b"%PDF-1.4
@@ -1004,7 +964,6 @@ trailer<</Root 1 0 R/Size 6>>";
         );
     }
 
-    /// A line of text is one run, and one run is one merged path.
     #[test]
     fn a_run_of_text_answers_one_path() {
         let list = text_page()
@@ -1054,13 +1013,6 @@ trailer<</Root 1 0 R/Size 6>>";
         );
     }
 
-    /// A picture lands in the box the page names, not in the square of its size.
-    ///
-    /// A [`Primitive::Image`] maps the picture's own pixels onto the plane, so a
-    /// two by one picture under a transform that names a 50 unit box covers 50
-    /// units. Composing the picture's size into that transform as well — the
-    /// shape a unit-square reading of the leaf suggests — squares the scale and
-    /// throws a 100 by 100 picture over the whole page and far past it.
     #[test]
     fn a_picture_lands_in_the_box_the_page_names() {
         let list = picture_page()
@@ -1097,7 +1049,6 @@ trailer<</Root 1 0 R/Size 6>>";
         );
     }
 
-    /// The walk of a page happens once, whatever asks for it.
     #[test]
     fn the_list_of_a_page_is_walked_once() {
         let surface = text_page();
@@ -1119,7 +1070,6 @@ trailer<</Root 1 0 R/Size 6>>";
         );
     }
 
-    /// A blend mode keeps the page a raster.
     #[test]
     fn a_blend_mode_answers_no_list() {
         let surface = blended_page();

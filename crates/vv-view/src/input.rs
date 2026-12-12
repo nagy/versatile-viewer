@@ -4,13 +4,12 @@
 //!
 //! The view ramps advance on held state, so a hold must read `true` every frame
 //! between its press and its release: [`Input::is_key_down`] answers that.
-//!
 //! A one-shot action reads an edge, which [`Input::pressed_keys`] answers for
 //! one frame only.
 //!
-//! X11 auto-repeat arrives as a fresh press event with `repeat` set. winit
-//! reports the flag, so the grid steps its selection on [`Input::repeated_keys`]
-//! and every one-shot action skips it.
+//! X11 auto-repeat arrives as a fresh press event with `repeat` set, so the grid
+//! steps its selection on [`Input::repeated_keys`] and every one-shot action
+//! skips it.
 //! The image nav keys repeat from their held state instead
 //! (`vv_core::keyrepeat`), because a hold of two keys and the mouse side
 //! buttons need one schedule per key.
@@ -20,9 +19,8 @@
 //! A window manager that binds a key for itself, such as the `l` of a vim-style
 //! workspace switch, still holds that key when the window arrives.
 //! X replays every key that is down as a synthetic press when the window gains
-//! the focus, and winit marks those events `is_synthetic`.
-//! The first auto-repeat after them carries no repeat flag, so the flag alone
-//! cannot tell a real press from a held key.
+//! the focus, and the first auto-repeat after them carries no repeat flag, so
+//! the flag alone cannot tell a real press from a held key.
 //! [`Input::key`] therefore marks a synthetic press as stale and starts no hold
 //! from it: a motion begins only at a press this window saw go down, and a
 //! release of the stale key hands it back.
@@ -38,19 +36,14 @@
 //!
 //! A drag that holds the pointer ([`Input::capture`]) swaps the two roles: the
 //! platform position stands still, because a grab keeps the pointer in place,
-//! and the raw travel becomes the pointer's motion.
-//! That is the virtual pointer a disabled cursor always provided, and it is why
-//! a drag never stops at a screen edge.
+//! and the raw travel becomes the pointer's motion, which is why a drag never
+//! stops at a screen edge.
 //! A free pointer reads the platform position alone, so the raw travel of the
 //! same movement never shifts the hover point by a few pixels.
 //!
-//! winit emits one `DeviceEvent::MouseMotion` per XI2 raw motion event, with the
-//! raw axis values of the device as the delta, so no per-event guard belongs
-//! here.
 //! A virtual X server (XTEST) reports the absolute pointer position as those raw
-//! values, sometimes twice, which looks like a double-speed drag.
-//! That is an injection artifact of a test harness and not a real event pair, so
-//! do not add a delta sanity clamp for it.
+//! values, sometimes twice, which looks like a double-speed drag: that is an
+//! injection artifact of a test harness, so no delta sanity clamp belongs here.
 //!
 //! # Typed text
 //!
@@ -73,16 +66,13 @@ const WHEEL_PIXEL_NOTCH: f64 = 100.0;
 /// The most recent typed character and the physical key that produced it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct TypedChar {
-    /// The key that went down.
     pub key: KeyCode,
-    /// The character it typed.
     pub text: char,
 }
 
 /// One frame's keyboard, pointer and wheel state.
 #[derive(Debug, Default)]
 pub struct Input {
-    /// The keys held now.
     held: HashSet<KeyCode>,
     /// The keys that went down this frame, without a repeat.
     pressed: HashSet<KeyCode>,
@@ -93,7 +83,6 @@ pub struct Input {
     /// A synthetic press from X adds one, and its release drops it, so a hold
     /// this window never saw begin never moves the picture.
     stale: HashSet<KeyCode>,
-    /// The keys that came up this frame.
     released: HashSet<KeyCode>,
     /// The typed characters of this frame, each with its physical key.
     typed: Vec<TypedChar>,
@@ -105,11 +94,8 @@ pub struct Input {
     travel: Vec2,
     /// The wheel travel since the last frame, in notches.
     wheel: f32,
-    /// The buttons held now.
     buttons: HashSet<MouseButton>,
-    /// The buttons that went down this frame.
     pressed_buttons: HashSet<MouseButton>,
-    /// The buttons that came up this frame.
     released_buttons: HashSet<MouseButton>,
 }
 
@@ -146,11 +132,8 @@ impl Input {
     ///
     /// `text` is the character the event produced, if any: a modifier press
     /// carries none.
-    ///
     /// `synthetic` names the press that X replays for a key which was already
-    /// down when the window gained the focus.
-    /// Such a press starts no hold, and neither does the auto-repeat that
-    /// follows it, so a key the window manager holds never moves the picture.
+    /// down when the window gained the focus, and such a press starts no hold.
     pub fn key(
         &mut self,
         key: KeyCode,
@@ -162,8 +145,6 @@ impl Input {
         match state {
             ElementState::Pressed => {
                 if synthetic {
-                    // The key was down before this window had the focus, so
-                    // the press belongs to another window.
                     self.stale.insert(key);
                     return;
                 }
@@ -206,9 +187,8 @@ impl Input {
     /// Move the pointer by the raw device travel of one event.
     ///
     /// The travel is recorded every time, because a capture starts and ends
-    /// inside a frame and a fold of this frame's travel must not depend on
+    /// inside a frame, so a fold of this frame's travel must not depend on
     /// where in the frame the grab switched.
-    /// The pointer itself follows only while [`Self::capture`] holds it.
     pub fn motion(&mut self, delta: Vec2) {
         self.travel += delta;
         if self.captured {
@@ -396,12 +376,11 @@ mod tests {
         input.key(KeyCode::KeyL, ElementState::Pressed, false, true, None);
         assert!(!input.is_key_down(KeyCode::KeyL));
         assert!(!input.is_key_pressed(KeyCode::KeyL));
-        // The first auto-repeat of that key carries no repeat flag.
         input.begin_frame();
+        // The first auto-repeat of that key carries no repeat flag.
         input.key(KeyCode::KeyL, ElementState::Pressed, false, false, None);
         assert!(!input.is_key_down(KeyCode::KeyL));
         assert!(!input.is_key_pressed(KeyCode::KeyL));
-        // Every later repeat stays out too.
         input.begin_frame();
         input.key(KeyCode::KeyL, ElementState::Pressed, true, false, None);
         assert!(!input.is_key_down(KeyCode::KeyL));
@@ -430,8 +409,6 @@ mod tests {
         input.cursor(Vec2::new(10.0, 10.0));
         input.motion(Vec2::new(3.0, -2.0));
         input.motion(Vec2::new(1.0, 1.0));
-        // A free pointer is where the platform put it, whatever the device
-        // travel since.
         assert_eq!(input.cursor_position(), Vec2::new(10.0, 10.0));
         assert_eq!(input.pointer_travel(), Vec2::new(4.0, -1.0));
         input.wheel(MouseScrollDelta::LineDelta(0.0, 1.0));

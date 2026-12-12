@@ -1,100 +1,54 @@
 //! The display-list pass: `vello` paints a [`Primitive`] list into a
 //! window-sized target, and the quad pipeline composites the result.
 //!
-//! # Why a second renderer
-//!
-//! The viewer draws everything through one instanced-quad pipeline, and a
-//! primitive is not a quad: a path needs analytic anti-aliasing, a gradient
-//! needs a ramp, a clip needs a stack and a glyph needs an outline. `vello`
-//! answers all four on the device and queue this crate already holds, so no
-//! second device and no second `wgpu` exists in the process.
-//!
-//! # The target
+//! A primitive is not a quad: a path needs analytic anti-aliasing, a gradient a
+//! ramp, a clip a stack and a glyph an outline. `vello` answers all four on the
+//! device and queue this crate already holds, so no second `wgpu` exists here.
 //!
 //! `vello` renders with compute work into an `Rgba8Unorm` texture that carries
-//! `STORAGE_BINDING`, and [`SceneView::draw`] answers the same texture in the
-//! form a quad draw samples.
-//! The target is the size of the window and the transform maps surface units
-//! onto window pixels, so a zoom or a pan re-renders *cheap* primitives rather
-//! than re-rasterizing a patch: the list itself never changes.
+//! `STORAGE_BINDING`, and [`SceneView::draw`] answers it in the form a quad draw
+//! samples. The target is the size of the window and the transform maps surface
+//! units onto window pixels, so a zoom re-renders the placed list rather than
+//! re-rasterizing a patch.
 //!
-//! # Encoding once
+//! A list carries no scale and no region, so the encode is in surface units and
+//! every frame places all of it with one [`Vello::append`]: a zoom or a pan costs
+//! a copy of the encoded stream and never another walk of the paths, and `vello`
+//! flattens the curves on the device at the frame's own zoom.
 //!
-//! A list carries no scale and no region, so the pass encodes it in surface
-//! units and places the whole scene per frame with one [`Vello::append`], which
-//! multiplies the transform of every draw. A zoom or a pan therefore costs a copy
-//! of the encoded stream (about a fiftieth of the encode) and never another walk
-//! of the paths. `vello` reads the encoded curves and flattens them on the
-//! device during the render, so the placed list is exactly the picture a list
-//! encoded for that zoom would have drawn — not a magnified polyline.
+//! The encode covers the window and no more (see [`band_of`]), because `vello`
+//! flattens every curve it was given and its bump allocators are fixed sizes
+//! picked for a bench scene: a book zoomed a few times overflows them and paints
+//! *nothing*, with no error to report. A frame therefore keeps the primitives
+//! whose boxes meet the window's box in surface units, padded by
+//! [`BAND_MARGIN`], and always keeps a clip, a layer and a marker: the stack must
+//! keep its shape.
 //!
-//! # The band
+//! A band bounds one document's worth of work, not one primitive's. A
+//! page-spanning path of twenty thousand curves starves the same allocators at a
+//! deep zoom, so a path that alone asks for more than [`PRIMITIVE_BUDGET`] is
+//! flattened to the band and clipped to it: a curve whose hull misses the band
+//! becomes the chord between its own ends, and only the curves that reach the
+//! band are flattened. That clip is the one place where a curve stops being
+//! flattened at the frame's own zoom, so a band remembers the scale it was
+//! flattened for and a frame past [`LADDER`] times it re-encodes (see
+//! [`CLIP_PX`]).
 //!
-//! The encode covers the window and no more (see [`band_of`]): a plane taller
-//! than the window, and a book is one plane of every page, carries work the
-//! frame never shows, and `vello` pays for all of it anyway — it flattens every
-//! encoded curve and its bump allocators are fixed sizes picked for a bench
-//! scene, so a book zoomed a few times overflows them and paints *nothing*, with
-//! no error to report.
-//! A frame therefore encodes the primitives whose boxes meet the window's own
-//! box in surface units, padded by [`BAND_MARGIN`] so a pan inside the band costs
-//! nothing, and a frame whose window has left the band re-encodes.
-//! A clip, a layer and a marker always stay: the stack must keep its shape, and
-//! a clip carries no ink of its own.
+//! [`Work`] counts the lines a frame would flatten, and it over-reports (see
+//! [`LINE_BUDGET`]), so a frame that will not fit is refused and shown as
+//! whatever the caller keeps behind the list: a raster of the plane, which has no
+//! such limit, or the last paint ([`Fallback::LastPaint`]), stale in sharpness
+//! alone.
 //!
-//! # The primitive that does not fit
+//! A refusal gives up the band first, when the box this frame shows is worth it
+//! ([`SceneView::tighten`]): a band outlives the frame that made it and [`Work`]
+//! counts a primitive whole, so the bill of the widest frame the window ever held
+//! would otherwise refuse every zoom that followed.
 //!
-//! A band bounds one document's worth of work, not one primitive's: a path holds
-//! whatever the producer wrote, and `vello` flattens it whole at the frame's
-//! scale, culling only a draw whose box is entirely outside the target. A
-//! page-spanning path of twenty thousand curves therefore starves the same
-//! allocators at a deep zoom, and by the same silent path (see above).
-//! The encoder answers that one shape: a path that alone asks for more than
-//! [`PRIMITIVE_BUDGET`] is flattened to the band and clipped to it, so a frame
-//! that shows a corner of the page asks `vello` for the corner. The clip is
-//! exact where it matters — a curve whose hull misses the band becomes the chord
-//! between its own ends, and only the curves that reach the band are flattened —
-//! and it is the one place where a curve stops being flattened by the device at
-//! the frame's own zoom, so a band remembers the scale it was flattened for and a
-//! frame past [`LADDER`] times it re-encodes (see [`CLIP_PX`]).
-//!
-//! # The frame that does not fit
-//!
-//! [`Work`] is the count of lines that frame would flatten, in the tolerance law
-//! `vello` itself sizes its buffers with, and it over-reports: Wang's formula
-//! bounds a curve the flattener approximates by an Euler spiral and then caps at
-//! a hundred lines a piece, by 1.2 times at the tightest and 4.5 at a deep zoom
-//! (measured against the allocator the shader writes, see
-//! `docs/measurements/display-budget.md`). So the budget
-//! is a fraction of the real buffer that the smallest of those over-counts still
-//! holds, and a frame that will not fit is refused and shown as whatever the
-//! caller keeps behind the list: a caller with a raster
-//! of the plane draws that instead, which the source rasterizes at the window's
-//! own scale and which has no such limit, and a caller with nothing behind the
-//! list asks for [`Fallback::LastPaint`] and gets the paint on screen again,
-//! placed where the frame's transform puts the same surface units. The second one
-//! is stale in sharpness alone, which beats the window background a source-less
-//! list would otherwise show.
-//!
-//! A refusal gives up the band before it answers, when the box this frame shows
-//! is worth giving it up for ([`SceneView::tighten`]).
-//! A band outlives the frame that made it and still covers every frame the window
-//! later zooms into, while [`Work`] counts a primitive whole however little of it
-//! the window shows, so a plane the window once held in one frame would keep that
-//! frame's bill for every zoom that followed: the refusal would become permanent,
-//! and a zoom out and back in would leave the list for the raster for good.
-//! Counting the box of the refused frame says whether the renderer can hold the
-//! picture that frame actually shows, and a frame it can hold re-encodes for that
-//! box and paints. That count takes a primitive whole, which is what the clip of
-//! the encode takes back, so a box with a primitive past [`PRIMITIVE_BUDGET`] is
-//! re-encoded whatever the count says, and the clip says whether it fits.
-//!
-//! # Image leaves
-//!
-//! A [`Primitive::Image`] carries pixels and not a texture, so this pass uploads
-//! each leaf once and keeps it in a table keyed by the leaf's address. The list
-//! lives in an `Arc<[Primitive]>` that the view holds for as long as the plane
-//! does, so an address stays stable, and a different list clears the table.
+//! A [`Primitive::Image`] carries pixels and not a texture, so the pass uploads
+//! each leaf once, keyed by the leaf's address. The list lives in an
+//! `Arc<[Primitive]>` that the view holds for as long as the plane does, so an
+//! address stays stable, and a different list clears the table.
 
 use std::{collections::HashMap, sync::Arc};
 
@@ -135,8 +89,7 @@ const AA: AaConfig = AaConfig::Area;
 /// Why the display-list pass did not come up.
 #[derive(Debug, Display, Error, From)]
 pub enum SceneError {
-    /// `vello` refused the device, which happens when a required feature or
-    /// limit is missing.
+    /// `vello` refused the device for a missing feature or limit.
     #[display("vello refused the device: {_0}")]
     Renderer(#[from] vello::Error),
 }
@@ -145,19 +98,14 @@ pub enum SceneError {
 /// that scene holds, and the tables the encode fills.
 ///
 /// Everything here is `Send` and needs no window, so a caller can encode on a
-/// worker and hand the [`Prepared`] scene to the frame that paints it: the
-/// encode walks every path of the list and parses the face of every glyph run,
+/// worker: the encode walks every path and parses the face of every glyph run,
 /// which is the work a frame cannot afford (see [`SceneView::take_encoder`]).
-/// A pass that keeps its encoder encodes inline and costs the frame that work.
 pub struct Encoder {
     /// The scene the next encode writes, in surface units.
     ///
-    /// A list carries no scale and no region, so its geometry never changes: the
-    /// band encodes once and every frame places it with one [`Vello::append`],
-    /// which multiplies the transform of every draw and leaves the paths, the
-    /// ramps and the pictures alone. `vello` flattens a curve on the device
-    /// during the render, so a placed list is as sharp at a 10x zoom as one
-    /// encoded for it.
+    /// A list carries no scale and no region, so its geometry never changes: a
+    /// frame places the whole encode with one [`Vello::append`], which leaves the
+    /// paths, the ramps and the pictures alone.
     base: Vello,
     /// What `base` holds: the list, the plane its layers are clipped to, and the
     /// surface box it kept the primitives for.
@@ -165,19 +113,16 @@ pub struct Encoder {
     /// What every primitive of the list asks `vello` to flatten, kept for the
     /// life of the list.
     ///
-    /// A band change reads it instead of walking the paths again, and a book
-    /// changes its band three times on the way through one spread step (see
-    /// [`Counts`]).
+    /// A band change reads it instead of walking the paths again.
     counts: Option<Counts>,
     /// The picture of each [`Primitive::Image`] leaf, keyed by its address.
     images: HashMap<usize, ImageBrush>,
     /// The parsed face of each [`Primitive::Glyphs`] run, keyed by its bytes.
     ///
     /// Each entry keeps the bytes it parsed, so the address it is keyed on
-    /// cannot be handed to another face while the entry lives.
-    /// The table also outlives the list that named it: a run carries its own
-    /// bytes, and every label of a map names one shared face for the process,
-    /// so a relaid map draws its labels without parsing the face again.
+    /// cannot be handed to another face while the entry lives, and the table
+    /// outlives the list that named it: every label of a map names one shared
+    /// face for the process.
     fonts: HashMap<usize, (Arc<[u8]>, FontData)>,
 }
 
@@ -194,10 +139,9 @@ impl Prepared {
     /// Whether this encode answers `ask`.
     ///
     /// A view that takes another picture over forgets the encode it asked for
-    /// (see [`SceneView::forget`]), and the answer a worker writes anyway
-    /// belongs to the file before it: [`SceneView::paints_held`] reads the plane
-    /// and never the list, so an answer installed for a picture the view left
-    /// would paint that one, sharp and in place, until the next encode landed.
+    /// (see [`SceneView::forget`]), and an answer a worker writes anyway belongs
+    /// to the file before it: [`SceneView::paints_held`] reads the plane and never
+    /// the list.
     #[must_use]
     pub fn answers(&self, ask: &Ask) -> bool {
         Arc::ptr_eq(&self.base.list, &ask.list)
@@ -210,11 +154,9 @@ pub struct SceneView {
     renderer: VelloRenderer,
     /// The encodes this pass holds, the newest first.
     ///
-    /// The newest is the band the last frame asked for, and the ones behind it
-    /// are the bands a worker wrote ahead of a page step (see [`Self::ahead`]):
-    /// every frame places one of them with one [`Vello::append`], so a step to
-    /// the next spread paints from an encode the pass already holds instead of
-    /// waiting for one.
+    /// The ones behind the newest are the bands a worker wrote ahead of a page
+    /// step (see [`Self::ahead`]), so a step to the next spread paints from an
+    /// encode the pass already holds.
     held: Vec<Held>,
     /// The scene of this frame: the held encode placed by the frame's
     /// transform, reused so a frame allocates no scene.
@@ -229,22 +171,18 @@ pub struct SceneView {
     /// The encode half of the pass, or `None` once a caller took it to a worker.
     ///
     /// A taken encoder makes [`Self::frame`] answer [`Decision::Needs`] instead
-    /// of encoding: the caller runs the [`Ask`] where it likes and installs the
-    /// answer (see [`Self::install`]).
+    /// of encoding (see [`Self::install`]).
     encoder: Option<Encoder>,
     /// The frame `target` holds: its list, its transform and its size.
     ///
-    /// A frame that asks for exactly this one draws the texture on screen
-    /// again instead of painting the list, because a paint parses and encodes
-    /// every primitive of it and the answer would be the same picture.
+    /// A frame that asks for exactly this one draws the texture again instead of
+    /// painting the list, because the answer would be the same picture.
     drawn: Option<Drawn>,
     /// The window size the frame before this one asked for.
     ///
-    /// A size that moved since then means the window itself is moving, and a
-    /// drag of a window changes it on every frame: the paint of each one would
-    /// re-encode the whole list, so the frame that finds a moved size reuses
-    /// the texture it has (see [`Self::place_stale`]) and the paint lands once
-    /// the size holds still.
+    /// A size that moved since then means the window itself is moving, and the
+    /// paint of each such frame would re-encode the whole list, so the frame that
+    /// finds a moved size reuses the texture it has (see [`Self::place_stale`]).
     asked: Option<(u32, u32)>,
 }
 
@@ -265,31 +203,26 @@ struct Base {
     list: Arc<[Primitive]>,
     /// The plane, in surface units, which bounds an opacity layer.
     ///
-    /// A layer is a buffer of the shape vello is handed, and the list is
-    /// encoded without a window, so the plane is the one shape that bounds it
-    /// for every frame the list draws in.
+    /// The list is encoded without a window, so the plane is the one shape that
+    /// bounds a layer for every frame.
     plane: (f32, f32),
     /// The surface box it kept the primitives for, padded.
     band: kurbo::Rect,
     /// What `vello` has to flatten for the primitives it kept, in surface units.
     ///
-    /// It is counted once per band, and a frame only applies its own scale to it
-    /// instead of walking the paths again (see [`Work`]).
+    /// A frame applies its own scale to it instead of walking the paths again.
     work: Work,
     /// The box of the plane the encoded list answers, or `None` for a list of
     /// the whole plane.
     ///
     /// The band says what the encode *kept*; this says what the list it kept it
-    /// from *carried*, and the two are not the same: a book lists the pages of a
-    /// box, so an encode of that list holds no ink outside it however wide the
-    /// band it was asked for (see [`list_holds`]).
+    /// from *carried*, and a book lists the pages of a box (see [`list_holds`]).
     list_box: Option<region::Crop>,
     /// The scale a primitive was flattened to the band at, or `None` while the
     /// encode kept every path whole (see [`CLIP_PX`]).
     ///
-    /// A flattened primitive is edges once and for all, so a zoom past
-    /// [`LADDER`] times this scale shows the facets and the band is encoded
-    /// again.
+    /// A flattened primitive is edges once and for all, so a zoom past [`LADDER`]
+    /// times this scale shows the facets and the band is encoded again.
     clip_scale: Option<f64>,
 }
 
@@ -316,9 +249,8 @@ impl Base {
     /// Whether the flattening this base holds still reads sharp at `scale`.
     ///
     /// A clipped primitive is a polyline in surface units, so a frame that
-    /// magnified it shows the facets. [`CLIP_PX`] of deviation at the scale the
-    /// encode was flattened for becomes [`LADDER`] times that at the top of the
-    /// ladder, which is the most this pass lets a clipped edge drift.
+    /// magnified it shows the facets; [`LADDER`] bounds how far a clipped edge may
+    /// stretch past the scale it was flattened for.
     fn holds_scale(&self, scale: f64) -> bool {
         self.clip_scale
             .is_none_or(|flattened| scale <= flattened * LADDER)
@@ -339,19 +271,16 @@ struct Encoded {
 struct Drawn {
     /// The list it painted.
     ///
-    /// The handle and not its address: a freed list hands its address to the
-    /// next allocation, and a reuse that read it as the same list would draw a
-    /// picture that is not there.
+    /// The handle and not its address: a freed list hands its address to the next
+    /// allocation, and a reuse would draw a picture that is not there.
     list: Arc<[Primitive]>,
     /// The surface-to-window transform it painted with.
     to_window: Affine,
     /// The surface size that transform maps from.
     ///
-    /// A source that lays itself out for the window (a treemap) answers a plane
-    /// of another size on the frame the window moves, and the paint covers the
-    /// plane it was made for: a frame that places it for the new plane draws it
-    /// over that one, so a drag stretches the map instead of moving it (see
-    /// [`SceneView::place_stale`]).
+    /// A source that lays itself out for the window (a treemap) answers a plane of
+    /// another size on the frame the window moves, and the paint covers the plane
+    /// it was made for (see [`SceneView::place_stale`]).
     plane: (f32, f32),
     /// The target size it painted at.
     size: (u32, u32),
@@ -359,38 +288,30 @@ struct Drawn {
 
 /// What a frame the pass cannot hold answers instead of a paint.
 ///
-/// A frame past the estimate is one vello paints *nothing* of, and it says so
-/// to nobody, so the pass refuses it here. What the refusal shows is the
-/// caller's to state, because only the caller knows what it keeps behind the
-/// list.
+/// A frame past the estimate is one `vello` paints *nothing* of, and it says so to
+/// nobody, so the pass refuses it here. What the refusal shows is the caller's to
+/// state, because only the caller knows what it keeps behind the list.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Fallback {
     /// Nothing: the frame answers no paint, and a caller that holds a raster of
     /// the plane draws that instead, at the window's own scale.
     Nothing,
-    /// The paint the pass already made, placed where this frame's transform
-    /// puts it (see [`SceneView::place_stale`]).
+    /// The paint the pass already made, placed where this frame's transform puts
+    /// it (see [`SceneView::place_stale`]).
     ///
     /// This is the answer for a list with no raster behind it: a document that
-    /// arrived as a list alone, a source whose patch the plane moved away from
-    /// (a treemap mid-drag), or a source that holds no patch yet. The
-    /// alternative is the window background or a whole-plane texture of the
-    /// window before, and a paint that lags in sharpness beats both.
-    /// That paint is the picture of the plane its own frame was made for, so a
-    /// view that takes another picture over drops it before it asks
-    /// ([`SceneView::forget`]): the file before a step has no picture of the
-    /// new plane to offer, and stretching it over one shows a document the
-    /// reader left.
+    /// arrived as a list alone, a source whose patch the plane moved away from (a
+    /// treemap mid-drag), or one that holds no patch yet. A paint that lags in
+    /// sharpness beats the window background, and a view that takes another picture
+    /// over drops it first ([`SceneView::forget`]).
     LastPaint,
 }
 
 /// What one frame asks the pass for: where the list lands, at what size, what a
 /// frame past the budget answers, and where a page step would take the window.
 ///
-/// The four travel together because a pass is asked once per frame and every one
-/// of them is a fact about that frame alone: the placement moves with the zoom,
-/// the size with the window, the fallback with what the caller keeps behind the
-/// list, and the aims with the spreads beside the one the window shows.
+/// The four travel together because every one of them is a fact about that frame
+/// alone.
 #[derive(Clone, Copy)]
 pub struct Request<'a> {
     /// The transform that maps surface units onto the window.
@@ -401,34 +322,28 @@ pub struct Request<'a> {
     pub fallback: Fallback,
     /// The frames a page step would land on, one each way, in the same window.
     ///
-    /// A pass whose worker is idle encodes those bands (see
-    /// [`SceneView::ahead`]), so the frame that lands there paints from an
-    /// encode it already holds: a book hands the spreads above and below the one
-    /// the window shows, and a source with no spread column hands none.
+    /// A pass whose worker is idle encodes those bands (see [`SceneView::ahead`]),
+    /// so the frame that lands there paints from an encode it already holds. A
+    /// source with no spread column hands none.
     pub ahead: [Option<region::Frame>; 2],
     /// The box of its plane a list answers, or `None` for a list of the whole
     /// plane (`Surface::lists_a_box` tells the two apart).
     ///
     /// A book lists the pages a box reaches, so an encode of that list is the
-    /// picture of every window inside the box and of nothing outside it: the ink
-    /// of the band it kept is the ink its own list carried, and a window past
-    /// that box is ink the list never had. The pass therefore paints from a
-    /// held encode only while the box its list answers holds the window too
-    /// (see [`SceneView::holding`]), and it asks for a band only when the list
-    /// on screen answers it (see [`SceneView::ahead`]).
-    /// A list of the whole plane answers no box, and then only the list the
-    /// frame holds may paint it: a map whose own zoom lays it out again answers
-    /// a new one, and the pass must encode that.
+    /// picture of every window inside the box and of nothing outside it: the pass
+    /// paints from a held encode only while the box its list answers holds the
+    /// window too (see [`SceneView::holding`]). A list of the whole plane answers
+    /// no box, and then only the list the frame holds may paint it.
     pub list_box: Option<region::Crop>,
 }
 
 /// What one display pass answers: the texture to composite, the part of it the
 /// picture fills, and where that part lands.
 ///
-/// A painted frame fills its texture and lands on the whole window. A frame
-/// that reused the paint of an earlier one answers that paint, scaled, turned
-/// and moved by the transform between the two windows, so a window drag shows a
-/// picture that sits where the drag put it and only lags in sharpness.
+/// A painted frame fills its texture and lands on the whole window. A frame that
+/// reused the paint of an earlier one answers that paint, scaled, turned and moved
+/// by the transform between the two windows, so a window drag shows a picture that
+/// sits where the drag put it and only lags in sharpness.
 #[derive(Clone, Copy)]
 pub struct Painted<'a> {
     /// The rendered list.
@@ -442,8 +357,8 @@ pub struct Painted<'a> {
 /// One encode a frame needs: the list, the plane, the band and the scale.
 ///
 /// The pass answers one when the encode it holds is not the encode this frame
-/// draws, and a caller that took the [`Encoder`] runs it on a worker and
-/// installs the answer (see [`Ask::prepare`] and [`SceneView::install`]).
+/// draws, and a caller that took the [`Encoder`] runs it on a worker and installs
+/// the answer (see [`Ask::prepare`]).
 #[derive(Clone)]
 pub struct Ask {
     /// The list to encode.
@@ -459,9 +374,8 @@ pub struct Ask {
     list_box: Option<region::Crop>,
     /// Whether the installed encode already answers this frame.
     ///
-    /// A frame the encode holds asks only when the band outgrew it, and then
-    /// the encode is the box this frame shows and not the band the last one
-    /// kept: no encode is written first (see [`Encoder::tighten`]).
+    /// Then the band outgrew it, and no encode is written before
+    /// [`Encoder::tighten`] decides.
     holds: bool,
 }
 
@@ -524,14 +438,11 @@ pub enum Decision {
     Stale,
     /// The pass needs this encode installed before it can paint.
     ///
-    /// [`SceneView::painted`] answers the paint on screen for it, so a frame
-    /// that waits for its encode shows the picture the drag before it showed.
-    /// An encode of the same plane that this frame could still show is painted
-    /// first (`SceneView::paint_held`), so a caller that keeps nothing better
-    /// behind the list watches the picture follow the work instead of standing
-    /// still: a source whose own zoom lays it out again answers a new list on
-    /// every frame of a held key, and a frame that only asked would never see
-    /// one of them painted.
+    /// [`SceneView::painted`] answers the paint on screen for it, so a frame that
+    /// waits for its encode shows the picture the drag before it showed. An encode
+    /// of the same plane that this frame could still show is painted first, so a
+    /// caller that keeps nothing better behind the list watches the picture follow
+    /// the work instead of standing still.
     Needs(Ask),
     /// The frame paints nothing, and the caller shows its fallback.
     Nothing,
@@ -551,14 +462,12 @@ impl Encoder {
 
     /// Encode `list` for one [`Ask`], and answer the scene to install.
     ///
-    /// `holds` is the ask's own answer to whether the encode it already has
-    /// draws this frame: a frame it holds asks only because its band outgrew
-    /// the encode, and then [`Self::tighten`] decides whether that box is worth
-    /// the walk before anything is written.
+    /// `holds` is the ask's own answer to whether the encode it already has draws
+    /// this frame; then [`Self::tighten`] decides whether the box is worth the walk
+    /// before anything is written.
     ///
-    /// `None` answers a box the walk cannot pay for, which is a frame the
-    /// budget refuses: the caller shows what [`SceneView::refusal`] answers for
-    /// it (see [`Fallback`]).
+    /// `None` answers a box the walk cannot pay for, and the caller shows what
+    /// [`SceneView::refusal`] answers for it.
     fn prepare(
         &mut self,
         list: &Arc<[Primitive]>,
@@ -597,8 +506,8 @@ impl Encoder {
 
     /// Encode `list` for `band` and keep it as the base every frame places.
     ///
-    /// A base is the encode of one box, so a frame that outgrew it or shrank
-    /// back into it hands its own box here (see [`Self::draw`]).
+    /// A base is the encode of one box, so a frame that outgrew it or shrank back
+    /// into it hands its own box here.
     fn keep(
         &mut self,
         list: &Arc<[Primitive]>,
@@ -612,13 +521,11 @@ impl Encoder {
             .as_ref()
             .is_some_and(|base| !Arc::ptr_eq(&base.list, list))
         {
-            // Another list is another set of leaves, so the pictures of the
-            // last one cannot be trusted and the addresses they were keyed
-            // on may now mean something else.
-            // The faces stay: a run carries its bytes, so a face of this
-            // tree outlives the list that drew it, and vello caches the
-            // outlines of a face by its bytes. Dropping them would make the
-            // first frame of every relaid map outline every label again.
+            // Another list is another set of leaves, so the pictures of the last
+            // one cannot be trusted and the addresses they were keyed on may now
+            // mean something else. The faces stay: a run carries its bytes, so a
+            // face of this tree outlives the list that drew it, and vello caches
+            // the outlines of a face by its bytes.
             self.images.clear();
         }
         self.base.reset();
@@ -637,10 +544,9 @@ impl Encoder {
     /// The primitives of `list` whose ink reaches `band`, in list order, each
     /// with what it asks `vello` to flatten, and the sum of those asks.
     ///
-    /// The counts of a list are kept, so only the primitives no band has
-    /// reached for are walked (see [`Counts`]). A primitive keeps one count for
-    /// every band, because the count is what the whole path asks for: a band
-    /// that keeps a `vello` path whole pays all of it (see [`Self::encode`]).
+    /// The counts of a list are kept, so only the primitives no band has reached
+    /// for are walked (see [`Counts`]). The count is what the whole path asks for,
+    /// because a band that keeps a `vello` path whole pays all of it.
     fn survey(&mut self, list: &Arc<[Primitive]>, band: kurbo::Rect) -> (Vec<(usize, Work)>, Work) {
         let counts = match &mut self.counts {
             Some(counts) if counts.holds(list) => counts,
@@ -653,27 +559,16 @@ impl Encoder {
     ///
     /// A base the frame outgrew is still the base of every frame that shrank back
     /// into it, and [`Work`] counts a primitive whole however little of it the
-    /// window shows. So the band of a plane the window once held in one frame
-    /// keeps that frame's bill for every zoom that follows, and it covers those
-    /// frames, so no frame ever encodes again. This is the way out: count what the
-    /// box of *this* frame asks `vello` to flatten, and encode for it when the
-    /// renderer can hold it.
+    /// window shows, so the bill of the widest frame the window ever held would
+    /// otherwise refuse every zoom that followed. Counting the box of *this* frame
+    /// instead is the way out.
     ///
-    /// The first count of a primitive walks its path, so it is spent only where
-    /// it can pay: a document's ink scales with the area a band reaches, so a box
-    /// the band shrank `shrunk` times smaller than holds about the base's work
-    /// over `shrunk`. A box whose bound would still run past [`LINE_BUDGET`] is
-    /// refused at once, which keeps a pan while a frame is refused free of the
-    /// walk instead of paying it every frame. The counts that survive are the
-    /// ones a refusal did ask for, and the next box of that band reads them (see
-    /// [`Counts`]).
-    ///
-    /// A count is what a primitive asks for whole, and a primitive the encoder
-    /// clips asks for the corner the box shows instead (see [`Self::encode`]), so
-    /// a box the survey calls too heavy is still worth an encode when a
-    /// primitive over [`PRIMITIVE_BUDGET`] has a clip at all: the clip is what
-    /// takes that count back. A dashed stroke is the case without one, and a
-    /// document of those is refused without the walk.
+    /// The first count of a primitive walks its path, so it is spent only where it
+    /// can pay: a box whose bound would still run past [`LINE_BUDGET`] is refused
+    /// at once. A primitive the encoder clips asks for the corner the box shows
+    /// instead, so a box the survey calls too heavy is still worth an encode when a
+    /// primitive over [`PRIMITIVE_BUDGET`] has a clip; a dashed stroke is the case
+    /// without one.
     fn tighten(&mut self, list: &Arc<[Primitive]>, band: kurbo::Rect, scale: f64) -> bool {
         let Some(base) = self.encoded.as_ref() else {
             return false;
@@ -697,16 +592,13 @@ impl Encoder {
     /// Encode the primitives of `list` whose ink reaches `band`, in surface
     /// units.
     ///
-    /// Nothing here is placed by a window: the frame that draws the band places
-    /// all of it at once (see [`Self::draw`]), so the geometry of a zoom or a pan
-    /// inside the band costs no encode.
-    /// A primitive the band does not reach is dropped, because `vello` would
-    /// pay for it in every frame: it flattens the curves of the whole encode and
-    /// its bump allocators are fixed (see the module docstring).
-    /// A path that alone asks for more than [`PRIMITIVE_BUDGET`] is the other
-    /// half of that rule: it is flattened to the band and clipped to it, so the
-    /// frame that shows a corner of it pays for the corner and not for the path
-    /// (see [`Self::clipped`]).
+    /// Nothing here is placed by a window: the frame that draws the band places all
+    /// of it at once (see [`Self::draw`]), so the geometry of a zoom or a pan inside
+    /// the band costs no encode.
+    /// A primitive the band does not reach is dropped, because `vello` would pay
+    /// for it in every frame, and a path that alone asks for more than
+    /// [`PRIMITIVE_BUDGET`] is flattened to the band and clipped to it (see
+    /// [`Self::clipped`]).
     fn encode(
         &mut self,
         list: &[Primitive],
@@ -743,10 +635,8 @@ impl Encoder {
                     fill_rule,
                     stroke,
                 } => {
-                    // The shape carries its own transform, which is what puts a
-                    // leaf of a document in surface units.
-                    // A ramp is written in surface units and the shape in its
-                    // own, so the brush takes the inverse the shape applied.
+                    // The shape carries its own transform; a ramp is written in
+                    // surface units, so the brush takes the inverse it applied.
                     let paint_at = Some(transform.inverse());
                     if let Some(paint) = fill {
                         self.paint(
@@ -778,11 +668,9 @@ impl Encoder {
                 }
                 Primitive::PopClip | Primitive::PopLayer => self.base.pop_layer(),
                 Primitive::PushLayer { alpha } => {
-                    // vello opens a layer only around a clip shape, and the list
-                    // is encoded without a window, so the layer is bounded by
-                    // the plane: no window shows more of it than that, and the
-                    // `append` of the frame carries the clip into the window with
-                    // the rest of the list.
+                    // vello opens a layer only around a clip shape, and the encode
+                    // has no window, so the plane bounds it: no window shows more
+                    // of it than that.
                     let whole = kurbo::Rect::new(0.0, 0.0, f64::from(plane.0), f64::from(plane.1));
                     self.base.push_layer(
                         Fill::NonZero,
@@ -808,23 +696,17 @@ impl Encoder {
     /// Encode one path as the band's own part of it, and answer what the frame
     /// then asks `vello` to flatten.
     ///
-    /// `tolerance` is in surface units: the deviation a flattened curve may show
-    /// at the scale this encode is made for.
+    /// `tolerance` is in surface units: the deviation a flattened curve may show at
+    /// the scale this encode is made for.
     ///
-    /// The path is flattened to edges and clipped to the band, so the ink the
-    /// window cannot show is never handed to the renderer: `vello` flattens a
-    /// path whole at the frame's scale whatever part of it the window holds (see
-    /// the module docstring), and a page-spanning path is what that costs.
+    /// A fill is clipped as the closed shape it is. A stroke is outlined first and
+    /// the outline clipped as a fill, because the outline is what paints and the
+    /// centre line is not: `vello` expands a stroke on the device, and this CPU
+    /// outline is what makes a clipped stroke possible.
     ///
-    /// A fill is clipped as the closed shape it is. A stroke is outlined first
-    /// and the outline is clipped as a fill, because the outline is what paints
-    /// and the centre line is not: `vello` expands a stroke on the device, and
-    /// this CPU outline is the one thing that makes a clipped stroke possible.
-    ///
-    /// `None` answers a path this pass cannot clip and the caller keeps whole: a
-    /// dashed stroke, whose dashes are laid along the whole of the path and would
-    /// shift when a piece of it is left out, or a placement no box in the path's
-    /// own units bounds.
+    /// `None` answers a path this pass cannot clip: a dashed stroke, whose dashes
+    /// are laid along the whole path and would shift when a piece is left out, or a
+    /// placement no box in the path's own units bounds.
     fn clipped(
         &mut self,
         primitive: &Primitive,
@@ -888,17 +770,14 @@ impl Encoder {
 
     /// Encode one glyph run, or nothing when its bytes name no face.
     ///
-    /// The face is parsed once per run, keyed by its bytes, so a label never
-    /// re-parses a font per frame, and the table outlives the list: a face comes
-    /// from `sans_serif_face`, one `Arc` for the process, so every label of every
-    /// map names the same bytes and vello keeps the outlines it resolved for
-    /// them.
+    /// The face is parsed once per run, keyed by its bytes, and the table outlives
+    /// the list: a face comes from `sans_serif_face`, one `Arc` for the process, so
+    /// every label of every map names the same bytes.
     ///
-    /// A run carries a producer's bytes, and `draw_glyphs` unwraps the same parse
-    /// this check makes, so a face that does not resolve is refused here: a frame
-    /// that drops one run still paints, where a panic there paints nothing ever
-    /// again. The table takes no entry for a refused run, so a list of bad runs
-    /// costs no face parse per frame.
+    /// `draw_glyphs` unwraps the same parse this check makes, so a face that does
+    /// not resolve is refused here: a frame that drops one run still paints, where a
+    /// panic there paints nothing ever again. The table takes no entry for a refused
+    /// run.
     fn glyphs(&mut self, run: &GlyphRun, transform: &Affine, paint: &Paint) {
         if skrifa::FontRef::from_index(run.font.as_ref(), run.face).is_err() {
             tracing::warn!(
@@ -995,9 +874,8 @@ impl SceneView {
     /// `vello` compiles its compute pipelines here, which costs a moment, so a
     /// caller builds this the first time a source answers a list and never for
     /// a picture.
-    /// The pass is `Send` and the device is a shared handle, so a frame loop
-    /// asks a worker for one and the frames before it lands paint their raster
-    /// instead, the way `vv-view`'s frame body does.
+    /// The pass is `Send` and the device is a shared handle, so a frame loop asks a
+    /// worker for one and the frames before it lands paint their raster instead.
     ///
     /// # Errors
     ///
@@ -1031,20 +909,16 @@ impl SceneView {
     /// Install one encode: this frame and the frames after it place `prepared`
     /// when it covers what they show.
     ///
-    /// The pass keeps the encode it painted before beside the new one, because
-    /// a page step lands on a band a worker wrote while the view held still (see
-    /// [`Self::ahead`]), and the frames of the glide that follows place both: the
-    /// band the window is leaving and the one it walks into.
-    /// One encode per band, and [`HELD`] of them: the third band a view holds
-    /// drops the oldest, which is the spread it left two steps ago.
+    /// The pass keeps the encode it painted before beside the new one, because the
+    /// frames of the glide that follows a page step place both: the band the window
+    /// is leaving and the one it walks into.
+    /// One encode per band, and [`HELD`] of them.
     pub fn install(&mut self, prepared: Prepared) {
         let Prepared { scene, base } = prepared;
         self.held.retain(|held| held.base.band != base.band);
         self.held.insert(0, Held { scene, base });
-        // The bands nearest the one just installed are the ones a step can reach
-        // next, so a pass that holds more drops the farthest: a glide needs the
-        // band it is leaving as much as the one it walks into, and the spread it
-        // left two steps ago is the one nobody asks for.
+        // A glide needs the band it is leaving as much as the one it walks into,
+        // so the pass keeps the bands nearest the one just installed.
         let new = self.held[0].base.band.center().y;
         self.held.sort_by(|a, b| {
             (a.base.band.center().y - new)
@@ -1057,18 +931,12 @@ impl SceneView {
     /// Forget the picture on screen, so the next frame paints the list it is
     /// given instead of this one.
     ///
-    /// The paint covers the plane its own frame was made for, and a frame of
-    /// another plane places it over that one (see [`paint_place`]): for a
-    /// source whose plane follows the window that is the map of the window
-    /// before it, and for a view that took another picture over it is the file
-    /// before it, stretched across the plane it stepped to.
-    /// The encode goes with the paint, because [`Self::paints_held`] keeps the
-    /// frame painting while a worker writes the next encode and it reads the
-    /// plane and never the list: two files of one page size measure one plane,
-    /// so a pass that kept its encode would paint the file the reader left,
-    /// sharp and in place, until the new encode landed.
-    /// Only the caller knows that another picture took the window over, so it
-    /// says so here rather than the pass guessing from the planes.
+    /// A frame of another plane places the paint over that one (see
+    /// [`paint_place`]), so a view that took another picture over drops it instead
+    /// of stretching it across the plane it stepped to.
+    /// The encode goes with the paint, because [`Self::paints_held`] reads the plane
+    /// and never the list: two files of one page size measure one plane.
+    /// Only the caller knows that another picture took the window over.
     pub fn forget(&mut self) {
         self.drawn = None;
         self.held.clear();
@@ -1085,30 +953,16 @@ impl SceneView {
 
     /// Draw `list` in window pixels and answer the texture to composite.
     ///
-    /// This is [`Self::frame`] with the encode run in place: a pass whose
-    /// encoder is still its own encodes the frame it is asked for and paints it.
-    /// A pass whose encoder a caller took answers the paint on screen for a
-    /// frame it cannot paint yet, and the caller installs the encode it asked a
-    /// worker for.
+    /// This is [`Self::frame`] with the encode run in place. A pass whose encoder a
+    /// caller took answers the paint on screen for a frame it cannot paint yet, and
+    /// the caller installs the encode it asked a worker for.
     ///
-    /// `frame` maps surface units onto the window, so the same list draws
-    /// sharply at every zoom and under any turn.
+    /// `frame` maps surface units onto the window, so the list encodes once and a
+    /// zoom or a pan costs a copy of it and not an encode (see [`Encoder`]).
     ///
-    /// The list encodes once, in surface units, and each frame places the whole
-    /// of it with one [`Vello::append`], so a zoom and a pan cost a copy and not
-    /// an encode (see [`Encoder`]).
-    ///
-    /// A frame that asks for the paint of the frame before it reuses that paint,
-    /// and a frame whose window moved since the last one reuses it too and
-    /// places it where the new window puts the same surface units (see
-    /// [`Self::place_stale`]). The paint is the one expensive step of this pass
-    /// and none of those frames changes a pixel of it.
-    ///
-    /// A frame whose geometry would run past vello's fixed allocators answers
-    /// what [`Request::fallback`] names: [`Fallback::Nothing`] paints nothing, and the
-    /// caller draws the raster it keeps for that plane instead (see the module
-    /// docstring), while [`Fallback::LastPaint`] hands back the paint on screen,
-    /// placed where this frame puts the same surface units.
+    /// A frame whose geometry would run past vello's fixed allocators answers what
+    /// [`Request::fallback`] names, and an encode that does not land answers
+    /// nothing.
     ///
     /// # Errors
     ///
@@ -1155,29 +1009,12 @@ impl SceneView {
 
     /// One frame of the pass, up to the paint.
     ///
-    /// `frame` maps surface units onto the window, so the same list draws
-    /// sharply at every zoom and under any turn.
-    ///
-    /// The list encodes once, in surface units, and each frame places the whole
-    /// of it with one [`Vello::append`], so a zoom and a pan cost a copy and not
-    /// an encode (see [`Encoder`]).
-    ///
-    /// A frame that asks for the paint of the frame before it reuses that paint,
-    /// and a frame whose window moved since the last one reuses it too and
-    /// places it where the new window puts the same surface units (see
-    /// [`Self::place_stale`]). The paint is the one expensive step of this pass
-    /// and none of those frames changes a pixel of it.
-    ///
-    /// A frame whose geometry would run past vello's fixed allocators answers
-    /// what [`Request::fallback`] names: [`Fallback::Nothing`] paints nothing, and the
-    /// caller draws the raster it keeps for that plane instead (see the module
-    /// docstring), while [`Fallback::LastPaint`] hands back the paint on screen,
-    /// placed where this frame puts the same surface units.
+    /// `frame` maps surface units onto the window, so a zoom and a pan cost a copy
+    /// of the encoded list and not an encode (see [`Self::draw`]).
     ///
     /// # Errors
     ///
-    /// Returns [`SceneError`] when vello refuses the frame, which a missing
-    /// device feature causes.
+    /// Returns [`SceneError`] when vello refuses the frame.
     pub fn frame(
         &mut self,
         device: &wgpu::Device,
@@ -1198,14 +1035,9 @@ impl SceneView {
         let moved = self.asked != Some(size);
         self.asked = Some(size);
         // Another list is another picture: the paint on screen is the one before
-        // it, and a caller that keeps a raster of this plane draws that one for
-        // the frame waiting on the encode — not the drag branch below, not a
-        // refusal, and not [`Self::painted`]'s waiting frame.
-        // A caller with nothing behind the list says so with
-        // [`Fallback::LastPaint`], and then the paint on screen *is* the
-        // picture the window keeps: a treemap answers a list per plane, and the
-        // map of the plane before it, stretched over this one, beats the stale
-        // raster a resize leaves behind.
+        // it, so a caller that keeps a raster of this plane draws that one for the
+        // waiting frame. A caller with nothing behind the list says
+        // [`Fallback::LastPaint`] and keeps the stretched paint instead.
         if fallback == Fallback::Nothing
             && self
                 .drawn
@@ -1216,8 +1048,7 @@ impl SceneView {
         }
         if let Some(drawn) = &self.drawn {
             // The same list under the same transform at the same size is the
-            // picture the target already holds: the draw composites it again
-            // and the pass does nothing.
+            // picture the target already holds.
             if !moved
                 && drawn.size == size
                 && drawn.to_window == to_window
@@ -1227,9 +1058,8 @@ impl SceneView {
             }
             // A window that moved since the last frame is still moving, so this
             // frame places the paint it has and leaves the paint of the settled
-            // size to the frame that finds the size at rest.
-            // A list this pass never painted is painted: a new list is the one
-            // thing a window drag cannot answer from the paint it has.
+            // size to the frame that finds the size at rest. A list this pass never
+            // painted is painted.
             if moved && drawn.size != size && Arc::ptr_eq(&drawn.list, list) {
                 return Ok(Decision::Stale);
             }
@@ -1248,37 +1078,25 @@ impl SceneView {
         // The encode this frame paints from, if the pass holds one: the band the
         // window shows, or a band a worker wrote ahead of a page step.
         let holds = self.holding(list, plane, visible, band, scale);
-        // Every question below is asked of the one encode this frame would
-        // paint: its bill is what the renderer flattens, and its band is what
-        // says whether a fresh encode of this frame's box could be lighter. A
-        // bill read from another band refuses a frame that holds a light encode
-        // of its own, and a band read from another encode keeps asking for one.
+        // Every question below is asked of the one encode this frame would paint:
+        // its bill is what the renderer flattens and its band is what bounds it.
         let heavy = holds
             .and_then(|index| self.held.get(index))
             .is_some_and(|held| held.base.work.too_heavy(scale));
         let outgrew = holds.is_none_or(|index| self.held[index].base.band != band);
         if holds.is_none() || (heavy && outgrew) {
             // An encode of a list that does not answer this window would paint a
-            // picture with holes in it: the list behind the frame carries a box
-            // of its plane, and the band this window shows reaches past it until
-            // the view's own list catches up (see [`Request::list_box`]). The
-            // frame answers its fallback instead of asking for that picture.
+            // picture with holes in it: a book's list carries a box of its plane,
+            // and the band this window shows may reach past it (see
+            // [`Request::list_box`]).
             if !list_holds(list_box, band) {
                 return Ok(Decision::Nothing);
             }
-            // A frame that cannot encode here paints the encode it has, when
-            // that encode is a picture of this plane at this band and this
-            // scale and nothing better waits behind it: a new list of the same
-            // plane is another *picture* of it and not another plane, and a
-            // source whose own zoom lays it out again answers one on every frame
-            // of a held key.
-            //
-            // Without this, such a source paints nothing until the key is
-            // released. Every frame asks for the encode it needs, every frame's
-            // list has moved on by the time that encode lands, and the only
-            // paint this pass could place was the one from before the hold — so
-            // the map stood still while the key was down. The encode at hand is
-            // a level behind, and the map moves.
+            // A frame that cannot encode here paints the encode it has: a source
+            // whose own zoom lays it out again answers a new list on every frame of
+            // a held key, and without this it would paint nothing until the key was
+            // released, because every encode it asked for arrives after its list
+            // moved on.
             if !heavy && let Some(index) = self.paints_held(fallback, plane, visible, scale) {
                 self.paint(device, queue, to_window, size, index)?;
             }
@@ -1304,13 +1122,11 @@ impl SceneView {
     /// fits in.
     ///
     /// A band a worker wrote ahead of a page step answers a frame that landed on
-    /// that spread (see [`Self::ahead`]), which is what keeps every frame of a
-    /// step on a display list instead of the coarse plane behind it.
-    /// A book lists a box of its plane, so the list of one box is not the list
-    /// of the next and the band is what states the picture: an encode is that
-    /// box's ink, and a window inside the band is inside the ink it kept. Every
-    /// other source lists its whole plane, so only the list the frame holds may
-    /// paint it.
+    /// that spread (see [`Self::ahead`]), which keeps every frame of a step on a
+    /// display list instead of the coarse plane behind it.
+    /// A book lists a box of its plane, so an encode is that box's ink and a window
+    /// inside the band is inside it. Every other source lists its whole plane, so
+    /// only the list the frame holds may paint it.
     fn holding(
         &self,
         list: &Arc<[Primitive]>,
@@ -1347,13 +1163,11 @@ impl SceneView {
     /// The ask a frame at `frame` needs, or `None` when the pass already holds
     /// an encode that covers it.
     ///
-    /// The caller states where a page step would land (see [`Request::ahead`]),
-    /// and a worker encodes that band while the view holds still: the frame that
-    /// lands there then paints from an encode the pass has, so the spread of a
-    /// page step is sharp in the frame of the press instead of waiting on a
-    /// walk.
-    /// The flattening of a band a step lands on is the one it is encoded at, so
-    /// the ask carries the scale of that frame and never this one's.
+    /// The caller states where a page step would land (see [`Request::ahead`]), and
+    /// a worker encodes that band while the view holds still, so the spread of a
+    /// step is sharp in the frame of the press.
+    /// That band is flattened at its own frame's scale, so the ask carries that
+    /// scale and never this one's.
     #[must_use]
     pub fn ahead(
         &self,
@@ -1388,8 +1202,7 @@ impl SceneView {
     /// record it as the paint on screen.
     ///
     /// The paint is a frame's own encode, or the one it asked past when a worker
-    /// still writes that frame's band (see [`Decision::Needs`]): the target holds
-    /// the picture of whichever encode it placed.
+    /// still writes that frame's band (see [`Decision::Needs`]).
     fn paint(
         &mut self,
         device: &wgpu::Device,
@@ -1405,12 +1218,9 @@ impl SceneView {
         else {
             return Ok(());
         };
-        // The target already holds a paint of this list under this very
-        // transform at this size, which every frame that waits on the worker
-        // with no answer back finds: the frame composites it again and paints
-        // nothing, so a hold costs one render per encode that lands and not one
-        // per frame. Two encodes of one list cover the same window with the same
-        // geometry, so either one draws the picture already on the wall.
+        // Every frame that waits on the worker with no answer back finds the same
+        // paint under the same transform here: it composites it again and paints
+        // nothing, so a hold costs one render per encode that lands.
         let holds_this = self.drawn.as_ref().is_some_and(|drawn| {
             Arc::ptr_eq(&drawn.list, &list) && drawn.to_window == to_window && drawn.size == size
         });
@@ -1426,9 +1236,8 @@ impl SceneView {
             &self.framed,
             &self.view,
             &RenderParams {
-                // Transparent, so the letterbox bars and the window background
-                // stay the window's own color and the scene only paints where a
-                // primitive is.
+                // Transparent, so the letterbox bars stay the window's own color
+                // and the scene paints only where a primitive is.
                 base_color: VelloColor::TRANSPARENT,
                 width: self.size.0,
                 height: self.size.1,
@@ -1449,15 +1258,13 @@ impl SceneView {
     /// sharp at this scale.
     ///
     /// The list's handle is not part of it, and that is the point: a source that
-    /// answers a new list of the same plane — a treemap laying itself out again
-    /// for a level of its own zoom — still wants the frame on the wall while the
-    /// encode of the newest one is written.
+    /// answers a new list of the same plane (a treemap laying itself out again for a
+    /// level of its own zoom) still wants the frame on the wall while the encode of
+    /// the newest one is written.
     ///
-    /// It answers only a caller that keeps nothing better behind the list. A
-    /// caller with a raster of this plane at the window's own scale says
-    /// [`Fallback::Nothing`], and then the pass stays off the window: its own
-    /// picture is sharper than a lagging encode, and for a book the encode on
-    /// hand is the spread before this one.
+    /// It answers only a caller that keeps nothing better behind the list: a caller
+    /// with a raster of this plane says [`Fallback::Nothing`], because its own
+    /// picture is sharper than a lagging encode.
     fn paints_held(
         &self,
         fallback: Fallback,
@@ -1480,15 +1287,12 @@ impl SceneView {
     ///
     /// A caller that holds a raster of this plane asks for nothing: its patch is
     /// sharp, and a stretched paint under it would only delay it
-    /// ([`Fallback::Nothing`] answers [`Decision::Nothing`]). A list with
-    /// nothing behind it has no such raster, so the frame that would show the
-    /// window background shows the last encode instead, placed by the transform
-    /// between the two windows ([`Decision::Stale`]). That paint is stale in
-    /// sharpness only, which is the trade this pass takes over a window that
-    /// goes blank.
+    /// ([`Fallback::Nothing`] answers [`Decision::Nothing`]). A list with nothing
+    /// behind it shows the last encode instead, which is stale in sharpness only
+    /// ([`Decision::Stale`]).
     ///
     /// A caller that encodes on a worker asks this for the frame an
-    /// [`Ask::prepare`] declined (see [`Decision::Needs`]).
+    /// [`Ask::prepare`] declined.
     pub fn refusal(&mut self, list: &Arc<[Primitive]>, fallback: Fallback) -> Decision {
         let kept = matches!(
             (fallback, &self.drawn),
@@ -1504,13 +1308,11 @@ impl SceneView {
 
     /// What `decision` composites, or `None` when the frame paints nothing.
     ///
-    /// A frame waiting for its encode shows the paint on screen placed where
-    /// this frame puts the same surface units, which is the picture the drag
-    /// before it already showed: it lags in sharpness and lands nowhere else.
-    /// A paint that lands off the window is no picture at all — a page step that
-    /// lands at once moves it a whole window up — so that frame answers `None`
-    /// and the caller shows the raster it keeps behind the list instead of the
-    /// window background.
+    /// A frame waiting for its encode shows the paint on screen placed where this
+    /// frame puts the same surface units, so it lags in sharpness and lands nowhere
+    /// else.
+    /// A paint that lands off the window is no picture at all, since a page step
+    /// that lands at once moves it a whole window up, so that frame answers `None`.
     #[must_use]
     pub fn painted(&self, decision: &Decision, frame: &region::Frame) -> Option<Painted<'_>> {
         match decision {
@@ -1538,14 +1340,10 @@ impl SceneView {
     ///
     /// The paint of `drawn` covers the window of the frame it painted, so the
     /// picture lands where the mapping `to_window ∘ drawn.to_window⁻¹` puts it: a
-    /// window drag changes the fit scale and a frame pushed past the budget may
-    /// have zoomed as well, so that mapping is a scale, a turn and a move, and
-    /// the texture fills the quad it names.
-    ///
+    /// drag changes the fit scale, and a frame pushed past the budget may have
+    /// zoomed as well.
     /// A plane that moved under the paint is one stretch inside that chain (see
-    /// [`paint_place`]): the map of the window before it, stretched over the
-    /// whole of this one, which is the picture a drag of a window should show
-    /// until the new list lands.
+    /// [`paint_place`]).
     fn place_stale(&self, drawn: &Drawn, frame: &region::Frame) -> Painted<'_> {
         let (src, quad) = paint_place(drawn, frame);
         Painted {
@@ -1602,9 +1400,9 @@ fn target_of(
 
 /// The transform that maps surface units onto window pixels.
 ///
-/// This is the draw transform of [`region::Frame`]: the plane scales on each
-/// axis, turns clockwise by the frame's angle about its own center, and that
-/// center sits at the window middle plus the pan.
+/// This is the draw transform of [`region::Frame`]: the plane scales per axis,
+/// turns by the frame's angle about its own center, and that center sits at the
+/// window middle plus the pan.
 #[must_use]
 pub fn to_window(frame: &region::Frame) -> Affine {
     let (w, h) = (f64::from(frame.img.width), f64::from(frame.img.height));
@@ -1621,28 +1419,26 @@ pub fn to_window(frame: &region::Frame) -> Affine {
 
 /// How much of the window each side adds to the encoded band.
 ///
-/// A pan or a nudge that stays inside the padding costs no encode, and a zoom
-/// that shrinks the window keeps drawing the band it already has.
-/// The margin is a fraction of the window, so a deep zoom pads a small box and
-/// a fit view pads a large one: the band tracks what a gesture is likely to
-/// show next, and never grows past the work of one and a half windows per side.
+/// A pan or a nudge that stays inside the padding costs no encode, and a zoom that
+/// shrinks the window keeps drawing the band it already has.
+/// The margin is a fraction of the window, so a deep zoom pads a small box and a fit
+/// view pads a large one.
 const BAND_MARGIN: f64 = 0.5;
 
 /// How much of the window each side adds to a band encoded ahead of a page step.
 ///
-/// Two bands of a page step have to cover every frame of the glide between them,
-/// so they overlap by more than one window: the step is one window, and a band
-/// padded by one window on each side still holds the frame that lands on the
-/// spread beside it even when the fit puts the two a hair apart.
-/// It is a worked band and not the band a frame asks for, so the extra is only
-/// paid while the view holds still, once per spread beside the window.
+/// Two bands of a page step have to cover every frame of the glide between them, so
+/// they overlap by more than one window: the step is one window, and a band padded
+/// by one window on each side still holds the frame that lands on the spread beside
+/// it. It is a worked band and not the band a frame asks for, so the extra is only
+/// paid while the view holds still.
 const AHEAD_MARGIN: f64 = 1.0;
 
 /// The surface box the window `to_window` names.
 ///
 /// The window's four corners mapped back through the frame, so a turn and a pan
-/// both land in the box as they read: a turned window covers the box its
-/// corners span, which is what a primitive must meet to be visible.
+/// both land in the box as they read: a turned window covers the box its corners
+/// span, which is what a primitive must meet to be visible.
 /// A frame with no drawable plane answers a box that is not finite, and
 /// [`band_of`] then keeps everything.
 #[must_use]
@@ -1663,10 +1459,8 @@ fn window_hull(to_window: Affine, size: (u32, u32)) -> kurbo::Rect {
 ///
 /// This is the box [`SceneView`] culls its encode to, and the box a source that
 /// lists one part of its plane is asked for (see
-/// [`vv_source::surface::Surface::display_box`]): one policy for both, so a
-/// source never builds a list of ink the frame cannot show.
-///
-/// The frame names its own window, so the caller needs nothing beside it.
+/// [`vv_source::surface::Surface::display_box`]): one policy for both, so a source
+/// never builds a list of ink the frame cannot show.
 #[must_use]
 pub fn band_for(frame: &region::Frame) -> Option<region::Crop> {
     box_of(frame, BAND_MARGIN)
@@ -1676,10 +1470,9 @@ pub fn band_for(frame: &region::Frame) -> Option<region::Crop> {
 /// whose window maps onto no box.
 ///
 /// This is [`band_for`] widened by [`AHEAD_MARGIN`], and it is the box a source
-/// that lists one part of its plane is asked for beside the box the window
-/// shows: the list has to hold the ink of the spreads a step can reach, or the
-/// encode of that band would paint the half of them its own list happened to
-/// keep.
+/// that lists one part of its plane is asked for beside the box the window shows:
+/// the list has to hold the ink of the spreads a step can reach, or the encode of
+/// that band would paint the half of them its own list happened to keep.
 #[must_use]
 pub fn ahead_band(frame: &region::Frame) -> Option<region::Crop> {
     box_of(frame, AHEAD_MARGIN)
@@ -1714,9 +1507,9 @@ fn box_of(frame: &region::Frame, margin: f64) -> Option<region::Crop> {
 /// `margin` times its size on each side ([`BAND_MARGIN`] for a frame's own band
 /// and [`AHEAD_MARGIN`] for one encoded ahead of a page step).
 ///
-/// A box that is not finite (a frame whose scale is zero or NaN) answers a band
-/// that holds everything, because the frame is already unusable and dropping
-/// primitives would only add a second failure to it.
+/// A box that is not finite (a frame whose scale is zero or NaN) answers a band that
+/// holds everything, because dropping primitives would only add a second failure to
+/// an unusable frame.
 #[must_use]
 fn band_of(visible: kurbo::Rect, margin: f64) -> kurbo::Rect {
     let finite = visible.x0.is_finite()
@@ -1739,12 +1532,10 @@ fn band_of(visible: kurbo::Rect, margin: f64) -> kurbo::Rect {
 ///
 /// A box of `None` is a list of the whole plane, which holds every box.
 /// A book answers one list per box (see `Surface::lists_a_box`), and that list
-/// carries the pages its box reaches and nothing else: an encode of it holds the
-/// ink inside that box, however wide a band the encode was asked for. A window
-/// past the box is ink the list never had, and a picture painted from it would
-/// be missing whatever lies there.
-/// A box that is not finite answers `true`, the way [`band_of`] keeps everything
-/// for a frame that maps onto no box: the frame is unusable either way.
+/// carries the pages its box reaches and nothing else, so a window past the box is
+/// ink the list never had.
+/// A box that is not finite answers `true`, the way [`band_of`] keeps everything for
+/// a frame that maps onto no box.
 #[must_use]
 fn list_holds(list_box: Option<region::Crop>, visible: kurbo::Rect) -> bool {
     let Some(list_box) = list_box else {
@@ -1765,12 +1556,11 @@ fn list_holds(list_box: Option<region::Crop>, visible: kurbo::Rect) -> bool {
 
 /// Whether a primitive of `bounds` must enter the encode for `band`.
 ///
-/// `bounds` is [`bounds_of`]'s answer, kept beside the count in [`Counts`]
-/// because measuring it walks every element of the path.
-/// A clip, a layer and a marker carry no ink of their own and the stack must
-/// keep the order the producer wrote, so they always stay: dropping a
-/// `PushClip` would leave its `PopClip` to close a clip it never opened and
-/// move every primitive after it into another stack.
+/// `bounds` is [`bounds_of`]'s answer, kept beside the count in [`Counts`] because
+/// measuring it walks every element of the path.
+/// A clip, a layer and a marker carry no ink of their own and the stack must keep
+/// the order the producer wrote, so they always stay: dropping a `PushClip` would
+/// leave its `PopClip` to close a clip it never opened.
 #[must_use]
 fn reaches(bounds: Option<kurbo::Rect>, band: kurbo::Rect) -> bool {
     match bounds {
@@ -1786,10 +1576,10 @@ fn reaches(bounds: Option<kurbo::Rect>, band: kurbo::Rect) -> bool {
 /// The box a primitive paints inside, in surface units, or `None` when the pass
 /// must keep it.
 ///
-/// The box is conservative on purpose: a glyph's own outline is not in the run,
-/// so a run's box is the hull of its origins padded by two ems and a stroked
-/// path's box reaches half its width past the centre line. A box that is too
-/// large only costs the encode of a primitive the frame does not show.
+/// The box is conservative on purpose: a glyph's own outline is not in the run, so
+/// a run's box is the hull of its origins padded by two ems and a stroked path's box
+/// reaches half its width past the centre line. A box that is too large only costs
+/// the encode of a primitive the frame does not show.
 #[must_use]
 fn bounds_of(primitive: &Primitive) -> Option<kurbo::Rect> {
     match primitive {
@@ -1849,8 +1639,8 @@ fn longest_axis(transform: &Affine) -> f64 {
 /// Whether [`SceneView::clipped`] has an answer for `primitive`.
 ///
 /// A fill always does, and so does a stroke whose outline is laid along the path
-/// alone. A dashed stroke is the one shape the clip cannot state, and a
-/// placement that maps no length at all has no box to flatten to.
+/// alone. A dashed stroke is the one shape the clip cannot state, and a placement
+/// that maps no length at all has no box to flatten to.
 #[must_use]
 fn clippable(primitive: &Primitive) -> bool {
     let Primitive::Path {
@@ -1870,47 +1660,37 @@ fn clippable(primitive: &Primitive) -> bool {
 /// The most flattened lines one frame may ask `vello` for.
 ///
 /// `vello_encoding::BufferSizes::new` fixes that buffer at `1 << 21` entries
-/// ("hand picked to accommodate the vello test scenes as well as paris-30k"),
-/// and a frame that runs past it is abandoned without an error, so this pass
-/// refuses one that would (see the module docstring).
-/// [`Work`] over-reports what the flattener writes, by a factor that grows with
-/// the zoom: a range of curve shapes measured against `BumpAllocators::lines`
-/// answers 1.16 at an eighth of the fit scale, 2.2 at one to one and 4.5 at a
-/// deep zoom, because Wang's formula bounds a curve that `vello` approximates by
-/// an Euler spiral and then caps at a hundred lines a piece. So the smallest
-/// over-count leaves an estimate of three quarters of the real buffer still
-/// under what the renderer holds, and the buffer itself too near it: this budget
-/// keeps a third of the buffer clear in the worst measured case (see
-/// [`Self::lines_at`] and `docs/measurements/display-budget.md`).
+/// ("hand picked to accommodate the vello test scenes as well as paris-30k"), and a
+/// frame that runs past it is abandoned without an error.
+/// [`Work`] over-reports what the flattener writes, by 1.16 at an eighth of the fit
+/// scale, 2.2 at one to one and 4.5 at a deep zoom, so this budget keeps a third
+/// of the buffer clear in the worst case (see `docs/measurements/display-budget.md`).
 const LINE_BUDGET: f64 = ((1u32 << 21) * 3 / 4) as f64;
 
 /// The most lines one primitive may ask `vello` to flatten before the encoder
 /// clips it to the band.
 ///
 /// A path is a document's own geometry, so nothing bounds what a producer wrote:
-/// one page-spanning path of twenty thousand curves asks for more than a whole
-/// band. A primitive past [`LINE_BUDGET`] alone is one no band holding it can
-/// paint, so clipping it is the only way that frame paints at all, while a
-/// primitive under the budget is handed over whole: the clip walks and flattens
-/// the path on the frame thread, which is 20 to 45 ms on the fixtures this tree
-/// tests, and a band that fits must not pay for one.
+/// one page-spanning path of twenty thousand curves asks for more than a whole band,
+/// and clipping it is the only way that frame paints at all. A primitive under the
+/// budget is handed over whole, because the clip walks and flattens the path on the
+/// frame thread, which is 20 to 45 ms on the fixtures this tree tests.
 const PRIMITIVE_BUDGET: f64 = LINE_BUDGET;
 
 /// The deviation, in device pixels, a clipped curve may show at the scale its
 /// band was encoded for.
 ///
-/// A clipped primitive becomes edges, so this is the one place where a curve
-/// stops being flattened by `vello` at the frame's own zoom and becomes a
-/// polyline. A quarter pixel is under what area sampling resolves, and
-/// [`LADDER`] bounds how far a later zoom may stretch it.
+/// A clipped primitive becomes edges, so this is the one place where a curve stops
+/// being flattened by `vello` at the frame's own zoom and becomes a polyline. A
+/// quarter pixel is under what area sampling resolves.
 const CLIP_PX: f64 = 0.25;
 
 /// The factor a frame's scale may grow past the one its band was flattened for
 /// before the band is encoded again.
 ///
-/// [`CLIP_PX`] is the deviation at the encode's scale, so the top of the ladder
-/// shows half a pixel and a deeper frame is refused by nothing: it re-encodes,
-/// and only the curves that reach the new band are walked again.
+/// [`CLIP_PX`] is the deviation at the encode's scale, so the top of the ladder shows
+/// half a pixel and a deeper frame re-encodes, walking only the curves that reach the
+/// new band.
 const LADDER: f64 = 2.0;
 
 /// The reciprocal square root of the tolerance `vello` flattens to.
@@ -1925,33 +1705,28 @@ const CUBIC_DEGREE: f64 = 0.866_025_403_78;
 
 /// The floor this pass puts under one curve, in lines.
 ///
-/// `vello_encoding` floors its own count at five, and the sweep recorded in
-/// `docs/measurements/display-budget.md`
-/// found that short: a wave of eight units at a quarter of the fit scale
-/// flattens to six lines a curve, so an estimate floored at five answered 0.84
-/// of the lines the renderer wrote, and a budget must never answer less. Eight
-/// is flat over the sweep's small scales, where the flattener's count stops
-/// falling because a curve is a few Euler-spiral pieces and each piece draws at
+/// `vello_encoding` floors its own count at five, and the sweep in
+/// `docs/measurements/display-budget.md` found that short: a wave of eight units at a
+/// quarter of the fit scale flattens to six lines a curve, and an estimate floored at
+/// five answered 0.84 of the lines the renderer wrote. Eight is flat over the sweep's
+/// small scales, where a curve is a few Euler-spiral pieces and each piece draws at
 /// least one line.
 const LINES_PER_CURVE: f64 = 8.0;
 
 /// How many curves a glyph's outline stands for, when the face cannot say.
 ///
-/// The pass reads the curve count of a glyph from its own outline (see
-/// [`Faces`]), so this is only the answer for a glyph the face does not carry:
-/// `vello` draws `.notdef` there, and a count that must never under-report
-/// charges one em-sized glyph several times over.
+/// The pass reads the curve count of a glyph from its own outline (see [`Faces`]),
+/// so this is only the answer for a glyph the face does not carry: `vello` draws
+/// `.notdef` there, and a count that must never under-report charges one em-sized
+/// glyph several times over.
 const CURVES_PER_GLYPH: f64 = 40.0;
 
 /// The outlines of every glyph a list's runs name, read from the face itself.
 ///
 /// A run carries glyph ids and its face's bytes and never geometry, so the pass
 /// cannot measure its ink without resolving the outlines `vello` will resolve.
-/// It resolves one outline per glyph id and keeps what it found, so a map of
-/// fifteen hundred labels walks the few dozen letters it names once, and a
-/// document's page of text walks the glyphs of that page alone.
-/// The face is re-read out of the run's bytes for each glyph id it has not
-/// answered for yet, which is a table read rather than a parse of the font.
+/// It resolves one outline per glyph id and keeps what it found, so a map of fifteen
+/// hundred labels walks the few dozen letters it names once.
 #[derive(Default)]
 struct Faces {
     /// One entry per face a run has named, keyed by the address of its bytes and
@@ -1961,8 +1736,8 @@ struct Faces {
 
 /// What the outline of each glyph one face has been asked for is made of.
 struct Face {
-    /// The bytes the outlines were read from, kept so the address they are keyed
-    /// on cannot be handed to another face while the entry lives.
+    /// The bytes the outlines were read from, kept so the address they are keyed on
+    /// cannot be handed to another face while the entry lives.
     bytes: Arc<[u8]>,
     /// The face index the run named.
     index: u32,
@@ -1972,9 +1747,9 @@ struct Face {
 
 /// What flattening one glyph outline costs.
 ///
-/// The two halves are counted apart because they behave apart: a straight
-/// segment is one line at any zoom, and a curve is the lines Wang's formula
-/// gives it at the frame's scale.
+/// The two halves are counted apart because they behave apart: a straight segment is
+/// one line at any zoom, and a curve is the lines Wang's formula gives it at the
+/// frame's scale.
 #[derive(Clone, Copy, Debug, Default)]
 struct Outline {
     /// The quadratics and cubics the outline draws.
@@ -1986,9 +1761,9 @@ struct Outline {
 impl Faces {
     /// What the outline of glyph `id` in the face of `run` asks a flattener for.
     ///
-    /// A bound rather than nothing when the face does not resolve or carries no
-    /// such glyph, because a count that over-reports is a frame kept back and a
-    /// count that under-reports is a frame `vello` paints nothing of.
+    /// A bound rather than nothing when the face does not resolve or carries no such
+    /// glyph, because a count that over-reports is a frame kept back and a count that
+    /// under-reports is a frame `vello` paints nothing of.
     fn outline(&mut self, run: &GlyphRun, id: u32) -> Outline {
         let entry = self
             .faces
@@ -2032,9 +1807,9 @@ fn read_outline(bytes: &[u8], index: u32, id: u32) -> Option<Outline> {
 
 /// Counts what one glyph outline is made of.
 ///
-/// The coordinates do not matter here: a curve flattens by the length it spans,
-/// which the run's own size states (see [`count`]), and a straight segment
-/// flattens to one line whatever it spans.
+/// The coordinates do not matter here: a curve flattens by the length it spans, which
+/// the run's own size states (see [`count`]), and a straight segment flattens to one
+/// line whatever it spans.
 #[derive(Default)]
 struct CurvePen {
     /// What the outline asked for so far.
@@ -2064,12 +1839,9 @@ impl skrifa::outline::OutlinePen for CurvePen {
 /// What one band asks `vello` to flatten.
 ///
 /// `vello` flattens in device units, and the lines a curve becomes grow with the
-/// square root of the scale it lands at — Wang's formula, which `vello_encoding`
-/// itself sizes its buffers with, and which bounds a curve the renderer
-/// approximates by an Euler spiral and then caps at a hundred lines a piece, so
-/// it answers more than the flattener writes (see [`LINE_BUDGET`]). So the
-/// counts are kept in surface units and the frame applies its own square root,
-/// and a zoom or a pan costs no walk of the paths.
+/// square root of the scale it lands at (Wang's formula), so the counts are kept in
+/// surface units and the frame applies its own square root: a zoom or a pan costs no
+/// walk of the paths.
 #[derive(Clone, Copy, Debug, Default)]
 struct Work {
     /// The segments that flatten to one line each, at any scale.
@@ -2100,8 +1872,8 @@ impl Work {
     /// Add `curves` glyph curves, each spanning at most `span` units at one to
     /// one.
     ///
-    /// A run whose em cannot be stated still occupies the flatten pass, so it
-    /// falls to one line a curve rather than to a count of nothing.
+    /// A run whose em cannot be stated still occupies the flatten pass, so it falls to
+    /// one line a curve rather than to a count of nothing.
     fn glyphs(&mut self, curves: f64, span: f64) {
         let bound = curves * span;
         if bound.is_finite() {
@@ -2134,12 +1906,10 @@ impl std::ops::AddAssign for Work {
 
 /// What the pass has measured of one primitive.
 ///
-/// The box and the count are pure functions of the primitive and its own
-/// transform, so they never change while the list lives. They are kept rather
-/// than measured again because measuring them walks every element of the path,
-/// and a book's page is one merged glyph-outline path of a hundred thousand
-/// curves: a spread step changes the band three times on its way, and a frame
-/// the band refuses probes a box of its own (see [`SceneView::tighten`]).
+/// The box and the count are pure functions of the primitive and its own transform,
+/// so they never change while the list lives. They are kept rather than measured
+/// again because measuring them walks every element of the path, and a book's page is
+/// one merged glyph-outline path of a hundred thousand curves.
 #[derive(Clone, Copy, Default)]
 struct Counted {
     /// The box the primitive's ink reaches ([`bounds_of`]), once a band has
@@ -2148,9 +1918,9 @@ struct Counted {
     /// What it asks `vello` to flatten ([`count`]), or `None` until a band keeps
     /// it.
     ///
-    /// A list measures every box on its first band, so the band can tell what
-    /// it reaches, but it counts only the ink it keeps: a frame that shows one
-    /// page of a book pays for that page and never for the whole document.
+    /// A list measures every box on its first band, but counts only the ink it keeps:
+    /// a frame that shows one page of a book pays for that page and never for the
+    /// whole document.
     work: Option<Work>,
 }
 
@@ -2167,9 +1937,8 @@ enum Reach {
 
 /// The counts of one list, one per primitive.
 ///
-/// The list is the key, the rule [`Base`] and the image table follow: another
-/// list is another set of paths, and the counts of one say nothing about
-/// another.
+/// The list is the key, the rule [`Base`] and the image table follow: another list is
+/// another set of paths, and the counts of one say nothing about another.
 struct Counts {
     /// The list every entry was counted from.
     list: Arc<[Primitive]>,
@@ -2248,10 +2017,10 @@ impl Counts {
 
 /// Add what `vello` flattens for `primitive` to `work`.
 ///
-/// The counts land in surface units — a primitive's own transform is applied
-/// here — so a frame scales them without a second walk of the paths.
-/// `faces` answers the curve count of a glyph run, and holds what it resolved so
-/// one band of a list never reads an outline twice.
+/// The counts land in surface units — a primitive's own transform is applied here —
+/// so a frame scales them without a second walk of the paths.
+/// `faces` answers the curve count of a glyph run, and holds what it resolved so one
+/// band of a list never reads an outline twice.
 fn count(work: &mut Work, primitive: &Primitive, faces: &mut Faces) {
     match primitive {
         // A rect carries no transform, so its four sides are surface units
@@ -2274,10 +2043,9 @@ fn count(work: &mut Work, primitive: &Primitive, faces: &mut Faces) {
         }
         Primitive::Glyphs { run, transform, .. } => {
             // A run carries no outline, so its ink is the outlines of the face it
-            // names, read once per glyph id (see [`Faces`]). `vello` flattens a
-            // curve of them at the em the run lands at, which grows with the zoom
-            // and with the run's own size the way a path's does, and draws a
-            // straight segment of them as the one line it is.
+            // names, read once per glyph id (see [`Faces`]). `vello` flattens a curve
+            // of them at the em the run lands at, which grows with the zoom the way a
+            // path's does.
             let em = f64::from(run.size) * longest_axis(transform);
             let mut curves = 0.0;
             for glyph in run.glyphs.iter() {
@@ -2297,10 +2065,9 @@ fn count(work: &mut Work, primitive: &Primitive, faces: &mut Faces) {
 
 /// Add the segments of `path`, placed by `transform`, to `work`.
 ///
-/// `width` is the stroke the path is outlined by, in the path's own units, and
-/// zero for a fill: a stroke is two offset curves of its centre line, and every
-/// vertex adds a join or a cap of its own width, which flattens like a curve
-/// spanning that width.
+/// `width` is the stroke the path is outlined by, in the path's own units, and zero
+/// for a fill: a stroke is two offset curves of its centre line, and every vertex adds
+/// a join or a cap of its own width, which flattens like a curve spanning that width.
 fn count_path(work: &mut Work, path: &kurbo::BezPath, transform: Option<&Affine>, width: f64) {
     let at = transform.copied();
     let place = |point: kurbo::Point| match at {
@@ -2363,16 +2130,13 @@ fn count_path(work: &mut Work, path: &kurbo::BezPath, transform: Option<&Affine>
 /// between its own ends, and every curve that reaches the box is flattened to
 /// `tolerance`.
 ///
-/// `local` is the band in the path's own units, and `tolerance` is in those
-/// units too, so one walk of the path answers edges a single clip can use at any
-/// placement.
+/// `local` is the band in the path's own units, and `tolerance` is in those units
+/// too, so one walk of the path answers edges a single clip can use at any placement.
 ///
-/// The substitution is exact rather than an approximation: a curve lies inside
-/// the hull of its control points, so a hull the box misses cannot bulge into it,
-/// and a chord between those ends lies in the same hull. Neither the curve nor its
-/// chord reaches the band, so the clip drops both, and the framed part of the
-/// path is the same either way. Only the curves that do reach the band are
-/// walked, which is what keeps a deep zoom cheap.
+/// The substitution is exact rather than an approximation: a curve lies inside the
+/// hull of its control points, so a hull the box misses cannot bulge into it, and a
+/// chord between those ends lies in the same hull. Only the curves that do reach the
+/// band are walked, which is what keeps a deep zoom cheap.
 fn edges(path: &kurbo::BezPath, local: kurbo::Rect, tolerance: f64) -> kurbo::BezPath {
     let mut out = kurbo::BezPath::new();
     let mut start = kurbo::Point::ZERO;
@@ -2446,8 +2210,8 @@ fn flatten_into(elements: &[PathEl], tolerance: f64, out: &mut kurbo::BezPath) {
 
 /// `path` placed in surface units.
 ///
-/// The copy is what `apply_affine` needs and what the clip keeps: the edges of a
-/// path are walked once per encode and dropped once the encode is made.
+/// The copy is what `apply_affine` needs: the edges of a path are walked once per
+/// encode and dropped once the encode is made.
 fn placed(path: &kurbo::BezPath, transform: Affine) -> kurbo::BezPath {
     let mut out = path.clone();
     out.apply_affine(transform);
@@ -2457,9 +2221,9 @@ fn placed(path: &kurbo::BezPath, transform: Affine) -> kurbo::BezPath {
 /// The band in the units of a path placed by `transform`, reached by `reach`,
 /// or `None` for a placement no box bounds.
 ///
-/// A box of the band's inverse image is a superset of it, so a curve this box
-/// misses misses the band too, and one it keeps is only walked and clipped: the
-/// answer is conservative in cost and exact in geometry.
+/// A box of the band's inverse image is a superset of it, so a curve this box misses
+/// misses the band too, and one it keeps is only walked and clipped: the answer is
+/// conservative in cost and exact in geometry.
 fn local_box(band: kurbo::Rect, transform: &Affine, reach: f64) -> Option<kurbo::Rect> {
     let inverse = transform.inverse();
     if inverse
@@ -2475,11 +2239,11 @@ fn local_box(band: kurbo::Rect, transform: &Affine, reach: f64) -> Option<kurbo:
 
 /// The polygons of `path` that lie inside `band`, `path` read as closed.
 ///
-/// Sutherland–Hodgman, one side of the rect at a time: a rect is convex, so each
-/// pass is a walk of the polygon's edges and the four of them answer exactly the
-/// part of it the rect holds.
+/// Sutherland–Hodgman, one side of the rect at a time: a rect is convex, so each pass
+/// is a walk of the polygon's edges and the four of them answer exactly the part of it
+/// the rect holds.
 /// A subpath survives as one polygon or as nothing, so a hole stays a hole under
-/// either fill rule, and the order of the vertices never reverses.
+/// either fill rule.
 fn clip_polygons(path: &kurbo::BezPath, band: kurbo::Rect) -> kurbo::BezPath {
     let mut out = kurbo::BezPath::new();
     let mut polygon: Vec<kurbo::Point> = Vec::new();
@@ -2581,25 +2345,22 @@ fn cross_y(a: kurbo::Point, b: kurbo::Point, y: f64) -> kurbo::Point {
 
 /// What `vello` flattens for a path that is already edges, in surface units.
 ///
-/// Every vertex is one line, and the close of a subpath is one more, which is
-/// what [`count_path`] answers for a path of no curves.
+/// Every vertex is one line, and the close of a subpath is one more.
 fn edges_work(path: &kurbo::BezPath) -> Work {
     let mut work = Work::default();
     count_path(&mut work, path, None, 0.0);
     work
 }
 
-/// The one-color brush of a solid paint.
 /// The brush of a paint, whether a flat color or a ramp this call owns.
 enum Brush {
     /// One color.
     Solid(VelloColor),
     /// A ramp, and the space its own geometry is written in.
     ///
-    /// A linear ramp is written in surface units, so its space is the identity
-    /// and its two points already land where they belong; a radial keeps its
-    /// circles in its own space and lets that space squash them, so the space
-    /// travels with the ramp and the draw composes it (see [`brush_at`]).
+    /// A linear ramp is written in surface units, so its space is the identity; a
+    /// radial keeps its circles in its own space and lets that space squash them, so
+    /// the space travels with the ramp (see [`brush_at`]).
     Ramp { gradient: Gradient, space: Affine },
 }
 
@@ -2652,12 +2413,11 @@ fn brush(paint: &Paint) -> Brush {
 
 /// The brush transform of a ramp whose own space lands on the plane by `space`.
 ///
-/// `shape_at` is the inverse of the shape's transform, which is the brush
-/// transform a ramp written in surface units takes: it hands the ramp to the
-/// shape's own space, where the fill reads it.
+/// `shape_at` is the inverse of the shape's transform, which is the brush transform a
+/// ramp written in surface units takes: it hands the ramp to the shape's own space,
+/// where the fill reads it.
 /// A ramp with a space of its own goes through that space first, so `space`
-/// multiplies in on the right and the ramp still lands in surface units before
-/// the shape takes it back.
+/// multiplies in on the right and the ramp still lands in surface units.
 fn brush_at(shape_at: Option<Affine>, space: Affine) -> Affine {
     shape_at.map_or(space, |inverse| inverse * space)
 }
@@ -2699,24 +2459,16 @@ fn vello_color(color: Color) -> VelloColor {
 
 /// Where the paint of a frame lands in a window that another frame names.
 ///
-/// The paint covers the window of `drawn.to_window`, and the picture of it is
-/// the one `to_window` puts in the same place, so the whole texture fills the
-/// rect that `to_window ∘ drawn.to_window⁻¹` names: its middle is the image of
-/// the old window's middle, and its scale and turn are the ones of that mapping.
+/// The paint covers the window of `drawn.to_window`, so the whole texture fills the
+/// rect that `to_window ∘ drawn.to_window⁻¹` names: its middle is the image of the
+/// old window's middle, and its scale and turn are the ones of that mapping.
 ///
-/// A plane that moved under the paint is one more stretch in that chain, and the
-/// only source that moves one is a treemap: its plane takes the shape of the
-/// window, so the fit stays 1:1 and that mapping is the identity while the plane
-/// the picture was laid out for grew. Placing the paint by the mapping alone
-/// held the map at its old pixel size in the middle of a window it no longer
-/// filled (see [`SceneView::place_stale`]), so the paint is stretched from the
-/// plane of its own frame onto the plane this one names, on its way to the
-/// window.
+/// A plane that moved under the paint is one more stretch in that chain, and the only
+/// source that moves one is a treemap, whose plane takes the shape of the window: the
+/// paint is stretched from the plane of its own frame onto the plane this one names.
 ///
-/// The stretch belongs *inside* that chain and never beside it: scaling the
-/// texture by the plane's ratio on its own applies the old frame's pan and zoom
-/// twice, so a map a reader had panned came back shifted by its own pan with a
-/// band of window color where it left.
+/// The stretch belongs *inside* that chain and never beside it: scaling the texture by
+/// the plane's ratio on its own applies the old frame's pan and zoom twice.
 #[must_use]
 fn paint_place(drawn: &Drawn, frame: &region::Frame) -> (Rect, Quad) {
     let plane = (frame.img.width, frame.img.height);
@@ -2733,16 +2485,14 @@ fn paint_place(drawn: &Drawn, frame: &region::Frame) -> (Rect, Quad) {
 
 /// Whether a placed paint lands on any part of the window.
 ///
-/// The quad is the window the paint drew, moved and scaled by the transform
-/// between the two frames, so its own box is the picture it composites: a box
-/// that meets none of the window draws no pixel of it. A drag moves the paint a
-/// fraction of a window and meets it, while a page step that lands at once moves
-/// it a whole window and leaves the frame empty, which is the case this test is
-/// for.
+/// The quad is the window the paint drew, moved and scaled by the transform between
+/// the two frames, so its own box is the picture it composites: a drag moves the paint
+/// a fraction of a window and meets it, while a page step that lands at once moves it a
+/// whole window and leaves the frame empty.
 ///
-/// The test reads the box of the four corners, so a turned paint whose box meets
-/// the window is drawn: over-reporting costs one stale picture, and
-/// under-reporting drops a paint the frame could have shown.
+/// The test reads the box of the four corners, so a turned paint whose box meets the
+/// window is drawn: over-reporting costs one stale picture, and under-reporting drops a
+/// paint the frame could have shown.
 #[must_use]
 fn paint_reaches_window(quad: Quad, win: dim::WindowSize) -> bool {
     let mut min = Vec2::new(f32::INFINITY, f32::INFINITY);
@@ -2758,11 +2508,11 @@ fn paint_reaches_window(quad: Quad, win: dim::WindowSize) -> bool {
 
 /// The paint of `drawn_size` pixels placed by `delta`.
 ///
-/// The whole texture fills the quad `delta` names for it: its corners are the
-/// images of the texture's own, which is the one reading a similarity and an
-/// anisotropic stretch of the picture both take (see [`paint_place`]).
-/// The four land in the order [`Quad::rect`] names them, so the texture's own
-/// corners keep their texels whatever the mapping does to the picture.
+/// The whole texture fills the quad `delta` names for it: its corners are the images
+/// of the texture's own, which is the one reading a similarity and an anisotropic
+/// stretch of the picture both take (see [`paint_place`]).
+/// The four land in the order [`Quad::rect`] names them, so the texture's own corners
+/// keep their texels whatever the mapping does to the picture.
 #[must_use]
 fn place_paint(drawn_size: (u32, u32), delta: Affine) -> (Rect, Quad) {
     let (width, height) = (f64::from(drawn_size.0), f64::from(drawn_size.1));
@@ -2792,9 +2542,9 @@ fn place_paint(drawn_size: (u32, u32), delta: Affine) -> (Rect, Quad) {
 
 /// The picture of an image leaf, as a brush a fill samples.
 ///
-/// The bytes stay straight alpha, which is the convention of the whole tree:
-/// every decoder writes straight bytes and the SVG backend un-premultiplies
-/// before it hands a picture over.
+/// The bytes stay straight alpha, the convention of the whole tree: every decoder
+/// writes straight bytes and the SVG backend un-premultiplies before it hands a picture
+/// over.
 fn image_brush(pixels: &DecodedImage) -> ImageBrush {
     let (width, height) = (pixels.width().raw(), pixels.height().raw());
     let data = ImageData {
@@ -2817,10 +2567,8 @@ mod tests {
         Paint::Solid(Color::WHITE)
     }
 
-    /// Whether the band keeps `primitive`, measured as it comes.
-    ///
-    /// The pass reads the same answer off its kept counts; this is the walk
-    /// those counts stand in for.
+    /// Whether the band keeps `primitive`, measured as it comes: the walk the kept
+    /// counts stand in for.
     fn hits(primitive: &Primitive, band: kurbo::Rect) -> bool {
         reaches(bounds_of(primitive), band)
     }
@@ -2849,8 +2597,7 @@ mod tests {
         }
     }
 
-    /// A band covers its own window and the pad around it, so a pan inside the
-    /// pad costs no encode and one that left it asks for a new one.
+    /// A pan inside the pad costs no encode and one that left it asks for a new one.
     #[test]
     fn a_band_holds_the_window_and_the_pan_around_it() {
         let plane = (400.0, 8000.0);
@@ -2884,8 +2631,7 @@ mod tests {
         );
     }
 
-    /// A frame whose two axes carry different factors maps each axis at its
-    /// own, so the box a stated view asks for is the box the window shows.
+    /// A frame whose two axes carry different factors maps each axis at its own.
     #[test]
     fn a_frame_scales_each_axis_at_its_own_factor() {
         let mut squashed = frame((100.0, 400.0), (800.0, 600.0), (0.0, 0.0), 1.0);
@@ -2900,8 +2646,6 @@ mod tests {
             kurbo::Point::new(800.0, 600.0),
             "the box fills the window on both axes"
         );
-        // The window covers 100 by 400 surface units, so the band keeps a
-        // primitive a uniform fit of the same plane would have thrown away.
         let visible = window_hull(mapped, (800, 600));
         assert!(
             (visible.width() - 100.0).abs() < 1e-9 && (visible.height() - 400.0).abs() < 1e-9,
@@ -2909,8 +2653,6 @@ mod tests {
         );
     }
 
-    /// A turned window covers the box its corners span, because that is what a
-    /// primitive has to meet to be visible.
     #[test]
     fn a_turned_window_covers_the_box_of_its_corners() {
         let mut turned = frame((400.0, 8000.0), (800.0, 600.0), (0.0, 0.0), 8.0);
@@ -2922,8 +2664,8 @@ mod tests {
         );
     }
 
-    /// The band keeps the ink it reaches and drops the rest, and it always keeps
-    /// a clip, a layer and their markers.
+    /// A band keeps the ink it reaches and drops the rest, and always keeps a clip,
+    /// a layer and their markers.
     #[test]
     fn a_band_keeps_the_primitives_it_reaches() {
         let band = kurbo::Rect::new(0.0, 0.0, 100.0, 100.0);
@@ -2942,7 +2684,6 @@ mod tests {
             "a shape of no area may still draw a hairline"
         );
 
-        // A path carries its own transform, so its box is the one it lands in.
         let path = |at: Affine, stroke: Option<Stroke>, fill: bool| Primitive::Path {
             path: rect_path(kurbo::Rect::new(0.0, 0.0, 10.0, 10.0)),
             transform: at,
@@ -2958,7 +2699,6 @@ mod tests {
             !hits(&path(Affine::translate((150.0, 50.0)), None, true), band),
             "a path that landed outside the band drops"
         );
-        // A stroke reaches half its width past the centre line.
         let outline = |width| {
             Some(Stroke {
                 style: kurbo::Stroke::new(width),
@@ -2970,7 +2710,6 @@ mod tests {
         let wide = path(Affine::translate((120.0, 50.0)), outline(60.0), false);
         assert!(hits(&wide, band), "a wide stroke reaches into the band");
 
-        // A picture lands by its own pixels.
         let picture = |at: Affine| Primitive::Image {
             pixels: DecodedImage::from_exact(dim::ImgW::new(10), dim::ImgH::new(10), vec![0; 400]),
             transform: at,
@@ -2978,7 +2717,6 @@ mod tests {
         assert!(hits(&picture(Affine::translate((50.0, 50.0))), band));
         assert!(!hits(&picture(Affine::translate((500.0, 500.0))), band));
 
-        // A run states no outline, so its box pads two ems around its origins.
         let run = |at: Affine| Primitive::Glyphs {
             run: GlyphRun {
                 font: Arc::from(Vec::<u8>::new()),
@@ -3067,13 +2805,10 @@ mod tests {
         }
     }
 
-    /// A glyph run is counted from the outlines of the face it names, and a face
-    /// that does not resolve is charged the bound rather than nothing.
-    ///
-    /// The count must never under-report: a band past the budget is a frame
-    /// `vello` paints nothing of and reports nothing about, so an unreadable face
-    /// is charged [`CURVES_PER_GLYPH`] curves a glyph, which is what the run
-    /// would cost if `vello` drew `.notdef` for every one of them.
+    /// A face that does not resolve is charged the bound rather than nothing, because
+    /// the count must never under-report: an unreadable face is charged
+    /// [`CURVES_PER_GLYPH`] curves a glyph, which is what the run would cost if `vello`
+    /// drew `.notdef` for every one of them.
     #[test]
     fn a_glyph_run_counts_its_face_or_the_bound() {
         let mut unknown = Work::default();
@@ -3107,13 +2842,10 @@ mod tests {
         );
     }
 
-    /// A glyph of straight segments is counted as the lines it draws, because a
-    /// straight segment is one line at any zoom and never a curve.
-    ///
-    /// Many faces draw half their capitals this way, and a count that folded them
-    /// into the per-curve floor answered eight lines for a glyph the flattener
-    /// writes eleven of: a band that sizes itself by that count can pass the
-    /// budget and still starve the buffer the budget protects.
+    /// Many faces draw half their capitals as straight segments, and a count that
+    /// folded them into the per-curve floor answered eight lines for a glyph the
+    /// flattener writes eleven of: a band sized by that count can pass the budget and
+    /// still starve the buffer the budget protects.
     #[test]
     fn a_straight_glyph_is_counted_as_its_lines() {
         use skrifa::outline::OutlinePen as _;
@@ -3138,11 +2870,8 @@ mod tests {
         );
     }
 
-    /// A run whose em the pass cannot state still costs its curves.
-    ///
-    /// [`Work::glyphs`] is the guard [`Work::curve`] is for a path: a non-finite
-    /// bound would otherwise add nothing and leave the band believing it paints
-    /// no ink.
+    /// [`Work::glyphs`] is the guard [`Work::curve`] is for a path: a non-finite bound
+    /// would otherwise add nothing and leave the band believing it paints no ink.
     #[test]
     fn a_glyph_run_of_no_stated_em_still_costs_its_curves() {
         let mut work = Work::default();
@@ -3153,9 +2882,8 @@ mod tests {
         assert!(work.lines_at(1.0) > 0.0);
     }
 
-    /// A glyph costs more as its em grows, and a shrunk one costs no less than
-    /// the floor a curve is counted at: the count is the flattener's, not a
-    /// constant per glyph.
+    /// The count is the flattener's and not a constant per glyph: a shrunk run costs
+    /// no less than the floor a curve is counted at.
     #[test]
     fn a_glyph_run_grows_with_its_em() {
         let at = |size: f32| {
@@ -3181,9 +2909,8 @@ mod tests {
         );
     }
 
-    /// The estimate grows with the zoom for a curve and stays put for a
-    /// straight line, because a flatten pass divides a curve by the device
-    /// tolerance and a line needs no division at all.
+    /// A flatten pass divides a curve by the device tolerance and a line needs no
+    /// division at all.
     #[test]
     fn a_curve_costs_more_as_the_window_zooms() {
         let mut straight = Work::default();
@@ -3212,13 +2939,9 @@ mod tests {
         );
     }
 
-    /// A band whose estimate crosses the budget is refused before it paints, and
-    /// one that stays under it is not: `vello` answers *nothing* on a frame past
-    /// its lines buffer and reports nothing at all, so the caller must be told.
-    ///
-    /// What `LINE_BUDGET` is worth against the real buffer is a measurement, not
-    /// an assertion this test can make: `a_band_past_the_budget_is_the_frame_the_renderer_blanks_on`
-    /// pins it against the renderer's own blank.
+    /// `vello` answers *nothing* on a frame past its lines buffer and reports nothing
+    /// at all, so the caller must be told. What `LINE_BUDGET` is worth against the real
+    /// buffer is a measurement no test here can assert.
     #[test]
     fn a_heavy_band_is_refused() {
         let mut light = Work::default();
@@ -3244,13 +2967,10 @@ mod tests {
         );
     }
 
-    /// A page of twenty thousand curves is handed over whole at the zoom where a
-    /// reader first looks at it, and clipped only past the budget.
-    ///
-    /// The clip walks and flattens the path on the frame thread, so it is paid
-    /// only where the primitive alone is more than a band can hold: eight times
-    /// the fit is a frame the renderer holds whole, and four hundred times is
-    /// past [`PRIMITIVE_BUDGET`] and is the frame the clip exists for.
+    /// The clip walks and flattens the path on the frame thread, so it is paid only
+    /// where the primitive alone is more than a band can hold: eight times the fit is a
+    /// frame the renderer holds whole, and four hundred times is past
+    /// [`PRIMITIVE_BUDGET`].
     #[test]
     fn a_page_is_clipped_only_past_the_budget() {
         let mut page = Work::default();
@@ -3270,15 +2990,10 @@ mod tests {
         );
     }
 
-    /// A curve shrunk small is counted at the floor and never below what the
-    /// flattener writes of it.
-    ///
     /// A flat curve needs fewer lines as it shrinks, until the count stops at the
-    /// pieces `vello` fits it with: the sweep in
-    /// `docs/measurements/display-budget.md` measured six lines a
-    /// curve for a wave of eight units at a quarter of the fit scale, and six
-    /// again at a sixteenth. `vello_encoding` floors its own count at five, which
-    /// answered less than the renderer wrote, so the floor here is eight.
+    /// pieces `vello` fits it with: the sweep in `docs/measurements/display-budget.md`
+    /// measured six lines a curve for a wave of eight units at a quarter of the fit
+    /// scale, and six again at a sixteenth.
     #[test]
     fn a_small_curve_is_counted_at_the_floor() {
         let mut small = Work::default();
@@ -3296,10 +3011,8 @@ mod tests {
         );
     }
 
-    /// What `list` asks `vello` to flatten for `band`, walked from scratch.
-    ///
-    /// The oracle the kept counts are checked against: the same two steps
-    /// [`Counts::survey`] takes, with nothing carried between calls.
+    /// What `list` asks `vello` to flatten for `band`, walked from scratch: the oracle
+    /// the kept counts are checked against.
     fn walked(list: &[Primitive], band: kurbo::Rect) -> Work {
         let mut work = Work::default();
         let mut faces = Faces::default();
@@ -3309,13 +3022,9 @@ mod tests {
         work
     }
 
-    /// An encode answers the ask it was made for, and no other.
-    ///
-    /// A view that takes another picture over forgets the encode it asked a
-    /// worker for, and the answer that worker writes anyway belongs to the file
-    /// before it: `ListPass::settle_encode` drops it instead of installing it,
-    /// because the pass paints the encode it holds for any plane that matches
-    /// and never for a list (`SceneView::paints_held`).
+    /// A view that takes another picture over forgets the encode it asked a worker for,
+    /// and the answer that worker writes anyway belongs to the file before it, so it is
+    /// dropped instead of installed.
     #[test]
     fn an_encode_answers_only_the_ask_it_was_made_for() {
         let mut encoder = Encoder::blank();
@@ -3351,8 +3060,7 @@ mod tests {
         primitive
     }
 
-    /// A curve the box misses becomes the chord between its own ends, and the
-    /// substitution is exact: the curve lies in the hull of its control points, so
+    /// The substitution is exact: the curve lies in the hull of its control points, so
     /// a hull the box misses cannot reach it.
     #[test]
     fn a_curve_the_box_misses_becomes_its_chord() {
@@ -3411,7 +3119,7 @@ mod tests {
         }
 
         // A square that straddles the right side is cut to the band, and the cut
-        // keeps its area: the part of the square the band holds is half of it.
+        // keeps its area.
         let straddling = rect_path(kurbo::Rect::new(50.0, 25.0, 150.0, 75.0));
         let kept = clip_polygons(&straddling, band);
         assert!(
@@ -3421,8 +3129,8 @@ mod tests {
         );
     }
 
-    /// A subpath the band misses is dropped and one it holds is kept, so a hole
-    /// stays a hole and the fill rule still says what the producer meant.
+    /// A hole stays a hole: a subpath the band misses is dropped, and the order of the
+    /// vertices never reverses.
     #[test]
     fn a_clipped_hole_survives_the_clip() {
         let band = kurbo::Rect::new(0.0, 0.0, 100.0, 100.0);
@@ -3469,13 +3177,9 @@ mod tests {
         );
     }
 
-    /// A list answers a box of its plane, and an encode of it holds that box.
-    ///
-    /// A book lists the pages a box reaches, so a window inside the box is a
-    /// picture the list carries and a window outside it is ink the list never
-    /// had. The pass reads that before it paints from an encode or builds one:
-    /// a band built from a list that does not answer it is a picture with holes
-    /// in it, however wide the band is.
+    /// A book lists the pages a box reaches, so a window inside the box is a picture
+    /// the list carries and a window outside it is ink the list never had: a band built
+    /// from a list that does not answer it is a picture with holes in it.
     #[test]
     fn a_list_answers_its_own_box() {
         let whole = kurbo::Rect::new(0.0, 0.0, 100.0, 200.0);
@@ -3508,8 +3212,8 @@ mod tests {
         ));
     }
 
-    /// The band of a flattened encode is encoded again when a zoom doubles the
-    /// scale it was flattened for, and not before.
+    /// The band is encoded again when a zoom doubles the scale it was flattened for,
+    /// and not before.
     #[test]
     fn a_flattened_band_is_encoded_again_past_the_ladder() {
         let base = |clip_scale| Base {
@@ -3555,12 +3259,9 @@ mod tests {
         area(&path)
     }
 
-    /// A kept count answers what a walk of the same band answers, for every band
-    /// a glide and a zoom ask for.
-    ///
-    /// The cache is the whole of the spread step's cost: a band change used to
-    /// walk every path element of the band, and a book's page is one path of a
-    /// hundred thousand curves.
+    /// The kept counts answer what a walk of the same band answers, for every band a
+    /// glide and a zoom ask for: the cache is the whole of the spread step's cost, and
+    /// a book's page is one path of a hundred thousand curves.
     #[test]
     fn a_kept_count_answers_what_a_walk_of_the_band_does() {
         let list: Arc<[Primitive]> = Arc::from(vec![page(0, 400), page(1, 400), page(2, 400)]);
@@ -3613,9 +3314,7 @@ mod tests {
         );
     }
 
-    /// A band of one page measures the boxes of the whole list but counts only
-    /// the page it reaches, so the frame that opens a book spends its walk on
-    /// the ink it shows.
+    /// The frame that opens a book spends its walk on the ink it shows.
     #[test]
     fn a_band_counts_only_the_ink_it_reaches() {
         let list: Arc<[Primitive]> = Arc::from(vec![page(0, 400), page(1, 400), page(2, 400)]);
@@ -3631,8 +3330,8 @@ mod tests {
         assert_eq!(counts.measured(), 3, "while it measured every box it asks");
     }
 
-    /// A second survey of a band counts no path again, and another list starts
-    /// from nothing: the counts of one list say nothing about another.
+    /// Another list starts from nothing: the counts of one list say nothing about
+    /// another.
     #[test]
     fn a_survey_counts_each_primitive_once() {
         let list: Arc<[Primitive]> = Arc::from(vec![page(0, 40)]);
@@ -3666,8 +3365,7 @@ mod tests {
         assert_eq!(fresh.counted(), 0, "another list starts uncounted");
     }
 
-    /// A frame that names no drawable plane keeps everything, because a band it
-    /// cannot state would drop primitives a working frame shows.
+    /// A band it cannot state would drop primitives a working frame shows.
     #[test]
     fn a_frame_with_no_window_keeps_everything() {
         let hull = window_hull(
@@ -3718,12 +3416,9 @@ mod tests {
         ]
     }
 
-    /// A reused paint lands exactly where the mapping of the two windows puts
-    /// it, corner for corner.
-    ///
     /// The pass answers one rect and one angle, so this pins the reading of the
-    /// similarity out of the affine: a sign, a corner order or a turn direction
-    /// that disagreed would land a corner somewhere else.
+    /// similarity out of the affine: a sign, a corner order or a turn direction that
+    /// disagreed would land a corner somewhere else.
     #[test]
     fn a_reused_paint_follows_the_mapping_of_the_two_windows() {
         let plane = (400.0, 300.0);
@@ -3769,14 +3464,10 @@ mod tests {
         }
     }
 
-    /// A paint made for one plane fills the frame of the plane that replaced it.
-    ///
-    /// A treemap takes its plane from the window, so the fit of each frame is 1:1
-    /// and the mapping between two windows is the identity: placing an old paint
-    /// by it held the map at its old pixel size in the middle of a window it no
-    /// longer filled, and a frame waiting on the new list showed the launch's
-    /// raster with a band of window color around it. The paint lands over the
-    /// plane the frame names instead.
+    /// A treemap takes its plane from the window, so the fit of each frame is 1:1 and
+    /// the mapping between two windows is the identity: a paint placed by it would
+    /// hold the map at its old pixel size in the middle of a window it no longer
+    /// filled.
     #[test]
     fn a_paint_of_another_plane_fills_the_frame_that_plane_became() {
         let plane = (1280.0, 800.0);
@@ -3808,13 +3499,9 @@ mod tests {
         }
     }
 
-    /// A panned map keeps its pan when its plane moves under the paint.
-    ///
-    /// The stretch from the plane before to the plane now belongs inside the
-    /// chain that maps a window pixel back through its own plane and onto the
-    /// window again. Scaling the texture by the plane's ratio on its own put the
-    /// pan in twice: a map panned fifty pixels left came back shifted by a
-    /// hundred, with a band of window color where the plane used to be.
+    /// The stretch from the plane before to the plane now belongs inside the chain that
+    /// maps a window pixel back through its own plane and onto the window again:
+    /// scaling the texture by the plane's ratio on its own put the pan in twice.
     #[test]
     fn a_panned_map_keeps_its_pan_across_a_plane_that_moved() {
         let plane = (1280.0, 800.0);
@@ -3823,8 +3510,8 @@ mod tests {
         let paint = drawn((1280, 800), plane, to_window(&old));
         let grown = frame((1290.0, 800.0), (1290.0, 800.0), pan, 1.0);
         let (_, quad) = paint_place(&paint, &grown);
-        // The texture holds the old window, so the plane's own origin sits at
-        // its pixel `pan.x` rather than at its corner.
+        // The texture holds the old window, so the plane's origin sits at its pixel
+        // `pan.x` rather than at its corner.
         let (left, right) = (quad.p[0].x, quad.p[1].x);
         let x_at = |texture_x: f32| left + (right - left) * (texture_x / 1280.0);
         assert!(
@@ -3838,8 +3525,6 @@ mod tests {
         );
     }
 
-    /// A window that doubles its size on the plane's fit covers the new window
-    /// with the old paint, so the paint is not letterboxed by its own growth.
     #[test]
     fn a_doubled_window_stretches_the_fit_over_it() {
         let plane = (400.0, 300.0);
