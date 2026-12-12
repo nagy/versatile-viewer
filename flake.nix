@@ -67,8 +67,11 @@
           # `RUSTFLAGS` names the linker for every cargo invocation, so the
           # package, the checks and the devshell agree on one flag set and
           # reuse one artifact set.
-          # The devshell carries `LD_LIBRARY_PATH` instead of an rpath, because
-          # this table wins over the one the Rust part derives.
+          # The part joins this flag in front of the rpath it derives, so a
+          # `cargo build` in the devshell bakes the library paths into the
+          # binary and finds the `dlopen`ed ones from its own RUNPATH.
+          # `LD_LIBRARY_PATH` still rides here, because the sandboxed test
+          # binaries link without that rpath.
           # The rest is for the headless GPU paints, which run in the test
           # check: lavapipe is a software Vulkan driver, so it needs no GPU, no
           # device node and no display, and the loader reads the ICD manifest
