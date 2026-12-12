@@ -815,9 +815,9 @@ impl Grid {
     /// Build a grid over `paths`, in the order given, and start the background
     /// decode worker.
     ///
-    /// A single-file launch hands it one path, which is a document that opens as
-    /// spreads: the one cell shows the cover page and ESC still has a grid to
-    /// return to.
+    /// [`Grid::from_dir`] hands it the listing, and a caller that names its own
+    /// entries comes here. No file launch builds one: a grid of one cell is no
+    /// grid, so the image view never returns to it (`Viewer::grid_behind`).
     #[must_use]
     pub fn from_paths(paths: Vec<PathBuf>) -> Grid {
         let (res_tx, res_rx) = channel::<DecodeResult>();

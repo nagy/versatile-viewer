@@ -6224,3 +6224,43 @@ fn a_page_step_paints_every_frame_from_the_display_list() {
         std::thread::sleep(std::time::Duration::from_millis(8));
     }
 }
+
+/// A directory that lists one image opens it and has no grid to go back to.
+///
+/// One cell is no grid: it shows the picture the window already shows, so `ESC`
+/// and `Enter` stay in the image view.
+#[test]
+#[ignore = "needs a Vulkan device"]
+fn a_one_image_directory_has_no_grid_mode() {
+    let canvas = canvas!(800, 600);
+    let dir = tempfile::tempdir().expect("a temp dir");
+    std::fs::write(dir.path().join("only.svg"), WHITE_64).expect("write the svg");
+    let launch = vv_view::viewer::Launch::open(dir.path(), true).expect("the launch opens");
+    let mut viewer = vv_view::viewer::Viewer::new(
+        canvas.device.clone(),
+        canvas.queue.clone(),
+        FORMAT,
+        canvas.device.limits().max_texture_dimension_2d,
+        launch,
+        canvas.size,
+    );
+    let mut host = NullHost;
+    for _ in 0..40 {
+        shot_frame(&canvas, &mut viewer, &mut host, 0.016, true);
+    }
+    assert!(
+        !viewer.status().grid,
+        "the only entry opens in the image view"
+    );
+    for key in [
+        winit::keyboard::KeyCode::Escape,
+        winit::keyboard::KeyCode::Enter,
+    ] {
+        host.press(&mut viewer, key);
+        shot_frame(&canvas, &mut viewer, &mut host, 0.016, true);
+        assert!(
+            !viewer.status().grid,
+            "{key:?} stays in the image view of a one-cell grid"
+        );
+    }
+}

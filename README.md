@@ -37,7 +37,8 @@ nix run . -- <image-path-or-directory>
 ```
 
 A file opens in the image view. A directory opens a grid of its images, where
-`Enter` opens the selection.
+`Enter` opens the selection, and a directory that lists one image opens that
+image directly: one cell is no grid, so there is no grid mode to return to.
 
 Without Nix, build once and run the binary:
 
@@ -248,7 +249,8 @@ it: the rect keeps its size and its edges stop at the picture border.
 
 A `v` press and release without travel drops the region, unless the press
 landed inside it, which commits nothing. `Esc` drops the region too, and stays
-in the image view until the second press.
+in the image view until the second press, which returns to the grid only when
+that grid holds more than one cell.
 
 ### Recoloring theme
 

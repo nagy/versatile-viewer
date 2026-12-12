@@ -269,9 +269,9 @@ impl Launch {
     pub fn open(path: &Path, shows_grid: bool) -> Result<Self> {
         // Directory launch: list the directory before opening the window, so the
         // title shows the image count. Single-file launch: open the surface now.
-        // A document opens as a book (see `book.rs`) and keeps a one-cell grid, so
-        // `ESC` still has a target and that cell shows the cover page, and a
-        // one-plane surface goes straight into the image view with no grid.
+        // A file launch builds no grid: it would hold that one file, and a grid of
+        // one cell is no place to go back to (see `Viewer::grid_behind`), so a
+        // document opens as a book (see `book.rs`) with `ESC` inert like a picture.
         let mut book = false;
         let (grid, single_surface) = if path.is_dir() {
             (Some(Grid::from_dir(path)?), None)
@@ -281,8 +281,7 @@ impl Launch {
             // which is the whole test the launch makes.
             let surface: Arc<dyn Surface> = open_book_surface(path)?.into();
             book = surface.spread_count() > 0;
-            let grid = book.then(|| Grid::from_paths(vec![path.to_path_buf()]));
-            (grid, Some(surface))
+            (None, Some(surface))
         } else {
             bail!("no such file or directory: {}", path.display());
         };
@@ -362,8 +361,10 @@ impl Launch {
 /// The entry a launch opens before the user presses anything, if any.
 ///
 /// A window that draws the grid opens the only entry of a one-image directory and
-/// shows the grid otherwise, so `ESC` has somewhere to go. A host pane draws the
-/// image view only, and a document launch already carries its picture.
+/// shows the grid otherwise, so `ESC` has somewhere to go. That one entry has no
+/// grid mode to return to, because a grid of one cell shows the picture the
+/// window already shows. A host pane draws the image view only, and a document
+/// launch already carries its picture.
 const fn open_initial(shows_grid: bool, single_plane: bool, entries: usize) -> Option<usize> {
     if single_plane || entries == 0 {
         return None;
@@ -1264,6 +1265,17 @@ impl Viewer {
         Some(image_title(entry.source.path()))
     }
 
+    /// Whether the image view has a grid to go back to.
+    ///
+    /// A grid of one cell shows the picture the window already shows, so a lone
+    /// picture or a lone book keeps the image view and `ESC`, `Enter` and the
+    /// background `f` tap stay inert there.
+    /// The frame holds the renderer mutably, so the test takes the field and not
+    /// `self`.
+    fn grid_behind(grid: Option<&Grid>) -> bool {
+        grid.is_some_and(|grid| grid.entries.len() > 1)
+    }
+
     /// Run the frame: read the input, advance every ease and fill the batch.
     #[allow(clippy::too_many_lines)]
     fn frame(&mut self, host: &mut dyn Host, size: (u32, u32), dt: f32) -> Result<()> {
@@ -1576,9 +1588,10 @@ impl Viewer {
                 }
             }
             if let Some(reason) = open_failed {
-                // A host pane has no grid to fall back to, and the picture is its
-                // whole contract, so the process stops with the reason.
-                if !self.shows_grid {
+                // A host pane has no grid to fall back to, and neither has a grid of
+                // one cell, so the picture is the whole contract and the process
+                // stops with the reason.
+                if !self.shows_grid || !Self::grid_behind(self.grid.as_ref()) {
                     bail!("{reason}");
                 }
                 self.st.loader = None; // cancel the worker
@@ -2071,9 +2084,10 @@ impl Viewer {
             if f_open_grid {
                 enter = true;
             }
-            // A host pane draws no grid, so `Enter` and `ESC` stay in the image
-            // view and never take the picture off screen.
-            if self.shows_grid && self.grid.is_some() && enter {
+            // A host pane draws no grid, and a grid of one cell is no grid either,
+            // so `Enter` and `ESC` stay in the image view and never take the
+            // picture off screen.
+            if self.shows_grid && Self::grid_behind(self.grid.as_ref()) && enter {
                 return_to_grid = true;
             }
             if return_to_grid {
