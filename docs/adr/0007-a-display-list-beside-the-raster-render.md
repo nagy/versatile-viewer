@@ -191,7 +191,7 @@ a glyph atlas written here. Months rather than weeks.
 `wgpu ^30.0.0` matches the `wgpu 30.0.2` this tree already locks, and it shares
 `Gpu`'s device rather than opening a second. The bill is a second renderer beside
 the quad pipeline, a window-sized target, raised device limits, and proving the
-`checks.gpu` lavapipe run can execute its compute pipelines.
+lavapipe run of `checks.vv-cli-tests` can execute its compute pipelines.
 
 **Fall back per plane.** One unsupported primitive sends the whole plane to the
 raster path. Trivially correct and keeps today's picture exactly, but one exotic
@@ -255,8 +255,8 @@ box and a wrong transform — the failures that arrive with the change.
   needs to be true is narrower: that one interpretation pass per plane is cheaper
   than one rasterization per settled zoom, and that a zoom then costs nothing.
 - `vello` wants compute pipelines and larger limits than the viewer asks for
-  today, and `checks.gpu` runs on Mesa's lavapipe. Whether that gate stays green
-  is unproven.
+  today, and `checks.vv-cli-tests` runs on Mesa's lavapipe. Whether that gate
+  stays green is unproven.
 - A pixel-exactness bar is not set, and the tests deliberately avoid one.
   `resvg` and hayro do analytic anti-aliasing with their own glyph hinting;
   vello's output will differ on the same page, so the assertions are geometry

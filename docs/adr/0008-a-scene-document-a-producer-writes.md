@@ -156,12 +156,12 @@ parsed (`Scene::from_value`), and both check the version before the shape.
   bound on shapes needs a measurement this record does not have. A file the user
   names is not a flood, and a caller that pushes a list no window can hold is a
   caller's mistake to make.
-- `checks.gpu` carries the end-to-end proof: a two-rect document written as text,
-  opened through `Launch::scene`, painted, and read back — the frame that waits
-  for the pass shows the clear color, and the frame after it shows the rects at
-  the fit the extent asks for. A second paint pushes a picture and then a
-  document into a blank viewer, and the installed list takes the window over at
-  its own extent.
+- `checks.vv-cli-tests` carries the end-to-end proof: a two-rect document written
+  as text, opened through `Launch::scene`, painted, and read back — the frame
+  that waits for the pass shows the clear color, and the frame after it shows
+  the rects at the fit the extent asks for. A second paint pushes a picture and
+  then a document into a blank viewer, and the installed list takes the window
+  over at its own extent.
 
 ## Testing
 

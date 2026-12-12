@@ -145,7 +145,7 @@ a second, differently-scaled pair) and a zoom band that is a fraction of the fit
 lands corner to corner in the window, a resize re-derives both ratios, and a pan
 moves off the placement. `scene_file` reads a box, refuses a flat one, refuses
 one whose extents overflow and accepts a version 1 document without one.
-`checks.gpu` paints a document whose box is wider than its plane's shape in a
-window of another shape and reads the frame back: the box covers the window
-corner to corner, where a uniform fit of the same plane would have left the
-corners clear.
+`checks.vv-cli-tests` paints a document whose box is wider than its plane's
+shape in a window of another shape and reads the frame back: the box covers the
+window corner to corner, where a uniform fit of the same plane would have left
+the corners clear.

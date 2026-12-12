@@ -21,7 +21,9 @@ License: AGPL-3.0-or-later.
 - `crates/vv-mcp/` — the protocol server, and the sink that reaches the picture.
 - `crates/vv-cli/` — `main.rs` (bin `vv`), integration tests, examples. It carries no library target.
 - `docs/adr/` — one record per decision. `docs/measurements/` — the numbers behind a budget.
-- `flake.nix` — package, checks, devshell, rustdoc, treefmt.
+- `flake.nix` — the inputs, the runtime libraries, the environment and the member list. The derivations come from the house Rust part (`nagy.rust`), the formatter settings from the house treefmt part.
+
+A crate under `crates/` needs a line in `nagy.rust.members`, because the part derives one package, one rustdoc tree and three checks per member. `checks.workspace-members` compares that list against the workspace cargo reports and fails the gate when the two differ.
 
 The edges run one way: `vv-core` <- `vv-pixels` <- {`vv-gpu`, `vv-cache`, `vv-source`} <- `vv-view` <- `vv-cli`, and `vv-mcp` names `vv-core` alone.
 ADR 0004 records the layer split and ADR 0005 the cache split.
@@ -29,13 +31,13 @@ ADR 0004 records the layer split and ADR 0005 the cache split.
 ## Build and test
 
 - Run both gates before you call a change done. `nix flake check` covers the tree, and `nix build .#default` proves the shipped binary.
-- Run `nix build .#checks.default` for a fast loop over the test gate alone.
+- The flake carries one check per member: `<member>-tests`, `<member>-clippy` and `<member>-doctests`. Run `nix build .#checks.vv-cli-tests` for a fast loop over the binary's tests, the headless GPU paints included.
 - Run `nix fmt` to format the tree.
 - The devshell exports the driver and `VV_GPU_REQUIRED=1` that the `#[ignore]`d paints need, so one command runs them and a host without an adapter fails instead of skipping:
   ```sh
   cargo test -p vv-cli --test gpu_offscreen -- --ignored
   ```
-- Run `nix build .#versatile-viewer-doc` to build the rustdoc of every member.
+- Every member ships its own rustdoc: `nix build .#vv-cli-doc`, or `.#<member>-doc` for a layer.
 - `flake.nix` carries a why-comment for every knob it sets. Read that comment before you change a derivation.
 - Keys, formats, converters, scene documents, MCP, embedding and every environment variable live in `README.md`. Read it before you change one, and do not copy it here.
 
