@@ -1705,6 +1705,14 @@ impl Viewer {
                     KeyCode::Enter | KeyCode::NumpadEnter => {
                         enter = true;
                     }
+                    // `Ctrl+M` is the carriage return a terminal reads as Enter, so
+                    // the view accepts it wherever it accepts the key itself.
+                    KeyCode::KeyM
+                        if self.input.is_key_down(KeyCode::ControlLeft)
+                            || self.input.is_key_down(KeyCode::ControlRight) =>
+                    {
+                        enter = true;
+                    }
                     KeyCode::KeyQ => quit_pressed = true,
                     KeyCode::KeyA => pixelated_toggle = true,
                     KeyCode::KeyF => f_key = true,

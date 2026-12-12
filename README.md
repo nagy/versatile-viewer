@@ -55,8 +55,8 @@ show the other launch modes.
 
 | Key | Action |
 | --- | --- |
-|`Enter`|open the selected grid entry|
-|`Esc`|return from the image view to the grid; never quits|
+|`Enter` / `Ctrl+M`|open the selected grid entry / return to the grid|
+|`Esc`|return from the image view to the grid; never quits, and inert with one image|
 |`h j k l` / arrows|move the grid selection / pan the image|
 |`+` / `-` / mouse wheel|zoom|
 |`n` / `p`|next / previous image|
@@ -190,7 +190,7 @@ launch decodes every file.
 | Key | Grid view | Image view |
 | --- | --- | --- |
 |`q`|quit|quit|
-|`Enter` / `Esc`|open selection / clear visual selection|return to grid / (inert alone)|
+|`Enter` / `Ctrl+M` / `Esc`|open selection / clear visual selection|return to grid / (inert alone, and inert while the grid holds one cell)|
 |`h j k l` / arrows|move selection (auto-repeat)|pan (hold: eased speed ramp)|
 |`Shift+h/l`|move selection, double step|pan and free zoom, double speed|
 |`Shift+j` / `Shift+k`|move selection, double step|pan, double speed; in a book: one spread per press on the next / previous spread|

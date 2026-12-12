@@ -644,7 +644,8 @@ impl ApplicationHandler for App {
     about = "A fast image viewer: nsxiv meets mpv. JPEG XL first-class.",
     after_help = "The path reads as an image file or as a directory of them, and --scene reads a \
                   display list that another process wrote.\nESC and Enter toggle between the grid \
-                  and the image view."
+                  and the image view, except in a directory of one image, which has no grid. \
+                  Ctrl+M is Enter."
 )]
 struct Cli {
     /// Serve the Model Context Protocol on stdio.

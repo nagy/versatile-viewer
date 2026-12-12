@@ -1962,6 +1962,51 @@ fn a_treemap_opened_from_the_grid_repaints_its_fallback_picture() {
     treemap_fallback_matches_the_plane(&mut canvas, &mut viewer, &mut host);
 }
 
+/// `Ctrl+M` is the carriage return a terminal reads as `Enter`, in both views.
+#[test]
+#[ignore = "needs a Vulkan device"]
+fn ctrl_m_is_enter_in_both_views() {
+    let canvas = canvas!(800, 600);
+    let dir = tempfile::tempdir().expect("a temp dir");
+    std::fs::write(dir.path().join("a.svg"), WHITE_64).expect("write the svg");
+    std::fs::write(dir.path().join("b.svg"), WHITE_64).expect("write the svg");
+    let launch = vv_view::viewer::Launch::open(dir.path(), true).expect("the launch opens");
+    let mut viewer = vv_view::viewer::Viewer::new(
+        canvas.device.clone(),
+        canvas.queue.clone(),
+        FORMAT,
+        canvas.device.limits().max_texture_dimension_2d,
+        launch,
+        canvas.size,
+    );
+    let mut host = NullHost;
+    for _ in 0..40 {
+        shot_frame(&canvas, &mut viewer, &mut host, 0.016, true);
+    }
+    assert!(viewer.status().grid, "a directory of two opens the grid");
+    press_ctrl_m(&canvas, &mut viewer, &mut host);
+    assert!(
+        !viewer.status().grid,
+        "Ctrl+M opens the selection the way Enter does"
+    );
+    press_ctrl_m(&canvas, &mut viewer, &mut host);
+    assert!(
+        viewer.status().grid,
+        "Ctrl+M returns to the grid the way Enter does"
+    );
+}
+
+/// Press `Ctrl+M` and render the frame that reads it, so the press edge lands
+/// while `Ctrl` is still down.
+fn press_ctrl_m(canvas: &Canvas, viewer: &mut vv_view::viewer::Viewer, host: &mut NullHost) {
+    use winit::{event::ElementState, keyboard::KeyCode};
+    key_state(viewer, KeyCode::ControlLeft, ElementState::Pressed);
+    key_state(viewer, KeyCode::KeyM, ElementState::Pressed);
+    shot_frame(canvas, viewer, host, 0.016, true);
+    key_state(viewer, KeyCode::KeyM, ElementState::Released);
+    key_state(viewer, KeyCode::ControlLeft, ElementState::Released);
+}
+
 /// A blue 16 px square, which is a grid cell beside a map.
 const SMALL_SVG: &str = r##"<svg xmlns="http://www.w3.org/2000/svg" width="16" height="16"><rect width="16" height="16" fill="#0000ff"/></svg>"##;
 

@@ -1393,6 +1393,14 @@ impl Grid {
             )]
             match k {
                 KeyCode::Enter | KeyCode::NumpadEnter => enter = true,
+                // `Ctrl+M` is the carriage return a terminal reads as Enter, so the
+                // grid opens and returns on the same pair.
+                KeyCode::KeyM
+                    if input.is_key_down(KeyCode::ControlLeft)
+                        || input.is_key_down(KeyCode::ControlRight) =>
+                {
+                    enter = true;
+                }
                 KeyCode::KeyQ => quit = true,
                 KeyCode::Escape => escape = true,
                 KeyCode::KeyV => {
