@@ -604,10 +604,12 @@ A converted document opens as the same book. See
 ## Development
 
 ```sh
-nix build                     # package
-nix build .#checks.default    # tests
-nix fmt                       # treefmt: rustfmt, taplo, nixfmt
-nix develop                   # shell with LD_LIBRARY_PATH + rpath RUSTFLAGS
+nix build                # package
+nix build .#checks.vv-cli-tests   # tests, with the headless GPU paints
+nix build .#checks.vv-core-clippy # one layer's lint gate
+nix build .#vv-cli-doc   # one member's rustdoc
+nix fmt                  # treefmt: rustfmt, taplo, nixfmt
+nix develop              # shell with the lavapipe driver and LD_LIBRARY_PATH
 ```
 
 ## License
