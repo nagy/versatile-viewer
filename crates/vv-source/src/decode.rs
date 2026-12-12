@@ -50,15 +50,9 @@ pub fn decode_jxl_bytes(data: &[u8]) -> Result<DecodedImage, DecodeError> {
 /// Convert a jxl-oxide framebuffer to RGBA8.
 ///
 /// The framebuffer holds f32 samples and 1 to 4 interleaved channels, and
-/// [`rgba_from_samples`] owns the conversion: grayscale replicates into R, G
-/// and B, gray plus alpha takes its alpha from channel 1, and RGB or RGBA pass
-/// through.
-/// The thumbnail cache decodes its own codestream through the same function,
-/// so an entry and a file decode one way.
-///
-/// The function applies [`cap_texture_side`], so the result is uploadable as
-/// is, like [`decode_common`].
-/// It runs on a decode worker, never on the main thread.
+/// [`rgba_from_samples`] owns the conversion.
+/// The thumbnail cache decodes its own codestream through this function, so an
+/// entry and a file decode one way.
 ///
 /// # Errors
 ///
@@ -75,10 +69,6 @@ pub fn fb_to_rgba(fb: &jxl_oxide::FrameBuffer) -> Result<DecodedImage, DecodeErr
 }
 
 /// Decode common formats (PNG, JPEG, ...) with the `image` crate.
-///
-/// The function applies [`cap_texture_side`], so the result is uploadable as
-/// is.
-/// This runs on a decode worker, never on the main thread.
 ///
 /// # Errors
 ///
@@ -114,10 +104,6 @@ fn capped_rgba(rgba: image::RgbaImage) -> DecodedImage {
 
 /// Decode a non-vector file with the decoder that [`sign::detect`] named.
 ///
-/// The function applies [`cap_texture_side`], so the result is uploadable as
-/// is.
-/// It runs on a decode worker, never on the main thread.
-///
 /// # Errors
 ///
 /// The function errors when the decoder of the named format rejects the file.
@@ -129,10 +115,6 @@ pub fn decode_raster(path: &Path, format: sign::Format) -> Result<DecodedImage, 
 }
 
 /// Decode raster bytes with the decoder that [`sign::detect_bytes`] named.
-///
-/// The function applies [`cap_texture_side`], so the result is uploadable as
-/// is.
-/// It runs on a decode worker, never on the main thread.
 ///
 /// # Errors
 ///
@@ -146,8 +128,8 @@ pub fn decode_raster_bytes(data: &[u8], format: sign::Format) -> Result<DecodedI
 
 /// The source size of a vector file, measured without painting it.
 ///
-/// The placeholder pass runs this on a cache miss, so a cold grid cell and the
-/// image-view fit know the shape of the picture before its decode lands.
+/// The placeholder pass runs this on a cache miss, so a cold grid cell knows
+/// the shape of the picture before its decode lands.
 /// A raster format answers None, because its decode reports the size with the
 /// pixels.
 #[must_use]
@@ -166,8 +148,6 @@ mod tests {
 
     #[test]
     fn fb_to_rgba_replicates_grayscale() {
-        // 1 channel (grayscale): the gray sample goes to R, G and B.
-        // The code sets alpha = 255.
         let mut fb = jxl_oxide::FrameBuffer::new(2, 1, 1);
         fb.buf_mut()[..2].copy_from_slice(&[0.0, 0.5]);
         let img = fb_to_rgba(&fb).unwrap();
@@ -177,8 +157,6 @@ mod tests {
 
     #[test]
     fn fb_to_rgba_gray_alpha_takes_alpha() {
-        // 2 channels (gray + alpha): the code replicates the gray value and
-        // takes alpha from channel 1.
         let mut fb = jxl_oxide::FrameBuffer::new(1, 1, 2);
         fb.buf_mut()[..2].copy_from_slice(&[1.0, 0.5]);
         let img = fb_to_rgba(&fb).unwrap();
@@ -200,8 +178,6 @@ mod tests {
 
     #[test]
     fn decode_raster_reads_webp() {
-        // Lossless encode via image-webp, then decode back through
-        // decode_raster with the format that the sniff named.
         let dir = TempDir::new().unwrap();
         let dir = dir.path();
         let path = dir.join("img.webp");
@@ -217,10 +193,8 @@ mod tests {
 
     #[test]
     fn decode_raster_reads_grid_filter_formats() {
-        // Every format the grid filter accepts (grid.rs is_image_path) must
-        // decode.
-        // The filter and the image-crate features must stay in sync (see
-        // the Cargo.toml comment).
+        // Every format `grid.rs::is_image_path` accepts must decode: the
+        // filter and the image-crate features stay in sync.
         let dir = TempDir::new().unwrap();
         let dir = dir.path();
         for (ext, format) in [

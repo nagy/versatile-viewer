@@ -16,16 +16,12 @@ use crate::dim::{ImgH, ImgW};
 /// Why a file is not a decodable image.
 #[derive(Debug, Display, Error, From)]
 pub enum SignError {
-    /// The file could not be opened or read.
     #[display("failed to open file")]
     Open(#[from] std::io::Error),
-    /// The content matches no known format.
     #[display("unknown image format")]
     Unknown,
-    /// The `image` crate rejected the header.
     #[display("image header rejected")]
     Image(#[from] image::ImageError),
-    /// The JPEG XL decoder rejected the bytes.
     #[display("jxl-oxide: {_0}")]
     Jxl(
         #[from]
@@ -37,7 +33,6 @@ pub enum SignError {
 /// What the content of a file calls for.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Kind {
-    /// A raster file, which the named [`Format`] decodes.
     Raster(Format),
     /// An SVG or SVGZ document, which the vector backend parses and paints.
     Vector,
@@ -90,16 +85,11 @@ fn head_magic(path: &Path) -> Result<[u8; 2], SignError> {
 
 /// Sniff `path` once and name what its content calls for.
 ///
-/// The function reads the 2-byte magic first and keeps it for both raster
-/// rules, so no caller re-sniffs the same file to answer a second question.
 /// A vector document goes to the SVG sniff before any raster rule, because it
 /// paints from its own tree.
 /// A JPEG XL codestream passes on its magic, and the `.jxl` extension acts as
 /// the tiebreaker for an unknown magic (a container starts with a box header,
 /// not the codestream magic).
-/// Every other file passes only when the `image` crate parses its header, so
-/// the conclusion comes from the bytes and the extension only picked the
-/// decoder to try.
 ///
 /// # Errors
 ///
@@ -126,8 +116,6 @@ pub fn detect(path: &Path) -> Result<Kind, SignError> {
 /// reaches a file routes through the same one decision.
 /// A JPEG XL codestream passes on its magic or on the container box that names
 /// `JXL `, because a memory source carries no extension to break the tie.
-/// Every other byte slice passes only when the `image` crate parses its
-/// header.
 ///
 /// # Errors
 ///
@@ -154,14 +142,12 @@ fn head_bytes(data: &[u8]) -> Option<[u8; 2]> {
     data.get(..2).and_then(|head| head.try_into().ok())
 }
 
-/// Whether the name of `path` ends in `.jxl`, in any letter case.
 fn has_jxl_extension(path: &Path) -> bool {
     path.extension()
         .is_some_and(|ext| ext.eq_ignore_ascii_case("jxl"))
 }
 
-/// The first two bytes of the file.
-/// The function returns None for a missing or short file.
+/// The first two bytes of the file, or `None` for a missing or short file.
 /// Only the SVG sniffer asks for two bytes: every other reader takes the longer
 /// magic of [`file_magic_at_least`].
 pub(crate) fn file_magic(path: &Path) -> Option<[u8; 2]> {
@@ -174,8 +160,8 @@ pub(crate) fn file_magic(path: &Path) -> Option<[u8; 2]> {
 }
 
 /// The magics the image crate can decode.
-/// `with_guessed_format` sniffs the full header.
-/// This function only needs to steer files away from the JXL decoder.
+/// `with_guessed_format` sniffs the full header, so this function only steers
+/// files away from the JXL decoder.
 // The magic table stays flat and grouped by format on purpose.
 // The clippy nested suggestion reorders it into a byte soup.
 #[allow(clippy::unnested_or_patterns)]
@@ -196,9 +182,6 @@ pub(crate) const fn is_common_magic(m: [u8; 2]) -> bool {
 }
 
 /// The natural dimensions of `path`, without decoding the pixels.
-///
-/// `format` selects the header reader, so the caller passes the decoder that
-/// [`detect`] named for the same file.
 ///
 /// # Errors
 ///
@@ -227,11 +210,8 @@ mod tests {
     fn detect_names_the_jxl_codestream() {
         let tmp = tempfile::TempDir::new().unwrap();
         let bare = tmp.path().join("bare");
-        // A raw codestream starts with 0xFF 0x0A, so it is JXL even without
-        // an extension.
         std::fs::write(&bare, [0xffu8, 0x0a, 0x01, 0x02]).unwrap();
         assert_eq!(detect(&bare).unwrap(), Kind::Raster(Format::Jxl));
-        // PNG magic reads as the `image` crate format, not a codestream.
         let png = tmp.path().join("bare-png");
         image::DynamicImage::new_rgb8(2, 2)
             .save_with_format(&png, image::ImageFormat::Png)
@@ -242,8 +222,6 @@ mod tests {
 
     #[test]
     fn jxl_extension_wins_for_unknown_magic() {
-        // Unknown magic with a .jxl suffix falls back to JXL (container files
-        // start with a box header, not the codestream magic).
         let tmp = tempfile::TempDir::new().unwrap();
         let path = tmp.path().join("container.jxl");
         std::fs::write(&path, [0x00u8, 0x00, 0x00, 0x0c, b'J', b'X', b'L', b' ']).unwrap();
@@ -280,12 +258,10 @@ mod tests {
             std::fs::read(&path).unwrap()
         };
         assert_eq!(detect_bytes(&png).unwrap(), Kind::Raster(Format::Common));
-        // A raw codestream needs no extension.
         assert_eq!(
             detect_bytes(&[0xff, 0x0a, 0x01, 0x02]).unwrap(),
             Kind::Raster(Format::Jxl)
         );
-        // A container names its box instead.
         let mut container = vec![0x00, 0x00, 0x00, 0x0c];
         container.extend_from_slice(b"JXL ");
         container.extend_from_slice(&[0x0d, 0x0a, 0x87, 0x0a]);

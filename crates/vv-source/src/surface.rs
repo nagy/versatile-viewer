@@ -38,9 +38,7 @@ use crate::{
 /// A [`View`] with scale 1.0 maps these 1:1 to output pixels.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Size {
-    /// The plane width, in surface units.
     pub w: f32,
-    /// The plane height, in surface units.
     pub h: f32,
 }
 
@@ -64,13 +62,10 @@ pub use crate::region::Crop;
 /// terms: a map grows the labels its rectangles carry, where a picture can only
 /// grow its pixels.
 /// The level is a multiplier on that reading, and 1.0 is the picture the source
-/// paints with no alternative zoom: every source opens there, and a level the
-/// source states means the same thing whether the window is large or small.
+/// paints with no alternative zoom: every source opens there.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct AltZoom {
-    /// The smallest level the view stops at.
     pub min: f32,
-    /// The largest level the view stops at.
     pub max: f32,
 }
 
@@ -98,6 +93,7 @@ impl AltZoom {
 }
 
 /// What to render: which plane, which region of it, and at what scale.
+///
 /// `None` region means the whole plane.
 /// Further fields (a rotation, for example) land here without a change to
 /// every call site.
@@ -105,8 +101,7 @@ impl AltZoom {
 pub struct View {
     /// The plane index (0 for a one-plane surface).
     pub plane: usize,
-    /// The region to rasterize, in surface units ([`Size::whole`] when
-    /// absent).
+    /// The region to rasterize, in surface units.
     pub region: Option<Crop>,
     /// The output pixels per surface unit (1.0 = natural size).
     pub scale: f32,
@@ -173,9 +168,10 @@ impl ChunkSource for FileChunks {
 }
 
 /// One renderable surface.
-/// Implementations must be usable from multiple threads at once
-/// (`Send + Sync`): grid decodes and the streaming loader call
-/// [`Self::render`] concurrently on the shared pool.
+///
+/// Implementations must be usable from multiple threads at once (`Send + Sync`):
+/// grid decodes and the streaming loader call [`Self::render`] concurrently on
+/// the shared pool.
 pub trait Surface: Send + Sync {
     /// Number of planes (1 for a plain image file).
     fn plane_count(&self) -> usize;
@@ -192,8 +188,6 @@ pub trait Surface: Send + Sync {
     /// unit.
     ///
     /// This is the one method every backend must write.
-    /// A backend that can also anchor a render at a sub-rectangle overrides
-    /// [`Self::render`] for a cheaper region path.
     ///
     /// # Errors
     ///
@@ -208,8 +202,6 @@ pub trait Surface: Send + Sync {
     ///
     /// The default renders the whole plane and crops the region out of it, so
     /// a backend with no region anchor inherits region support.
-    /// A backend with an anchor (a vector tree, a PDF rasterizer) overrides
-    /// this method to pay only for the pixels the caller asked for.
     ///
     /// # Errors
     ///
@@ -217,8 +209,7 @@ pub trait Surface: Send + Sync {
     /// invalid or the decode fails.
     ///
     /// A backend that overrides this method and cannot serve a region must
-    /// return [`SurfaceError::Unsupported`].
-    /// It must never return the whole plane for a region view.
+    /// return [`SurfaceError::Unsupported`], never the whole plane.
     fn render(&self, view: View) -> Result<DecodedImage, SurfaceError> {
         let full = self.render_whole(view.plane, view.scale)?;
         match view.region {
@@ -236,7 +227,6 @@ pub trait Surface: Send + Sync {
     ///
     /// A source whose bytes improve the picture as they arrive (JPEG XL)
     /// returns one; the loader reads it and sends previews.
-    /// `None` means the load happens in one step.
     ///
     /// # Errors
     ///
@@ -249,10 +239,8 @@ pub trait Surface: Send + Sync {
     /// The list holds no scale and no region: a zoom or a pan changes the
     /// transform of a draw and never the list, so a caller builds it once per
     /// plane and draws it every frame.
-    /// The default answers `None`, which leaves [`Self::render`] and
-    /// [`Self::render_whole`] as the only path a backend has to write, so a
-    /// backend opts into a list one at a time and no source ever disagrees with
-    /// itself about which answer it means.
+    /// The default answers `None`, so a backend opts into a list one at a time
+    /// and no source ever disagrees with itself about which answer it means.
     ///
     /// # Errors
     ///
@@ -265,10 +253,9 @@ pub trait Surface: Send + Sync {
     /// The primitives of `plane` that `part` reaches, in surface units, or `None`
     /// when this backend answers a raster only.
     ///
-    /// A list holds no region of its own, so this is the same list `display`
-    /// answers with the primitives of the boxes `part` misses left out: a caller
-    /// that pans asks again once its window leaves `part` (see
-    /// [`Self::lists_a_box`]).
+    /// The answer is the same list `display` answers with the primitives of the
+    /// boxes `part` misses left out: a caller that pans asks again once its
+    /// window leaves `part` (see [`Self::lists_a_box`]).
     /// A book is the source this exists for: its plane is every page of the
     /// document, so a list of the plane holds the whole manual, while a window
     /// that shows one spread needs a page and the one beside it.
@@ -302,8 +289,9 @@ pub trait Surface: Send + Sync {
 
     /// Whether the loader sends a fast low-resolution preview before the
     /// full-quality render.
-    /// True for slow rasterizers (rasterizing takes a moment).
-    /// False for images (already fast, and JXL has its own progressive path).
+    ///
+    /// True for slow rasterizers, false for images (already fast, and JXL has
+    /// its own progressive path).
     fn previews(&self) -> bool {
         false
     }
@@ -326,10 +314,7 @@ pub trait Surface: Send + Sync {
     /// [`crate::treemap`]) grows the labels its rectangles carry, and the bands a
     /// group keeps for its header grow with them, so the map lays its tiles out
     /// again around the bigger text.
-    /// A picture has no such reading — its pixels are its whole answer — so it
-    /// keeps the default and the alternative zoom does nothing on it.
-    /// The level opens at 1.0 (see [`AltZoom`]), so a source that answers here
-    /// reads the level the view hands it with [`Self::set_alt_zoom`].
+    /// A picture has no such reading, so it keeps the default.
     fn alt_zoom(&self) -> Option<AltZoom> {
         None
     }
@@ -346,14 +331,11 @@ pub trait Surface: Send + Sync {
     /// same one twice, or a step past a stop — costs no paint.
     ///
     /// A source holds 1.0 until a view hands over another level, which is the
-    /// level every view assumes on an adopt: a source that laid itself out at
-    /// another one would answer a list the view believed was of the level it
-    /// holds.
-    /// A level must leave [`Self::bounds`] and [`Self::frame_window`] alone.
-    /// The picture of another level is a picture of the same plane, so a view
-    /// marks the plane stale and asks for the picture again rather than measuring
-    /// the plane twice; a source whose plane moved with the level would answer a
-    /// plane the view never fits.
+    /// level every view assumes on an adopt.
+    /// A level must leave [`Self::bounds`] and [`Self::frame_window`] alone: the
+    /// picture of another level is a picture of the same plane, so a view marks
+    /// the plane stale and asks for the picture again rather than measuring the
+    /// plane twice.
     fn set_alt_zoom(&self, _level: f32) -> bool {
         false
     }
@@ -368,13 +350,9 @@ pub trait Surface: Send + Sync {
     /// The image view hands its window size here on every frame it draws, then
     /// reads [`Self::bounds`] again and repaints the region the window shows
     /// once the window holds still.
-    /// A plane that moved is a plane of another shape, however little it moved:
-    /// the view compares the two exactly and lays the picture of the frame
-    /// before it over the whole of the new one, where a plane that follows the
-    /// window fills it 1:1.
-    /// A picture has one natural size whatever the window, so the default keeps
-    /// the plane it reports and answers `false`: the view then reads no header
-    /// twice for a resize.
+    /// A plane that moved is a plane of another shape, however little it moved,
+    /// and a picture has one natural size whatever the window, so the default
+    /// answers `false` and the view reads no header twice for a resize.
     fn frame_window(&self, _win: Size) -> bool {
         false
     }
@@ -412,9 +390,8 @@ pub trait Surface: Send + Sync {
     /// for a source that shows one picture and no page geometry.
     ///
     /// A book answers the slot its page takes in its spread, so a caller can
-    /// place a page-sized picture before the plane itself paints: the image
-    /// view draws a document's grid thumb there while the loader renders the
-    /// spread (see [`crate::book`]).
+    /// place a page-sized picture before the plane itself paints (see
+    /// [`crate::book`]).
     fn page_box(&self, _page: usize) -> Option<Crop> {
         None
     }
@@ -423,61 +400,43 @@ pub trait Surface: Send + Sync {
 /// Why a surface could not open, describe or render a plane.
 #[derive(Debug, Display, Error, From)]
 pub enum SurfaceError {
-    /// The file could not be opened.
     #[display("failed to open file")]
     Open(#[from] std::io::Error),
-    /// The content is not a supported format.
     #[display("{_0}")]
     Sign(
         #[from]
         #[error(source)]
         SignError,
     ),
-    /// The decoder rejected the bytes.
     #[display("decode failed")]
     Decode(#[from] DecodeError),
-    /// The plane index is out of range.
     #[display("plane out of range")]
     Plane(#[error(ignore)] usize),
-    /// The render scale is not a positive, finite number.
     #[display("invalid render scale")]
     Scale(#[error(ignore)] f32),
-    /// The rendered buffer did not match its dimensions.
     #[display("rendered buffer does not match its dimensions")]
     Buffer,
-    /// The rasterizer failed on this plane (a malformed page, a panicking
-    /// renderer).
-    /// The message names the cause.
     #[display("render failed: {_0}")]
     #[from(ignore)]
     Render(#[error(ignore)] String),
-    /// The backend cannot render this view (a region anchor it lacks, a page
-    /// too large for its buffers).
-    /// The message names the cause.
     #[display("unsupported view: {_0}")]
     Unsupported(#[error(ignore)] String),
 }
 
 /// Sniff the file format and open the matching surface.
 ///
-/// A `.treemap` path routes on its extension alone to [`crate::treemap`], which
-/// reads no content: the file is a way to ask for a map, so no magic and no
-/// byte of it decides anything.
+/// A `.treemap` path routes on its extension alone to [`crate::treemap`]: the
+/// file is a way to ask for a map, so no byte of it decides anything.
 /// A PDF routes on the `%PDF-` magic to the multi-plane PDF backend, so a
 /// misnamed file still opens.
 /// A path that a converter rule claims routes by extension to
 /// [`crate::convert`], which runs the rule's program and opens its answer: a
 /// PDF becomes a [`crate::pdf::PdfSurface`], so a document keeps its pages, and
 /// an SVG document becomes a [`VectorSurface`].
-/// A `.typ` source is plain UTF-8 text, so it carries no magic: a converter
-/// rule that claims `typ` compiles it, and its PDF answer opens as that same
-/// book.
 /// The content decides first, so a file whose magic names a format this viewer
 /// parses opens through that backend even when a rule also claims its
 /// extension, and only a path whose bytes this viewer cannot read falls to the
 /// rule. The extension is the one honest signal for a format with no magic.
-/// A vector file keeps its parsed tree, so a region render of the image view
-/// pays only for the pixels it shows.
 /// Every other content goes to the raster backend, which dispatches JPEG XL
 /// and the `image` crate formats by the sniffed bytes.
 ///
@@ -507,27 +466,19 @@ pub fn open_surface(path: &Path) -> Result<Box<dyn Surface>, SurfaceError> {
 /// so the dispatch answers both the surface and the name a report reads.
 fn routed_open(path: &Path) -> Result<(Box<dyn Surface>, Route), SurfaceError> {
     // A treemap is a generator and not a format: the bytes of the file say
-    // nothing, so the extension is the one honest signal, exactly as it is for
-    // a converter rule (see `src/convert.rs`).
-    // The route reads no content, so it lands before every sniff.
+    // nothing, so the extension is the one honest signal, and the route reads
+    // no content.
     if crate::treemap::claims(path) {
         return Ok(route(
             Box::new(crate::treemap::TreemapSurface::open(path)?),
             "treemap",
         ));
     }
-    // A PDF is a multi-plane surface (one plane per page).
-    // The backend holds the hayro dependency in `pdf.rs`.
     if crate::pdf::is_pdf(path) {
         return Ok(route(Box::new(crate::pdf::PdfSurface::open(path)?), "pdf"));
     }
-    // A converter claims the extensions its rules name, so a format this
-    // viewer does not parse itself reaches a backend through an external
-    // program that the user configured.
     // The content decides first, so a rule never takes a file that this viewer
-    // can read: a `.png` file opens through the raster backend even when a rule
-    // claims `png`, and only a path whose bytes name no known format falls to
-    // its rule.
+    // can read: only a path whose bytes name no known format falls to its rule.
     let kind = match sign::detect(path) {
         Ok(kind) => kind,
         Err(_) if crate::convert::claims(path) => {
@@ -590,8 +541,8 @@ fn raster_route(surface: Box<dyn Surface>, format: sign::Format) -> (Box<dyn Sur
 /// The function errors when the content matches no backend, or when the
 /// decoder rejects it.
 pub fn open_bytes(data: &[u8]) -> Result<Box<dyn Surface>, SurfaceError> {
-    // One shape for both readers: a push names the same route a file does, so a
-    // pushed JPEG reports the format the sniff found and not a bare `raster`.
+    // A push names the same route a file does, so a pushed JPEG reports the
+    // format the sniff found and not a bare `raster`.
     let (surface, route): (Box<dyn Surface>, Route) = if data.starts_with(crate::pdf::MAGIC) {
         (
             Box::new(crate::pdf::PdfSurface::from_bytes(data.to_vec())?),
@@ -637,9 +588,8 @@ pub fn open_bytes(data: &[u8]) -> Result<Box<dyn Surface>, SurfaceError> {
 /// book (see [`crate::book`]).
 ///
 /// The grid thumbnail keeps the plain surface from [`open_surface`], so a cell
-/// shows page 0.
-/// The image view takes this path, so a document becomes one tall figure with
-/// every spread stacked.
+/// shows page 0; the image view takes this path, so a document becomes one tall
+/// figure with every spread stacked.
 ///
 /// # Errors
 ///
@@ -675,8 +625,8 @@ pub fn open_book_surface(path: &Path) -> Result<Box<dyn Surface>, SurfaceError> 
 /// A raster picture that lives only in memory, which always holds one plane.
 ///
 /// A pushed byte stream decodes once at open, so [`Surface::bounds`] and a
-/// native render cost no second decode, and every other scale resamples the
-/// one buffer the surface holds.
+/// native render cost no second decode, and every other scale resamples the one
+/// buffer the surface holds.
 /// The pixels travel as they came back from the decoder, capped by
 /// [`crate::cap_texture_side`], so the plane here measures the capped size and
 /// an upload takes it as is.
@@ -686,7 +636,6 @@ pub struct MemorySurface {
 }
 
 impl MemorySurface {
-    /// Wrap a decoded picture.
     #[must_use]
     pub const fn new(image: DecodedImage) -> Self {
         MemorySurface { image }
@@ -791,8 +740,7 @@ impl Surface for ImageSurface {
         }
         let decoded = self.decode()?;
         // A native-size request returns the decode as is; any other scale
-        // resamples the whole image here (the view scales textures on the
-        // GPU instead).
+        // resamples here, because the view scales textures on the GPU instead.
         if is_native(scale) {
             return Ok(decoded);
         }
@@ -805,8 +753,8 @@ impl Surface for ImageSurface {
 
     fn render(&self, view: View) -> Result<DecodedImage, SurfaceError> {
         // Decode once at native size, then crop (cheap) and resample only the
-        // requested region. This beats the whole-plane default, which would
-        // resample the whole image to reach a small region.
+        // requested region: the whole-plane default would resample the whole
+        // image to reach a small region.
         if view.plane != 0 {
             return Err(SurfaceError::Plane(view.plane));
         }
@@ -845,8 +793,8 @@ impl Surface for ImageSurface {
 ///
 /// The plane measures the base raster of the tree (see [`crate::svg`]): a
 /// vector file has no pixel size of its own, so the code bakes one between
-/// 1024 and [`crate::MAX_TEXTURE_SIDE`] on the long side.
-/// The tree stays parsed, so every render paints from it at any scale.
+/// 1024 and [`crate::MAX_TEXTURE_SIDE`] on the long side, and the tree stays
+/// parsed so every render paints from it at any scale.
 #[derive(Debug)]
 pub struct VectorSurface {
     vector: std::sync::Arc<crate::svg::Vector>,
@@ -883,9 +831,9 @@ impl VectorSurface {
     ///
     /// The caller owns that choice, so a generated diagram picks its paper
     /// without a change to this module.
-    /// The color fills under every render ([`Self::paper`]), so the grid cell,
-    /// the thumbnail and the window patch all carry it, and the viewer window
-    /// keeps its own background.
+    /// The color fills under every render ([`Self::paper_rgba`]), so the grid
+    /// cell, the thumbnail and the window patch all carry it, and the viewer
+    /// window keeps its own background.
     #[must_use]
     pub(crate) fn with_background(mut self, background: Color) -> Self {
         self.background = Some(background);
@@ -902,8 +850,7 @@ impl VectorSurface {
     /// The raster path fills that paper into the pixels (see
     /// [`Self::paper_rgba`]), so a list without it shows the window background
     /// where the tree paints nothing, and a diagram loses its page on the frame
-    /// the list takes over. A `.svg` file states no paper, because it paints its
-    /// own page.
+    /// the list takes over.
     fn papered(&self, list: Arc<[Primitive]>) -> Arc<[Primitive]> {
         let Some(color) = self.background else {
             return list;
@@ -978,9 +925,8 @@ impl Surface for VectorSurface {
         match self.vector.primitives() {
             Ok(list) => Ok(Some(self.papered(list))),
             Err(why) => {
-                // The document keeps the raster path, so its picture stays
-                // exactly what it was before this source could answer a list at
-                // all.
+                // The document keeps the raster path, so its picture stays what
+                // it was.
                 tracing::debug!(feature = why.name(), "svg display list");
                 Ok(None)
             }
@@ -1024,9 +970,8 @@ fn capped(width: ImgW, height: ImgH) -> (ImgW, ImgH) {
 ///
 /// `img` holds the whole plane at `img_scale` pixels per surface unit.
 /// The crop clamps to the image, so a view that runs off the edge returns the
-/// part that overlaps instead of an error.
-/// The resize is [`crate::resample_rgba`], the same SIMD path as every other
-/// pixel resize of the viewer.
+/// part that overlaps instead of an error, and the resize is
+/// [`crate::resample_rgba`], the same SIMD path as every other pixel resize.
 ///
 /// # Errors
 ///
@@ -1039,17 +984,14 @@ fn crop_and_resample(
     scale: f32,
 ) -> Result<DecodedImage, SurfaceError> {
     let (iw, ih) = (img.width().raw(), img.height().raw());
-    // Crop in `img` pixels: surface units times the buffer's own scale.
     let px = |v: f32| (v * img_scale).round();
     let x = px(region.min_x().max(0.0)).clamp(0.0, iw as f32) as u32;
     let y = px(region.min_y().max(0.0)).clamp(0.0, ih as f32) as u32;
-    // Do not trust the caller's region size: a region past the edge crops.
     let cw = (px(region.width().max(0.0)) as u32).min(iw - x);
     let ch = (px(region.height().max(0.0)) as u32).min(ih - y);
     if cw == 0 || ch == 0 {
         return Err(SurfaceError::Buffer);
     }
-    // Output size in target-ready pixels, from the (clamped) crop extent.
     let tw = (region.width() * scale).round().max(1.0) as u32;
     let th = (region.height() * scale).round().max(1.0) as u32;
     let out = if tw == cw && th == ch {
@@ -1107,8 +1049,7 @@ mod tests {
     #[test]
     fn a_converted_picture_lists_its_paper_first() {
         // A rule's paper rides the pixels of the raster path, so the list of the
-        // same tree carries it too: without it the window background shows where
-        // the diagram paints nothing, and the picture changes on the frame the
+        // same tree must carry it too, or the picture changes on the frame the
         // list takes over.
         let dir = temp_dir();
         let svg = write_svg(dir.path(), "diagram.svg", SQUARE);
@@ -1130,8 +1071,8 @@ mod tests {
             (0.0, 0.0, f64::from(plane.w), f64::from(plane.h)),
             "the paper is the whole plane"
         );
-        // A `.svg` file states no paper: it paints its own page, and the window
-        // background shows where it paints nothing.
+        // A `.svg` file states no paper: the window background shows where it
+        // paints nothing.
         let plain = VectorSurface::open(&svg).expect("a document opens");
         let bare = plain.display(0).expect("a list").expect("a diagram lists");
         assert_eq!(
@@ -1144,8 +1085,7 @@ mod tests {
     #[test]
     fn every_route_names_its_backend() {
         // A backend name is what a report greps, so a typo in one is a bug no
-        // other test sees: the dispatch answers the route as data, and this
-        // pins every name a file can take.
+        // other test sees.
         let dir = temp_dir();
         let png = write_png(dir.path(), "img.png", 4, 4);
         let (_, route) = routed_open(&png).expect("a png opens");
@@ -1176,7 +1116,6 @@ mod tests {
         let surface = open_surface(&path).expect("the map opens");
         assert_eq!(surface.plane_count(), 1);
         assert!(surface.can_refine(), "the layout paints at any scale");
-        // The plane follows the window, so a resize answers a new one.
         let before = surface.bounds(0).unwrap();
         assert!(surface.frame_window(Size {
             w: 1920.0,
@@ -1247,8 +1186,8 @@ mod tests {
 
     #[test]
     fn image_surface_reads_webp() {
-        // Lossless encode via image-webp, then decode back through the
-        // surface API (the format comes from the bytes, not the extension).
+        // Lossless encode via image-webp, then decode back through the surface
+        // API: the format comes from the bytes, not the extension.
         let dir = temp_dir();
         let path = dir.path().join("img.webp");
         image::DynamicImage::new_rgb8(5, 4)
@@ -1308,8 +1247,6 @@ mod tests {
 
     #[test]
     fn image_surface_renders_a_region() {
-        // A region view crops and scales: the left half of an 8x4 image at
-        // scale 1.0 is 4x4 pixels.
         let dir = temp_dir();
         let path = write_png(dir.path(), "img.png", 8, 4);
         let region = region::crop(0.0, 0.0, 4.0, 4.0);
@@ -1338,15 +1275,13 @@ mod tests {
             (ImgW::new(8), ImgH::new(8)),
             "the output measures the requested region"
         );
-        // The pixels past the edge repeat the crop, so the buffer stays
-        // valid.
         assert_eq!(decoded.as_rgba().len(), 8 * 8 * 4);
     }
 
     #[test]
     fn image_surface_streams_only_jxl() {
-        // The code honors a .jxl extension even for unknown content: JPEG XL
-        // container files start with a box header, not the codestream magic.
+        // A JPEG XL container file starts with a box header, not the codestream
+        // magic, so the extension decides.
         let dir = temp_dir();
         let container = dir.path().join("container.jxl");
         std::fs::write(&container, [0x00, 0x00, 0x00, 0x0c, b'J', b'X', b'L', b' ']).unwrap();
@@ -1360,8 +1295,6 @@ mod tests {
 
     #[test]
     fn a_file_chunk_source_streams_the_whole_file() {
-        // The stream reads the file to its end and reports a clean end of
-        // stream, so the loader needs no file path of its own.
         let dir = temp_dir();
         let container = dir.path().join("bytes.jxl");
         std::fs::write(&container, [0xffu8, 0x0a, 1, 2, 3, 4, 5]).unwrap();
@@ -1415,8 +1348,8 @@ mod tests {
 
     #[test]
     fn open_surface_sniffs_content_over_extension() {
-        // Content-first dispatch: a PNG renamed to .jxl decodes as PNG, a
-        // JXL codestream renamed to .png is still JXL.
+        // A PNG renamed to .jxl decodes as PNG, and a JXL codestream renamed to
+        // .png is still JXL.
         let dir = temp_dir();
         let png = write_png(dir.path(), "real.png", 2, 3);
 
@@ -1432,7 +1365,7 @@ mod tests {
         );
 
         // A truncated JXL codestream renamed to .png still routes to the JXL
-        // decoder (the caller then reports the decode failure).
+        // decoder, and the failure lands on the decode.
         let renamed_png = dir.path().join("renamed.png");
         std::fs::write(&renamed_png, [0xffu8, 0x0a, 0x01, 0x02]).unwrap();
         assert!(open_surface(&renamed_png).is_ok());
@@ -1482,14 +1415,13 @@ mod tests {
         assert_eq!(&base.as_rgba()[..4], &[255, 0, 0, 255]);
         assert!(surface.progressive().unwrap().is_none());
         assert!(!surface.previews());
-        // The tree paints at any scale, so the view repaints a settled zoom.
         assert!(surface.can_refine());
     }
 
     #[test]
     fn a_vector_surface_renders_a_thumbnail_scale() {
-        // The grid asks for the thumbnail size, and the tree paints it
-        // directly instead of painting the base raster first.
+        // The grid asks for the thumbnail size, and the tree paints it directly
+        // instead of painting the base raster first.
         let dir = temp_dir();
         let path = write_svg(dir.path(), "drawing.svg", SQUARE);
         let thumb = open_surface(&path)
@@ -1517,8 +1449,6 @@ mod tests {
             (ImgW::new(512), ImgH::new(512))
         );
         assert_eq!(&patch.as_rgba()[..4], &[0, 0, 255, 255]);
-        // A deeper zoom paints the same window rect at more pixels per source
-        // pixel.
         let zoomed = surface.render(View::region(0, right, 2.0)).unwrap();
         assert_eq!(
             (zoomed.width(), zoomed.height()),
@@ -1528,9 +1458,8 @@ mod tests {
 
     #[test]
     fn a_crop_is_one_type_for_the_view_and_the_plane() {
-        // The image view computes its patch as a `region::Crop`, and a surface
-        // takes the same type, so no call site converts one shape into
-        // another.
+        // The image view computes its patch as a `region::Crop` and a surface
+        // takes the same type, so no call site converts one shape into another.
         let crop = crate::region::crop(1.0, 2.0, 3.0, 4.0);
         let whole = region::crop(1.0, 2.0, 3.0, 4.0);
         assert_eq!(crop, whole);
@@ -1574,8 +1503,6 @@ mod tests {
 
     #[test]
     fn default_render_crops_a_region_from_the_whole_plane() {
-        // WholeOnly has no region anchor; the trait default must render the
-        // whole plane and crop the requested region out of it.
         let region = region::crop(2.0, 1.0, 4.0, 2.0);
         let out = WholeOnly.render(View::region(0, region, 1.0)).unwrap();
         assert_eq!((out.width(), out.height()), (ImgW::new(4), ImgH::new(2)));
@@ -1595,7 +1522,7 @@ mod tests {
     }
 
     /// A backend with no region anchor that overrides `render` and refuses a
-    /// region. It must fail loudly, never return the whole plane.
+    /// region: it must fail loudly, never return the whole plane.
     struct NoAnchor;
 
     impl Surface for NoAnchor {
@@ -1635,8 +1562,7 @@ mod tests {
 
     #[test]
     fn default_backend_does_not_refine() {
-        // A backend that does not override `can_refine` is a raster source:
-        // the image view never re-renders it on a zoom settle.
+        // A backend that does not override `can_refine` is a raster source.
         assert!(!WholeOnly.can_refine());
         assert!(!NoAnchor.can_refine());
     }

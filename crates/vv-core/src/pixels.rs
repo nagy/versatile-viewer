@@ -2,14 +2,12 @@
 //!
 //! [`DecodedImage`] is the one checked container of pixel data: the fields are
 //! private, [`DecodedImage::new`] refuses a buffer that does not match its
-//! dimensions, and [`DecodedImage::from_exact`] is the entrance for a length
-//! the caller just computed.
-//! The pixels leave through `as_rgba`, `into_rgba` and `into_parts`.
+//! dimensions, and [`DecodedImage::from_exact`] serves a length the caller just
+//! computed. The pixels leave through `as_rgba`, `into_rgba` and `into_parts`.
 //!
 //! The type lives this low because a [`crate::scene::Primitive`] carries one as
-//! its image leaf, and the scene type sits below the renderer.
-//! No decoder lives here: `vv-pixels` holds the resamplers and the decoders that
-//! fill this container, and re-exports both names.
+//! its image leaf. No decoder lives here: `vv-pixels` holds the resamplers and
+//! the decoders that fill this container, and re-exports both names.
 
 use derive_more::{Display, Error};
 
@@ -28,8 +26,6 @@ pub struct BufferError;
 /// The fields are private and [`DecodedImage::new`] is the only checked
 /// entrance, so a buffer that does not hold exactly `width * height * 4` bytes
 /// never becomes an image.
-/// The code then reads the pixels through [`DecodedImage::as_rgba`] and the
-/// extents through [`DecodedImage::width`] and [`DecodedImage::height`].
 ///
 /// # Examples
 ///
@@ -47,9 +43,7 @@ pub struct BufferError;
 /// ```
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DecodedImage {
-    /// The image width, in pixels.
     width: ImgW,
-    /// The image height, in pixels.
     height: ImgH,
     /// RGBA8, row-major, 4 bytes per pixel.
     data: Vec<u8>,
@@ -87,13 +81,11 @@ impl DecodedImage {
         }
     }
 
-    /// The image width, in pixels.
     #[must_use]
     pub const fn width(&self) -> ImgW {
         self.width
     }
 
-    /// The image height, in pixels.
     #[must_use]
     pub const fn height(&self) -> ImgH {
         self.height
@@ -105,21 +97,17 @@ impl DecodedImage {
         &self.data
     }
 
-    /// The RGBA8 pixels, consumed.
     #[must_use]
     pub fn into_rgba(self) -> Vec<u8> {
         self.data
     }
 
-    /// The width, the height and the RGBA8 pixels, consumed.
     #[must_use]
     pub fn into_parts(self) -> (ImgW, ImgH, Vec<u8>) {
         (self.width, self.height, self.data)
     }
 }
 
-/// The RGBA8 byte length of a `width` x `height` image, or `None` when the
-/// product overflows.
 fn pixel_bytes(width: ImgW, height: ImgH) -> Option<usize> {
     usize::try_from(width.raw())
         .ok()?

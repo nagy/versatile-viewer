@@ -1,5 +1,5 @@
 // A host spells out the wgpu calls and the window sizes it passes, so the casts
-// between them are the point of the file, exactly as they are in `main.rs`.
+// between them are the point of the file.
 #![allow(
     clippy::cast_precision_loss,
     clippy::cast_possible_truncation,
@@ -22,11 +22,10 @@
 //! screen. `examples/embed_host.rs` is the other shape, where the viewer owns a
 //! child X11 window and its own swapchain.
 //!
-//! The copy is the host's whole draw work here. A host that composites the
-//! viewer into a scene of its own samples the same texture with its own
-//! pipeline instead, and a host on another backend passes the texture it
-//! already has. The texture takes the swapchain format, so a plain
-//! `copy_texture_to_texture` carries the pixels and no second pipeline exists.
+//! The copy is the host's whole draw work here. The texture takes the swapchain
+//! format, so a plain `copy_texture_to_texture` carries the pixels and no second
+//! pipeline exists; a host that composites the viewer into a scene of its own
+//! samples the same texture with its own pipeline instead.
 
 use std::{path::Path, sync::Arc, time::Instant};
 
@@ -152,13 +151,11 @@ impl HostApp {
         }
         let mut host = WinitHost { window: &window };
         let target_view = target.create_view(&wgpu::TextureViewDescriptor::default());
-        // The viewer paints the host's texture: its own renderer, its own
-        // batch, and no surface in the path.
+        // The viewer paints the host's texture: its own renderer, its own batch,
+        // and no surface in the path.
         let result = viewer.render(&mut host, &target_view, size, dt);
         match gpu.acquire() {
             Ok(frame) => {
-                // The host carries those pixels to the screen, which is a copy
-                // here and a composite in a host with a scene of its own.
                 let extent = wgpu::Extent3d {
                     width: size.0.max(1),
                     height: size.1.max(1),

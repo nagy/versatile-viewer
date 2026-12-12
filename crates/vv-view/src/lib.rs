@@ -1,14 +1,12 @@
-// Pixel and coordinate math lives in f32 (window and source units) and
-// indices in usize and u32.
-// The casts between them belong to that boundary.
-// Every value here (window pixels, texture dimensions) stays far below
-// the f32 exact-integer range.
-// The pedantic cast lints are therefore noise.
+// The casts cross the boundary between f32 window and source units and usize
+// indices, and every value here stays far below the f32 exact-integer range, so
+// the pedantic cast lints are noise.
 #![allow(
     clippy::cast_precision_loss,
     clippy::cast_possible_truncation,
     clippy::cast_possible_wrap,
     clippy::cast_sign_loss,
+    // `win_w`/`win_h` and friends are natural paired names in window math.
     clippy::similar_names
 )]
 
@@ -62,10 +60,8 @@ pub use vv_source::{
 /// The milliseconds between `start` and now, the value every timing event of
 /// this crate carries under the field `ms`.
 ///
-/// One spelling, so a filter reads one unit and a report adds no conversion.
-/// The workers of this crate measure their own work, which is the number a slow
-/// frame report cannot answer: a decode that took 40 ms names the worker and
-/// not the frame that drained it late.
+/// A worker measures its own work, so a decode that took 40 ms names the worker
+/// and not the frame that drained it late.
 pub(crate) fn ms_since(start: std::time::Instant) -> f64 {
     start.elapsed().as_secs_f64() * 1000.0
 }

@@ -1,31 +1,20 @@
 //! Hold-driven velocity ramps for continuous motion (pan and zoom).
 //!
-//! A key press is an edge.
-//! A held key is a state.
-//! This module reacts to the state only.
-//! It ignores every press event, and the auto-repeat rate with it.
+//! A key press is an edge and a held key is a state, so this module reacts to
+//! the state only and ignores every press event, the auto-repeat rate with it.
+//! Stepping a continuous motion on that rate makes it pulse ([`crate::keyrepeat`]
+//! does this for the discrete moves), so a held key becomes a cruise velocity
+//! instead: it ramps in when the key goes down, holds at cruise while the key
+//! stays down, and ramps out when the key releases.
 //!
-//! Stepping a continuous motion on the auto-repeat rate makes that motion
-//! pulse ([`crate::keyrepeat`] does this for the discrete moves).
-//! This module turns a held key into a cruise velocity instead.
-//!
-//! The velocity ramps in when the key goes down, holds at cruise while the
-//! key stays down, and ramps out when the key releases.
-//! The ramp is linear: the returned weight is the linear progress itself.
-//! Motion therefore starts and ends softly, and a long hold keeps a constant
-//! speed.
-//! A linear ramp gives an even speed change.
-//! A curved ramp would hold the speed near zero too long and then jump.
-//! That reads as a step, not as a ramp.
-//!
-//! The caller multiplies its cruise speed by the weight.
-//! Opposite keys get one [`Ramp`] each, so reversing direction eases out of
-//! the old motion and into the new one.
+//! The ramp is linear, because a curved ramp holds the speed near zero too long
+//! and then jumps, which reads as a step. The caller multiplies its cruise speed
+//! by the weight, and opposite keys get one [`Ramp`] each, so reversing
+//! direction eases out of the old motion and into the new one.
 
 use std::time::Duration;
 
-/// One linear velocity ramp for one held key.
-/// Feed it once per frame with [`Ramp::tick`].
+/// One linear velocity ramp for one held key, fed once per frame.
 #[derive(Debug, Clone, Copy, Default)]
 pub struct Ramp {
     /// Progress toward the cruise speed, 0.0 to 1.0.
@@ -35,14 +24,11 @@ pub struct Ramp {
 impl Ramp {
     /// Advance one frame and return this frame's speed weight, 0.0 to 1.0.
     ///
-    /// `held`: the key is down now.
-    /// `dt`: the frame time, in seconds.
-    /// `ramp`: the time a full ease-in or ease-out takes.
+    /// `dt` is the frame time in seconds and `ramp` the time a full ease-in or
+    /// ease-out takes. The weight is the progress itself, so the speed changes
+    /// at an even rate in and out. The function starts from the level of the
+    /// last frame, so a release halfway into the ramp-out continues from there.
     ///
-    /// The weight is the progress itself, so the speed changes at an even
-    /// rate in and out.
-    /// The function starts from the level of the last frame, so a
-    /// release halfway into the ramp-out continues from there.
     /// # Examples
     ///
     /// ```
@@ -77,7 +63,6 @@ impl Ramp {
 mod tests {
     use super::*;
 
-    /// The weight rises on a straight line, holds, then falls back.
     #[test]
     fn ramp_eases_in_and_out() {
         let mut r = Ramp::default();
@@ -89,22 +74,19 @@ mod tests {
         assert!((w2 - 0.5).abs() < 1e-6);
         assert!((w3 - 0.75).abs() < 1e-6);
         assert!((r.tick(true, 0.05, ramp) - 1.0).abs() < 1e-6);
-        assert!((r.tick(true, 5.0, ramp) - 1.0).abs() < 1e-6); // clamped
+        assert!((r.tick(true, 5.0, ramp) - 1.0).abs() < 1e-6);
         assert!((r.tick(false, 0.1, ramp) - 0.5).abs() < 1e-6);
         assert!(r.tick(false, 5.0, ramp) <= 0.0);
     }
 
-    /// A release before the ease-in ends continues from the current level.
     #[test]
     fn ramp_reverses_from_the_current_level() {
         let mut r = Ramp::default();
         let ramp = Duration::from_millis(200);
         assert!((r.tick(true, 0.1, ramp) - 0.5).abs() < 1e-6);
-        // Level 0.5 falls to 0.375 over 25 ms.
         assert!((r.tick(false, 0.025, ramp) - 0.375).abs() < 1e-6);
     }
 
-    /// A zero ramp time switches the motion on and off at once.
     #[test]
     fn zero_ramp_is_a_switch() {
         let mut r = Ramp::default();
@@ -113,7 +95,6 @@ mod tests {
         assert!(r.tick(false, 0.016, ramp) <= 0.0);
     }
 
-    /// An idle ramp stays at rest while the key is up.
     #[test]
     fn idle_ramp_stays_at_rest() {
         let mut r = Ramp::default();
@@ -122,9 +103,6 @@ mod tests {
         assert!(r.tick(false, 0.016, ramp) <= 0.0);
     }
 
-    /// The weight never depends on how many frames the hold spans, only on
-    /// the summed time. A steady frame rate therefore gives a steady speed,
-    /// and a frame hiccup does not restart the ramp.
     #[test]
     fn ramp_is_frame_rate_independent() {
         let ramp = Duration::from_millis(200);
@@ -140,8 +118,6 @@ mod tests {
     }
 
     proptest::proptest! {
-        /// The weight stays in `0.0..=1.0` for any hold pattern and any
-        /// frame time.
         #[test]
         fn ramp_stays_in_range(
             held in proptest::collection::vec(proptest::bool::ANY, 1..40),
@@ -156,8 +132,6 @@ mod tests {
             }
         }
 
-        /// A zero ramp time reaches the cruise speed in one frame, and drops
-        /// to rest in one frame.
         #[test]
         fn ramp_with_zero_span_is_a_switch(dt in 0.0f32..0.5) {
             let ramp = Duration::ZERO;

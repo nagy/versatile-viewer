@@ -12,18 +12,11 @@
 //! A decode failure travels back as the reply's `Err`, so a caller reads the
 //! decoder's reason instead of a picture that never came.
 //!
-//! A list arrives as a whole: the plane, the box its window shows and the
-//! primitives to draw, read out of the document a caller wrote
-//! ([`Scene::from_value`]). Nothing decodes and nothing uploads, so the install
-//! runs in the frame that drains it, and a producer that owns its own layout
-//! hands over shapes instead of pixels (see `crate::scene_file`).
+//! A list ([`Scene::from_value`]) arrives as a whole: nothing decodes and
+//! nothing uploads, so the install runs in the frame that drains it.
 //!
 //! The view keeps no history here: a [`Push::Bytes`] replaces what shows, and
 //! [`Push::Clear`] returns to the blank state the launch started from.
-//!
-//! The two answers of this seam, [`Shown`] and [`Status`], live in `vv-core`, so
-//! this layer and the MCP server describe one shape and the binary moves an
-//! answer through without rewriting a field.
 
 use std::{path::PathBuf, sync::mpsc::Sender};
 
@@ -42,13 +35,11 @@ pub const MEMORY_LABEL: &str = "mcp";
 /// One request from a caller outside the process.
 ///
 /// Every variant carries the channel its answer rides, so a caller blocks on
-/// the result it asked for and the view never guesses where to report.
+/// the result it asked for.
 pub enum Push {
     /// Show a picture that exists only in memory.
     Bytes {
-        /// The bytes as the caller holds them.
         data: Vec<u8>,
-        /// Where the answer goes.
         reply: Sender<Result<Shown, String>>,
     },
     /// Show the file at this path, as one picture.
@@ -56,16 +47,11 @@ pub enum Push {
     /// A multi-page document opens as a book, exactly like a launch of the
     /// same file, and the grid stays as it was.
     Path {
-        /// The file to open.
         path: PathBuf,
-        /// Where the answer goes.
         reply: Sender<Result<Shown, String>>,
     },
     /// Return to the blank view the launch started from.
-    Clear {
-        /// Where the answer goes.
-        reply: Sender<Status>,
-    },
+    Clear { reply: Sender<Status> },
     /// Show a plane and a display list that a caller built outside the process.
     ///
     /// The list is the picture: there is no raster behind this plane, so a
@@ -75,12 +61,8 @@ pub enum Push {
     Scene {
         /// The plane, the box its window shows and the primitives to draw.
         scene: Scene,
-        /// Where the answer goes.
         reply: Sender<Result<Shown, String>>,
     },
     /// Report what the view holds.
-    Status {
-        /// Where the answer goes.
-        reply: Sender<Status>,
-    },
+    Status { reply: Sender<Status> },
 }

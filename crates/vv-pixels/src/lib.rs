@@ -1,9 +1,6 @@
-// Pixel and coordinate math lives in f32 (window and source units) and
-// indices in usize and u32.
-// The casts between them belong to that boundary.
-// Every value here (window pixels, texture dimensions) stays far below
-// the f32 exact-integer range.
-// The pedantic cast lints are therefore noise.
+// Pixel and coordinate math lives in f32 (window and source units) and indices
+// in usize and u32; the casts between them belong to that boundary, and every
+// value here stays far below the f32 exact-integer range.
 #![allow(
     clippy::cast_precision_loss,
     clippy::cast_possible_truncation,
@@ -14,31 +11,19 @@
 
 //! The pixel buffers of versatile-viewer.
 //!
-//! [`DecodedImage`] holds one decoded RGBA8 picture, and it is the only
-//! checked entrance for a buffer, so a wrong buffer never exists to check.
-//! The type itself lives in [`vv_core::pixels`], one layer down, because a
-//! `scene::Primitive` names it as its image leaf; this crate re-exports it so a
-//! decoder reads it through the layer it already imports.
-//! [`resample_rgba`] is the one resize path (the `fast_image_resize` SIMD
-//! path with Lanczos3), and [`cap_texture_side`] is the one texture budget.
-//! [`placeholder`] holds the few-byte
-//! `ThumbHash` a cache header carries.
-//! [`rgba_from_samples`] turns the f32 samples of a framebuffer into RGBA8,
-//! so the JPEG XL file decode and the thumbnail entry decode share one
-//! conversion.
+//! [`DecodedImage`] is the only checked entrance for a buffer, so a wrong buffer
+//! never exists to check; it lives in [`vv_core::pixels`] because a
+//! `scene::Primitive` names it as its image leaf. [`resample_rgba`] is the one
+//! resize path, [`cap_texture_side`] the one texture budget, and
+//! [`rgba_from_samples`] turns framebuffer samples into RGBA8.
 //!
 //! Every function here runs on a decode worker, never on the main thread.
-//! No decoder and no GPU handle lives here: the crates above bring their own.
 
 pub mod error;
 pub mod placeholder;
 
-// The dimension newtypes appear in the public API of this crate, so a caller
-// names one through this crate too.
 pub use vv_core::dim;
-// The decoded buffer and its buffer check moved down to the scene layer, so the
-// image leaf of a primitive can name them. Both names answer here, which is the
-// path every decoder and every test already writes.
+// Re-exported, so a decoder reads the buffer through the layer it imports.
 pub use vv_core::pixels::{BufferError, DecodedImage};
 
 use crate::dim::{ImgH, ImgW, LongSide};
@@ -46,27 +31,21 @@ pub use crate::error::DecodeError;
 
 /// The longest texture side the decode produces.
 ///
-/// This is the policy, and `texture::Uploader` clamps every upload to the
-/// adapter's own `max_texture_dimension_2d` when that is smaller, so the
-/// decoded size stays the same on every host and a small adapter still takes
-/// the picture.
-/// Desktop adapters range from 4096 to 16384.
-/// The code downscales anything larger here instead of failing the load.
+/// `texture::Uploader` clamps every upload to the adapter's
+/// `max_texture_dimension_2d` when that is smaller, so a decoded size never
+/// depends on the host. Desktop adapters range from 4096 to 16384, and the decode
+/// downscales anything larger instead of failing the load.
 pub const MAX_TEXTURE_SIDE: u32 = 8192;
 
 /// Turn interleaved f32 samples into an RGBA8 picture.
 ///
-/// A framebuffer holds its samples as f32 values in 1 to 4 interleaved
-/// channels.
-/// One channel (grayscale) replicates into R, G and B.
-/// Two channels (gray plus alpha) also take alpha from the second channel.
-/// Three channels (RGB) take alpha = 1, and four channels (RGBA) pass as they
-/// come.
+/// A framebuffer holds 1 to 4 interleaved channels: gray replicates into R, G and
+/// B, gray plus alpha takes alpha from the second channel, RGB takes alpha = 1,
+/// and RGBA passes as it comes.
 ///
-/// The function applies [`cap_texture_side`], so the result is uploadable as
-/// it comes back, and it runs on a decode worker, never on the main thread.
-/// A `samples` slice shorter than `width * height * channels` leaves the rest
-/// of the picture black, and a longer one never reads past the last pixel.
+/// The result is capped by [`cap_texture_side`], so it is uploadable as it comes
+/// back. A `samples` slice shorter than `width * height * channels` leaves the
+/// rest black, and a longer one never reads past the last pixel.
 ///
 /// # Errors
 ///
@@ -124,11 +103,10 @@ const fn to_u8(v: f32) -> u8 {
 
 /// Downscale an RGBA8 buffer to the uploadable [`MAX_TEXTURE_SIDE`].
 ///
-/// Run this function off the main thread, where the decode runs.
-/// A texture upload then never resizes a big buffer on the main thread.
-/// Below the limit the function returns the image unchanged, so no quality
-/// is lost and nothing is copied.
+/// Below the limit the buffer comes back unchanged, so no quality is lost and
+/// nothing is copied.
 ///
+/// # Examples
 /// # Examples
 ///
 /// ```
@@ -165,11 +143,9 @@ pub fn cap_texture_side(image: DecodedImage) -> DecodedImage {
 
 /// Downscale an RGBA8 buffer so its long side is at most `long_side`.
 ///
-/// Below the cap the function returns the buffer unchanged.
-/// It never upscales.
-/// The output aspect matches the input.
+/// It never upscales, the aspect stays, and an image without pixels comes back as
+/// it went in.
 ///
-/// # Examples
 /// # Examples
 ///
 /// ```
@@ -193,15 +169,10 @@ pub fn cap_texture_side(image: DecodedImage) -> DecodedImage {
 /// assert_eq!((img.width().raw(), img.height().raw()), (0, 0));
 /// assert!(img.as_rgba().is_empty());
 /// ```
-///
-/// The function never upscales, and an image without pixels comes back as it
-/// went in.
 #[must_use]
 pub fn downscale_rgba(image: DecodedImage, long_side: LongSide) -> DecodedImage {
     let (width, height, data) = image.into_parts();
     let (w, h) = (width.raw(), height.raw());
-    // An image without pixels has nothing to resample, so it comes back as it
-    // went in.
     if w == 0 || h == 0 {
         return DecodedImage::from_exact(width, height, data);
     }
@@ -228,11 +199,8 @@ pub fn fitted(width: u32, height: u32, long_side: u32) -> (u32, u32) {
     )
 }
 
-/// Resample an RGBA8 buffer into a `nw` x `nh` buffer with the `fast_image_resize`
-/// SIMD path (Lanczos3).
-///
-/// The function allocates the output and leaves the input alone.
-/// Call it on a decode worker, never on the main thread.
+/// Resample an RGBA8 buffer into a `nw` x `nh` buffer with the
+/// `fast_image_resize` SIMD path (Lanczos3).
 ///
 /// # Panics
 ///
@@ -257,20 +225,14 @@ pub fn resample_rgba(rgba: &[u8], w: u32, h: u32, nw: u32, nh: u32) -> Vec<u8> {
 
 /// Downscale a borrowed RGBA8 buffer, and leave the input alone.
 ///
-/// [`downscale_rgba`] takes ownership, so a caller that still needs the
-/// source buffer would have to clone it.
-/// The grid decodes once and needs two sizes from that decode (thumb and
-/// full), and a clone of a 100 MP buffer costs hundreds of megabytes.
-/// This function copies no input pixels: the resizer only reads.
-///
-/// The function never upscales, and an image without pixels comes back as it
-/// went in.
-/// Below `long_side` the output is a plain copy of the input.
+/// [`downscale_rgba`] takes ownership, and the grid needs two sizes from one
+/// decode: a clone of a 100 MP buffer costs hundreds of megabytes. The resizer
+/// only reads, so no input pixel is copied.
 ///
 /// # Panics
 ///
-/// The function panics if `rgba` does not hold exactly
-/// `width * height * 4` bytes.
+/// The function panics if `rgba` does not hold exactly `width * height * 4`
+/// bytes.
 #[must_use]
 pub fn downscale_rgba_ref(
     rgba: &[u8],
@@ -279,8 +241,6 @@ pub fn downscale_rgba_ref(
     long_side: LongSide,
 ) -> DecodedImage {
     let (w, h) = (width.raw(), height.raw());
-    // An image without pixels has nothing to resample, so it comes back as it
-    // went in.
     if w == 0 || h == 0 {
         return DecodedImage::from_exact(width, height, Vec::new());
     }
@@ -312,16 +272,11 @@ mod tests {
 
     #[test]
     fn rgba_from_samples_replicates_gray_and_keeps_alpha() {
-        // One gray channel: the value reaches R, G and B, and alpha stays
-        // opaque.
         let img = rgba_from_samples(ImgW::new(2), ImgH::new(1), 1, &[0.0, 0.5]).expect("gray");
         assert_eq!(img.as_rgba(), [0, 0, 0, 255, 128, 128, 128, 255]);
-        // Gray plus alpha: the gray value replicates, and channel 1 carries
-        // the alpha.
         let img =
             rgba_from_samples(ImgW::new(1), ImgH::new(1), 2, &[1.0, 0.5]).expect("gray alpha");
         assert_eq!(img.as_rgba(), [255, 255, 255, 128]);
-        // RGB takes alpha = 1, and RGBA passes as it comes.
         let img = rgba_from_samples(ImgW::new(1), ImgH::new(1), 3, &[1.0, 0.0, 0.0]).expect("rgb");
         assert_eq!(img.as_rgba(), [255, 0, 0, 255]);
         let img =
@@ -339,7 +294,6 @@ mod tests {
 
     #[test]
     fn rgba_from_samples_caps_a_tall_framebuffer() {
-        // The conversion applies the texture cap like every other decode.
         let samples = vec![0.0f32; (MAX_TEXTURE_SIDE as usize + 1) * 4];
         let img = rgba_from_samples(ImgW::new(1), ImgH::new(MAX_TEXTURE_SIDE + 1), 4, &samples)
             .expect("tall");
@@ -352,17 +306,14 @@ mod tests {
             DecodedImage::new(ImgW::new(w), ImgH::new(h), vec![9; (w * h * 4) as usize])
                 .expect("sized")
         };
-        // Below the limit: the same buffer, untouched.
         let src = img(32, 16);
         let out = cap_texture_side(src.clone());
         assert_eq!((out.width(), out.height()), (ImgW::new(32), ImgH::new(16)));
         assert_eq!(out.as_rgba(), src.as_rgba());
-        // Over the limit: the long side lands exactly on the limit.
         let out = cap_texture_side(img(MAX_TEXTURE_SIDE + 1, 2));
         assert_eq!(out.width(), ImgW::new(MAX_TEXTURE_SIDE));
         assert_eq!(out.height(), ImgH::new(2));
         assert_eq!(out.as_rgba().len(), (MAX_TEXTURE_SIDE * 2 * 4) as usize);
-        // A tall image caps by height instead.
         let out = cap_texture_side(img(2, MAX_TEXTURE_SIDE + 1));
         assert_eq!(out.width(), ImgW::new(2));
         assert_eq!(out.height(), ImgH::new(MAX_TEXTURE_SIDE));
@@ -374,7 +325,6 @@ mod tests {
             DecodedImage::new(ImgW::new(w), ImgH::new(h), vec![7; (w * h * 4) as usize])
                 .expect("sized")
         };
-        // Above the cap: 800x200 with cap 64 -> 64x16.
         let img = src(800, 200);
         let out = downscale_rgba_ref(img.as_rgba(), img.width(), img.height(), LongSide::new(64));
         assert_eq!((out.width(), out.height()), (ImgW::new(64), ImgH::new(16)));
@@ -382,7 +332,6 @@ mod tests {
             (img.width(), img.height()),
             (ImgW::new(800), ImgH::new(200))
         );
-        // Below the cap: the output equals the borrowed input.
         let img = src(32, 16);
         let out = downscale_rgba_ref(img.as_rgba(), img.width(), img.height(), LongSide::new(64));
         assert_eq!((out.width(), out.height()), (ImgW::new(32), ImgH::new(16)));
@@ -399,7 +348,6 @@ mod tests {
                 .expect("sized");
             let out = cap_texture_side(img);
             let (ow, oh) = (out.width().raw(), out.height().raw());
-            // A small image comes back untouched.
             proptest::prop_assert!((ow, oh) == (w, h));
             proptest::prop_assert_eq!(out.as_rgba().len(), 4 * ow as usize * oh as usize);
         }

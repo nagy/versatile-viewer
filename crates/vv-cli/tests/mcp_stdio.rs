@@ -1,13 +1,7 @@
 //! End-to-end test for the MCP stdio transport.
 //!
-//! The test re-runs its own binary as a child in child mode.
-//! The child calls [`vv_mcp::mcp::spawn`] and parks, so the real
-//! stdin and stdout wiring is exercised without a window.
-//! The parent writes protocol frames to the child's stdin and reads the
-//! responses from its stdout.
-//!
-//! The harness prints its own lines to the child's stdout, so the reader
-//! skips every line that is not a JSON object.
+//! The test re-runs its own binary as a child in child mode, so the real stdin
+//! and stdout wiring is exercised without a window.
 
 use std::{
     env,
@@ -27,8 +21,8 @@ const TEST_NAME: &str = "stdio_serves_discover_and_the_tool_list";
 
 /// The sink of the child process.
 ///
-/// No window exists in this test, so the sink reports a blank view and refuses
-/// every picture: the transport is what this test proves.
+/// No window exists here, so the sink refuses every picture: the transport is
+/// what this test proves.
 struct NoView;
 
 impl vv_mcp::mcp::Sink for NoView {
@@ -123,8 +117,8 @@ fn maybe_run_as_child() -> bool {
         return false;
     }
     vv_mcp::mcp::spawn(NoView).expect("spawn the MCP server");
-    // The server thread owns stdin.
-    // Parking keeps the process alive until the parent kills it.
+    // The server thread owns stdin, and parking keeps the process alive until
+    // the parent kills it.
     std::thread::sleep(Duration::from_secs(30));
     true
 }
@@ -196,9 +190,8 @@ fn stdio_serves_discover_and_the_tool_list() {
         ]
     );
 
-    // A display list crosses the real pipe: the fields of the document reach
-    // the sink, and the sink's refusal comes back as a tool result rather than
-    // a protocol error.
+    // A display list crosses the real pipe: the sink's refusal comes back as a
+    // tool result rather than a protocol error.
     let scene = round_trip(
         &mut writer,
         &mut reader,

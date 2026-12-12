@@ -3,12 +3,11 @@
 //!
 //! A discrete step must repeat while its key stays down, and the X server
 //! repeats only the key that went down last, so a hold of two keys cannot ride
-//! one platform repeat. The mouse side buttons repeat nothing at all.
-//! This module keeps one schedule per key, from the delay and rate values that
-//! `xset r rate` configures, so each held key fires on its own clock.
-//! The module reads these values once from `xset q`.
-//! It falls back to the Xorg defaults (660 ms delay, 20 repeats/s) when it
-//! cannot read them (Wayland, no X).
+//! one platform repeat; the mouse side buttons repeat nothing at all. This
+//! module keeps one schedule per key, from the delay and rate that
+//! `xset r rate` configures, so each held key fires on its own clock. It reads
+//! them once from `xset q`, and falls back to the Xorg defaults (660 ms delay,
+//! 20 repeats/s) when it cannot (Wayland, no X).
 //!
 //! The grid selection steps on the platform repeat flag instead, because a
 //! selection step is a one-shot move and reads one key alone.
@@ -18,7 +17,8 @@ use std::{process::Command, sync::OnceLock, time::Duration};
 use crate::dim::Rate;
 
 /// The initial delay and the repeat rate for key auto-repeat.
-/// The function reads these values once, on first use.
+///
+/// The values are read from the X server once, on first use.
 #[must_use]
 pub fn settings() -> (Duration, Rate) {
     static CACHE: OnceLock<(Duration, Rate)> = OnceLock::new();
@@ -26,6 +26,7 @@ pub fn settings() -> (Duration, Rate) {
 }
 
 /// Per-key auto-repeat state.
+///
 /// Feed it once per frame with `tick`.
 #[derive(Debug, Clone, Copy, Default)]
 pub struct RepeatState {
@@ -34,15 +35,14 @@ pub struct RepeatState {
 }
 
 impl RepeatState {
-    /// Feed this key's state once per frame.
+    /// Feed this key's state once per frame and report whether the action
+    /// fires.
     ///
-    /// `edge`: the press event of this frame reports the key, which catches a
-    /// tap that begins and ends inside one frame.
-    /// `down`: the key is held now.
-    /// `now`: the viewer's clock, in seconds since it started.
-    /// The function returns true exactly when the action fires.
-    /// It fires on the initial press.
-    /// It then fires every 1/rate seconds after the hold outlasts the delay.
+    /// `edge` marks the press event of this frame, which catches a tap that
+    /// begins and ends inside one frame, `down` is the key held now, and `now`
+    /// the viewer's clock in seconds since it started.
+    /// The action fires on the initial press, then every 1/rate seconds after
+    /// the hold outlasts the delay.
     ///
     /// # Examples
     ///
@@ -75,9 +75,8 @@ impl RepeatState {
             return false;
         }
         if now >= self.next {
-            // Schedule relative to the last fire (not to `now`).
-            // The repeats then stay at the configured rate.
-            // The code never fires twice in one frame.
+            // Schedule from the last fire and not from `now`, so the repeats
+            // stay at the configured rate and never fire twice in one frame.
             self.next = (self.next + 1.0 / f64::from(rate.raw()).max(0.001)).max(now);
             return true;
         }
@@ -86,8 +85,8 @@ impl RepeatState {
 }
 
 /// Ask the X server for its keyboard auto-repeat settings.
-/// The command `xset q` shows these values.
-/// The command `xset r rate delay rate` sets them.
+///
+/// `xset q` shows these values and `xset r rate delay rate` sets them.
 fn xset_settings() -> Option<(Duration, Rate)> {
     let out = Command::new("xset").arg("q").output().ok()?;
     if !out.status.success() {
@@ -111,8 +110,8 @@ fn xset_settings() -> Option<(Duration, Rate)> {
     }
 }
 
-/// The first integer after `key` on this line.
-/// "    auto repeat delay:  660    repeat rate:  20" becomes 660.
+/// The first integer after `key` on this line, so
+/// `auto repeat delay:  660    repeat rate:  20` answers 660.
 fn num_after(line: &str, key: &str) -> Option<u32> {
     let rest = line.split_once(key)?.1;
     let num: String = rest
@@ -131,20 +130,18 @@ mod tests {
     fn repeat_fires_on_edge_then_at_rate() {
         let mut st = RepeatState::default();
         let (d, r) = (Duration::from_millis(660), Rate::new(20.0));
-        assert!(st.tick(true, true, 0.0, d, r)); // initial press fires
-        assert!(!st.tick(false, true, 0.1, d, r)); // held, before delay
+        assert!(st.tick(true, true, 0.0, d, r));
+        assert!(!st.tick(false, true, 0.1, d, r));
         assert!(!st.tick(false, true, 0.65, d, r));
-        assert!(st.tick(false, true, 0.67, d, r)); // first repeat past delay
+        assert!(st.tick(false, true, 0.67, d, r));
         assert!(!st.tick(false, true, 0.70, d, r));
-        assert!(st.tick(false, true, 0.72, d, r)); // next repeat 1/20 s later
-        assert!(!st.tick(false, false, 0.8, d, r)); // released: nothing
-        assert!(st.tick(true, true, 1.0, d, r)); // fresh press fires again
+        assert!(st.tick(false, true, 0.72, d, r));
+        assert!(!st.tick(false, false, 0.8, d, r));
+        assert!(st.tick(true, true, 1.0, d, r));
     }
 
     #[test]
     fn repeat_press_release_within_one_frame() {
-        // Edge caught by the event queue fires once even though the key is
-        // already up when the frame polls it.
         let mut st = RepeatState::default();
         assert!(st.tick(
             true,
@@ -171,16 +168,13 @@ mod tests {
 
     #[test]
     fn repeat_never_fires_without_an_edge() {
-        // Without an observed press edge the key does not count as held.
-        // No repeat then fires.
-        // The first edge starts the cycle.
         let mut st = RepeatState::default();
         let (d, r) = (Duration::from_millis(660), Rate::new(20.0));
         assert!(!st.tick(false, true, 0.0, d, r));
         assert!(!st.tick(false, true, 10.0, d, r));
         assert!(st.tick(true, true, 10.0, d, r));
         assert!(!st.tick(false, true, 10.5, d, r));
-        assert!(st.tick(false, true, 10.7, d, r)); // delay elapsed
+        assert!(st.tick(false, true, 10.7, d, r));
     }
 
     #[test]

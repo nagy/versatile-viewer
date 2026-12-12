@@ -1,9 +1,6 @@
-// Pixel and coordinate math lives in f32 (window and source units) and
-// indices in usize and u32.
-// The casts between them belong to that boundary.
-// Every value here (window pixels, texture dimensions) stays far below
-// the f32 exact-integer range.
-// The pedantic cast lints are therefore noise.
+// Pixel and coordinate math lives in f32 and indices in usize and u32; every
+// value here stays far below the f32 exact-integer range, so the pedantic cast
+// lints are noise.
 #![allow(
     clippy::cast_precision_loss,
     clippy::cast_possible_truncation,
@@ -31,7 +28,6 @@ pub mod gpu;
 pub mod render;
 pub mod texture;
 
-// The layers below, named through this crate as well, so one `crate::dim` path
-// serves a module of this crate and a caller of it.
+// One `crate::dim` path serves a module of this crate and a caller of it.
 pub use vv_core::{dim, draw, region, scene};
 pub use vv_pixels::{DecodedImage, MAX_TEXTURE_SIDE, downscale_rgba, error};

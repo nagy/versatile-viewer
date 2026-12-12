@@ -1,56 +1,36 @@
 //! The few-byte placeholder of a grid thumbnail (`ThumbHash`).
 //!
-//! A `ThumbHash` holds the low-frequency half of a DCT of a thumbnail: a
-//! luminance plane, a coarser colour plane and an optional alpha plane.
-//! The payload is 5 to 32 bytes, so it fits in the fixed header of a cache
-//! entry (see the thumbnail cache of `vv-source`).
-//! A warm launch therefore paints every cell from a header read of 81 bytes
-//! and a DCT render of 32 px, instead of a JPEG XL decode of 512 px.
+//! A `ThumbHash` holds the low-frequency half of a DCT: a luminance plane, a
+//! coarser colour plane and an optional alpha plane, 5 to 32 bytes in all, so it
+//! fits a cache entry's fixed header. A warm launch paints a cell from an 81-byte
+//! header read and a 32 px DCT render, where a cold one decodes a 512 px JPEG XL.
 //!
-//! The format comes from Evan Wallace: <https://evanw.github.io/thumbhash/>.
-//! The crate is `thumbhash` (MIT, pure Rust, no dependencies).
-//!
-//! Encode and render both run on a decode worker, never on the main thread.
-//! The worker that renders the image uploads its texture, so the main thread
-//! copies no pixels.
-//!
-//! The placeholder is a cosmetic hint, so every failure answers `None` and
-//! the grid keeps its plain grey cell.
-//! A cold launch has no cache entry, so it has no placeholder either.
+//! The format is Evan Wallace's: <https://evanw.github.io/thumbhash/>.
+//! Encode and render run on a decode worker. Every failure answers `None`, so the
+//! grid keeps its plain grey cell.
 
 use crate::{
     DecodedImage,
     dim::{ImgH, ImgW, LongSide},
 };
 
-/// The largest `ThumbHash` the format defines.
-/// The encoder produces at most 32 bytes, and a longer payload means a
-/// corrupt entry.
+/// The largest `ThumbHash` the format defines; a longer payload is corrupt.
 pub const MAX_BYTES: usize = 32;
 
 /// The long side of the rendered placeholder texture.
 ///
-/// The DCT render lands at about 32 px, and the GPU scales it to a whole grid
-/// cell.
-/// A Lanczos upscale to this size keeps the bilinear filter from showing the
-/// block grid of the raw render, and a 64 px RGBA texture still costs only
-/// 16 KB.
+/// The DCT render lands at about 32 px, so a Lanczos upscale to this size keeps
+/// the bilinear filter from showing the block grid; 64 px RGBA still costs 16 KB.
 pub const RENDER_LONG_SIDE: LongSide = LongSide::new(64);
 
 /// The long side of the encoder input.
 ///
-/// The `ThumbHash` encoder asserts an input of 100 px or less per side, so the
-/// code downscales the thumb first.
-/// Beyond 100 px the encoder adds no detail.
+/// The encoder asserts 100 px or less per side, and beyond that it adds no detail.
 const ENCODE_LONG_SIDE: LongSide = LongSide::new(100);
 
-/// The placeholder payload of one image.
-///
-/// The type stores a fixed array, so it stays `Copy` and fits in the cache
-/// header without a heap allocation.
+/// The placeholder payload of one image, small enough to stay `Copy`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Placeholder {
-    /// The number of meaningful bytes in `bytes`.
     len: u8,
     /// The `ThumbHash`, padded with zeros past `len`.
     bytes: [u8; MAX_BYTES],
@@ -59,8 +39,7 @@ pub struct Placeholder {
 impl Placeholder {
     /// A placeholder from a stored payload.
     ///
-    /// An empty payload (no placeholder) and an over-long payload (a corrupt
-    /// entry) both answer `None`.
+    /// An empty payload and an over-long one both answer `None`.
     #[must_use]
     pub fn from_bytes(bytes: &[u8]) -> Option<Self> {
         let len = u8::try_from(bytes.len()).ok().filter(|n| {
@@ -72,20 +51,18 @@ impl Placeholder {
         Some(Self { len, bytes: out })
     }
 
-    /// The stored payload.
     #[must_use]
     pub fn as_bytes(&self) -> &[u8] {
         self.bytes.get(..usize::from(self.len)).unwrap_or_default()
     }
 
-    /// The payload length in bytes.
     #[must_use]
     pub fn len(&self) -> usize {
         usize::from(self.len)
     }
 
-    /// A placeholder always holds at least one byte, so this answers false.
-    /// It exists beside [`Self::len`], as the standard library pairing asks.
+    /// Always false, because a placeholder holds at least one byte. It exists beside
+    /// [`Self::len`], as the standard pairing asks.
     #[must_use]
     pub const fn is_empty(&self) -> bool {
         false
@@ -93,11 +70,9 @@ impl Placeholder {
 
     /// Encode the placeholder of `image`.
     ///
-    /// The function downscales the input to `ENCODE_LONG_SIDE` first, which
-    /// the encoder requires and which costs one SIMD resize.
-    /// Run this on a decode worker.
-    /// A payload that exceeds [`MAX_BYTES`] answers `None`: the cache entry
-    /// then carries no placeholder, and the grid keeps its grey cell.
+    /// The input is downscaled to `ENCODE_LONG_SIDE` first, which the encoder
+    /// requires. A payload past [`MAX_BYTES`] answers `None`, and the grid keeps its
+    /// grey cell.
     #[must_use]
     pub fn encode(image: &DecodedImage) -> Option<Self> {
         let small = crate::downscale_rgba_ref(
@@ -116,10 +91,9 @@ impl Placeholder {
 
     /// Render the placeholder into a small RGBA8 texture source.
     ///
-    /// The code renders the DCT at its natural size and upscales it to
-    /// [`RENDER_LONG_SIDE`], so the GPU bilinear filter smooths a 64 px source
-    /// and not the raw 32 px grid.
-    /// Run this and the upload of its texture on one decode worker.
+    /// The DCT renders at its natural size and is upscaled to [`RENDER_LONG_SIDE`],
+    /// so the GPU bilinear filter smooths 64 px and not the raw 32 px grid. The
+    /// upload belongs on the same decode worker.
     #[must_use]
     pub fn render(&self) -> Option<DecodedImage> {
         let (w, h, rgba) = thumbhash::thumb_hash_to_rgba(self.as_bytes()).ok()?;
@@ -145,7 +119,6 @@ impl Placeholder {
 mod tests {
     use super::*;
 
-    /// A smooth colour ramp at `w` x `h`, with every alpha channel opaque.
     fn ramp(w: u32, h: u32) -> DecodedImage {
         let mut data = Vec::with_capacity((w * h * 4) as usize);
         for y in 0..h {
@@ -161,7 +134,6 @@ mod tests {
         DecodedImage::from_exact(ImgW::new(w), ImgH::new(h), data)
     }
 
-    /// The average RGBA of a buffer, per channel.
     fn average(img: &DecodedImage) -> [f32; 4] {
         let mut sum = [0.0; 4];
         for px in img.as_rgba().as_chunks::<4>().0 {

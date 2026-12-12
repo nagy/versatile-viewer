@@ -29,9 +29,6 @@ use x11rb::{
 /// A host resizes the container it created, and X sends that `ConfigureNotify`
 /// to the container: the child window the viewer draws into never hears about
 /// it, and a clip is all it would see.
-/// The pane therefore reads the parent geometry itself, like `mpv --wid` does,
-/// at a rate that costs one X round trip per poll and shows no lag on a
-/// splitter drag.
 pub const PANE_POLL: Duration = Duration::from_millis(50);
 
 /// The X11 window a host handed to `--wid`.
@@ -97,7 +94,7 @@ pub enum PaneError {
 /// The host window an embedded pane fills.
 ///
 /// One X connection, one parent id, and the last size this pane acted on, so an
-/// unchanged host costs one round trip and no resize request.
+/// unchanged host pays one round trip and no resize request.
 pub struct PaneGeometry {
     conn: RustConnection,
     parent: Window,
@@ -169,7 +166,6 @@ mod tests {
         // Zero names no window, and X11 never issues it.
         assert_eq!(Wid::parse("0"), None);
         assert_eq!(Wid::parse("0x0"), None);
-        // Not a number, or not a number in either base.
         assert_eq!(Wid::parse("zz"), None);
         assert_eq!(Wid::parse(""), None);
         assert_eq!(Wid::parse("0x"), None);

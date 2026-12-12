@@ -5,8 +5,7 @@
 //! book reads: a cover page alone in the right slot of the first spread, then
 //! the pages in pairs, each spread stacked directly under the one before.
 //! The whole book is a single [`Surface`] plane, so the loader, the fit, the
-//! pan, the turn and the visible-region patch treat it as one tall picture,
-//! with no change.
+//! pan, the turn and the visible-region patch treat it as one tall picture.
 //!
 //! Every spread measures the widest and tallest page of the document, doubled
 //! plus [`GUTTER`], so the pages of one spread line up in two columns down the
@@ -26,8 +25,9 @@
 //! A listed book answers the pages a box reaches and never the whole plane
 //! ([`BookSurface::display_box`]): the plane of a manual is every page of it, so
 //! a list of the plane would be the document, while a list of the box a window
-//! shows is a spread and the ink beside it. The image view asks for the box its
-//! frame shows, so a hundred page manual costs what a two page article costs.
+//! shows is a spread and the ink beside it.
+//! The image view asks for the box its frame shows, so a hundred page manual
+//! costs what a two page article costs.
 //!
 //! The grid never uses this wrapper: a cell shows page 0 and nothing else.
 //!
@@ -65,15 +65,10 @@ pub const COVER_ON_RIGHT: bool = true;
 ///
 /// The gap stays part of the book, so the pair reads as two pages and the
 /// window background shows through.
-/// A page render rounds its own pixel size, so the gap measures about one
-/// screen pixel at a fit view of an A4 document and never more: half a point
-/// stays a hairline at that scale.
 pub const GUTTER: f32 = 0.5;
 
-/// The gap between two spreads, in points.
-///
-/// Zero stacks the spreads edge to edge, so the pages touch and the book reads
-/// as one continuous sheet.
+/// The gap between two spreads, in points, so the pages touch and the book
+/// reads as one continuous sheet.
 pub const ROW_GAP: f32 = 0.0;
 
 /// The slots of one spread, left and right.
@@ -82,8 +77,8 @@ pub const SLOTS: usize = 2;
 /// The most output pixels one render makes.
 ///
 /// A page backend clamps a huge render on its own, and two pages that clamp
-/// apart would disagree in size, so the book clamps first and paints every
-/// page at the one scale that fits.
+/// apart would disagree in size, so the book clamps first and paints every page
+/// at the one scale that fits.
 pub const MAX_RENDER_PIXELS: f32 = 64.0 * 1024.0 * 1024.0;
 
 /// A multi-plane source shown as a column of book spreads.
@@ -91,13 +86,11 @@ pub const MAX_RENDER_PIXELS: f32 = 64.0 * 1024.0 * 1024.0;
 /// See the [module documentation](self).
 pub struct BookSurface {
     inner: Arc<dyn Surface>,
-    /// The widest and tallest page of the document, which sizes one spread.
+    /// The widest page of the document, which sizes one slot.
     slot: Size,
     /// The whole book in points: a column of spreads.
     canvas: Size,
-    /// How many spreads the book stacks.
     rows: usize,
-    /// Base units per point, so the whole book at scale 1.0 fits one texture.
     units_per_point: f32,
 }
 
@@ -224,9 +217,7 @@ impl BookSurface {
     }
 
     /// The first spread, in base units: the cover page alone, in the right
-    /// slot.
-    ///
-    /// This is the box a fresh open frames, so the cover page shows whole.
+    /// slot, which is the box a fresh open frames.
     #[must_use]
     pub fn first_spread(&self) -> Size {
         Size {
@@ -260,10 +251,7 @@ impl BookSurface {
     }
 
     /// The top-left corner of a page of `size` inside slot `side` of `row`, in
-    /// points.
-    ///
-    /// The page centers in its slot, so a narrower page leaves an even border
-    /// on both sides.
+    /// points: the page centers in its slot.
     fn page_origin(&self, row: usize, side: usize, size: Size) -> (f32, f32) {
         let slot_x = side as f32 * (self.slot.w + GUTTER);
         let slot_y = row as f32 * (self.slot.h + ROW_GAP);
@@ -276,9 +264,8 @@ impl BookSurface {
     /// The slot page `page` fills, in base units, or `None` when the document
     /// holds no such page.
     ///
-    /// The page centers in its slot and keeps its own size, so the box is the
-    /// one [`Self::paint`] draws it in: the caller that holds a page-sized
-    /// picture can put it where the page will land.
+    /// The box is the one [`Self::paint`] draws the page in, so the caller that
+    /// holds a page-sized picture can put it where the page will land.
     #[must_use]
     fn page_slot(&self, page: usize) -> Option<Crop> {
         if page >= self.inner.plane_count() {
@@ -418,8 +405,7 @@ impl Surface for BookSurface {
     ///
     /// A page outside `part` is a page no window this list is asked for can
     /// show, so leaving it out is what keeps a five hundred page manual as cheap
-    /// as a two page article: the list holds a spread and the ink beside it, not
-    /// the document.
+    /// as a two page article.
     /// A page inside `part` that answers no list still keeps the book a raster
     /// for this part, because a list that dropped it would show a hole the raster
     /// would have filled.
@@ -483,7 +469,6 @@ impl Surface for BookSurface {
     }
 }
 
-/// The overlap of two regions, or `None` when they miss.
 fn intersect(a: Crop, b: Crop) -> Option<Crop> {
     let x = a.min_x().max(b.min_x());
     let y = a.min_y().max(b.min_y());
@@ -579,7 +564,6 @@ mod tests {
         let b = book(vec![(100.0, 200.0), (120.0, 180.0)]);
         assert_eq!(b.units_per_point(), 1.0);
         assert_eq!(b.rows(), 2);
-        // Three rows of the tallest page, two slots of the widest page.
         assert_eq!(
             b.bounds(0).unwrap(),
             Size {
@@ -602,9 +586,7 @@ mod tests {
         // Row 0: the left slot stays transparent, the cover paints.
         assert_eq!(pixel(&img, 10, 100), [0, 0, 0, 0]);
         assert_eq!(pixel(&img, 110, 100), [10, 0, 0, 255]);
-        // The gutter stays transparent.
         assert_eq!(pixel(&img, 100, 100), [0, 0, 0, 0]);
-        // Row 1: pages 1 and 2, one under the cover spread.
         assert_eq!(pixel(&img, 10, 300), [20, 0, 0, 255]);
         assert_eq!(pixel(&img, 110, 300), [30, 0, 0, 255]);
     }
@@ -623,7 +605,6 @@ mod tests {
         assert_eq!((img.width().raw(), img.height().raw()), (30, 200));
         assert_eq!(pixel(&img, 0, 100), [20, 0, 0, 255]);
         assert_eq!(pixel(&img, 29, 100), [30, 0, 0, 255]);
-        // A window down the right column sees the page of the last row.
         let down = region::crop(150.0, 380.0, 50.0, 20.0);
         let img = b.render(View::region(0, down, 1.0)).unwrap();
         assert_eq!(pixel(&img, 10, 10), [30, 0, 0, 255]);
@@ -649,8 +630,8 @@ mod tests {
         let img = b.render_whole(0, 1.0).unwrap();
         assert_eq!(img.height().raw(), MAX_TEXTURE_SIDE);
         assert!(img.width().raw() < img.height().raw());
-        // The patch at a settled zoom converts back to points, so the page
-        // backend rasterizes 100 x 100 points of text.
+        // The patch converts back to points, so the backend rasterizes 100 x 100
+        // points of text.
         let region = region::crop(
             0.0,
             0.0,
@@ -677,8 +658,8 @@ mod tests {
 
     #[test]
     fn a_page_names_the_slot_it_fills() {
-        // Page 0 is the cover, alone in the right slot of row 0; then pages 1
-        // and 2 share row 1, and page 3 sits alone in the left slot of row 2.
+        // Page 0 is the cover; pages 1 and 2 share row 1, and page 3 sits alone
+        // in the left slot of row 2.
         let b = book(vec![(100.0, 200.0); 4]);
         let cover = b.page_box(0).unwrap();
         assert_eq!(
@@ -704,7 +685,7 @@ mod tests {
     #[test]
     fn a_narrow_page_centers_in_its_slot() {
         // Every slot measures the widest page, so page 0 leaves an even border
-        // on both sides of the right slot, and its own size stays whole.
+        // inside the right slot, and its own size stays whole.
         let b = book(vec![(50.0, 200.0), (100.0, 200.0)]);
         assert_eq!(
             b.page_box(0).unwrap(),
@@ -715,7 +696,6 @@ mod tests {
     #[test]
     fn the_opening_box_is_the_first_spread() {
         let b = book(vec![(612.0, 792.0), (612.0, 792.0)]);
-        // The whole plane stacks two spreads, so it stands twice as tall.
         assert_eq!(
             b.bounds(0).unwrap(),
             Size {
@@ -738,8 +718,8 @@ mod tests {
         let b = book(vec![(100.0, 200.0), (120.0, 180.0), (100.0, 200.0)]);
         assert_eq!(b.spread_count(), 2);
         let first = b.spread_box(0).unwrap();
-        // The widest page of the document sizes both slots, so the spread
-        // spans two of them plus the gutter.
+        // The widest page of the document sizes both slots, so the spread spans
+        // two of them plus the gutter.
         assert_eq!(
             first,
             region::crop(0.0, 0.0, 120.0 * SLOTS as f32 + GUTTER, 200.0)
@@ -750,7 +730,6 @@ mod tests {
             region::crop(0.0, 200.0, 120.0 * SLOTS as f32 + GUTTER, 200.0)
         );
         assert!(b.spread_box(2).is_none());
-        // The opening box agrees with the first spread.
         assert_eq!(
             b.open_box(0).unwrap(),
             Size {
@@ -794,8 +773,6 @@ mod tests {
         );
         assert_eq!(pixel(&cover, 10, 100), [0, 0, 0, 0]);
         assert_eq!(pixel(&cover, 110, 100), [10, 0, 0, 255]);
-        // One step down shows the pair of pages 1 and 2, and the next step the
-        // pair of pages 3 and 4.
         let pair = b
             .render(View::region(0, window(spread_pan(1)), scale))
             .unwrap();
@@ -853,14 +830,9 @@ mod tests {
 
     /// Every page a box reaches lands in its own slot, in base units.
     ///
-    /// A page's list is in points and its slot in base units, so the placement
-    /// converts the page's own units and only then moves it: the scale belongs
-    /// innermost, where it turns points into base units, and the move is already
-    /// in base units. A placement that scales the slot too — or that moves
-    /// before it scales — multiplies every page's offset by `units_per_point`
-    /// once more, and a tall book then stacks its pages near the first spread.
-    /// A book of a few short pages bakes `units_per_point` to 1.0, where both
-    /// readings agree, so the fixture is tall enough to bake a smaller one.
+    /// A book of a few short pages bakes `units_per_point` to 1.0, where a
+    /// wrong placement of the scale agrees with the right one, so the fixture
+    /// is tall enough to bake a smaller one.
     #[test]
     fn a_listed_book_places_every_page_in_its_slot() {
         let pages = vec![(100.0, 600.0); 40];
@@ -905,9 +877,6 @@ mod tests {
         }
     }
 
-    /// A book answers no list for its plane, and a list of the pages a box
-    /// reaches for a box: a five hundred page manual costs a spread and not the
-    /// document.
     #[test]
     fn a_book_lists_the_pages_a_box_reaches() {
         let pages = vec![(100.0, 150.0); 300];
@@ -921,9 +890,8 @@ mod tests {
             "a list of the whole plane is the whole document, which a book does not answer"
         );
 
-        // A box inside the third spread, clear of the boundary it shares with the
-        // spread above it: a spread is two pages, so the list holds both of them
-        // and no page of the spreads before or after.
+        // A box inside the third spread, clear of the boundary it shares with
+        // the spread above it.
         let spread = book.spread_box(3).expect("a spread");
         let inside = region::crop(
             spread.min_x(),
@@ -963,8 +931,6 @@ mod tests {
         assert_eq!(landed, slots, "the spread lands in its own slots");
     }
 
-    /// One page inside the box that a list cannot express keeps the book a
-    /// raster for that box, because a list without that page is not the book.
     #[test]
     fn one_unlisted_page_keeps_the_book_a_raster() {
         /// A source whose second page answers no list.

@@ -18,20 +18,18 @@
 //! # The list is in paint order
 //!
 //! [`Primitive::PushClip`] and [`Primitive::PushLayer`] open a scope that the
-//! matching `Pop` closes, the way a display list reads in every painter: a
-//! backend walks its tree once and appends, and the renderer replays. A clip and
-//! a layer nest in the same sequence, so no primitive carries an index into a
-//! side table.
+//! matching `Pop` closes, so a backend walks its tree once and appends and the
+//! renderer replays. A clip and a layer nest in the same sequence, so no
+//! primitive carries an index into a side table.
 //!
 //! # The list crosses the wire
 //!
-//! Every type here derives `serde`, because a producer in another process
-//! writes a list and a viewer reads it: the `scene_file` module of `vv-source`
-//! holds the document that wraps one, and `docs/adr/0008` records the decision.
+//! Every type here derives `serde`, because a producer in another process writes
+//! a list and a viewer reads it: the `scene_file` module of `vv-source` holds the
+//! document that wraps one, and `docs/adr/0008` records the decision.
 //! [`Primitive::Image`] is the one leaf that stays off the wire, because it
-//! carries a [`DecodedImage`] and a picture is bytes rather than a shape; a
-//! document that states one is refused by name, and a list that holds one does
-//! not serialise.
+//! carries a [`DecodedImage`] and a picture is bytes rather than a shape; a list
+//! that holds one does not serialise.
 //! Every struct and every struct variant denies an unknown field, so a producer
 //! and a viewer agree on the whole shape of what they exchange or on nothing.
 //!
@@ -88,11 +86,8 @@ pub struct Stop {
 /// What a gradient does past its last stop.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Spread {
-    /// The last color holds.
     Pad,
-    /// The ramp starts again.
     Repeat,
-    /// The ramp runs backwards.
     RepeatMirror,
 }
 
@@ -100,7 +95,6 @@ pub enum Spread {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub enum Paint {
-    /// One color over the whole shape.
     Solid(Color),
     /// A ramp from `from` to `to`, both in surface units.
     Linear {
@@ -110,15 +104,13 @@ pub enum Paint {
         to: (f64, f64),
         /// The stops, in increasing order of offset.
         stops: Arc<[Stop]>,
-        /// What the ramp does past its last stop.
         spread: Spread,
     },
     /// A ramp from an inner circle to an outer one.
     ///
     /// The circles are in the ramp's own space, which the `transform` maps onto
     /// the plane, so a radial that squashes its two circles differently keeps
-    /// them circles here and puts the squash in the transform, where a renderer
-    /// draws the ellipse it names.
+    /// them circles here and puts the squash in the transform.
     Radial {
         /// The center of the outer circle, in the ramp's own space.
         center: (f64, f64),
@@ -132,7 +124,6 @@ pub enum Paint {
         transform: Affine,
         /// The stops, in increasing order of offset.
         stops: Arc<[Stop]>,
-        /// What the ramp does past its last stop.
         spread: Spread,
     },
 }
@@ -140,11 +131,10 @@ pub enum Paint {
 impl Paint {
     /// This paint placed by `at`.
     ///
-    /// A solid colour has nowhere to go, but a ramp is geometry, so a list that
-    /// moves whole — a book places one list per page — moves its ramps as well.
-    /// A linear ramp's two points are in surface units, so `at` moves them; a
-    /// radial keeps its circles in its own space, so `at` composes with that
-    /// space and a squash the shading named stays a squash.
+    /// A ramp is geometry, so a list that moves whole — a book places one list
+    /// per page — moves its ramps as well. A linear ramp's two points are in
+    /// surface units, so `at` moves them; a radial keeps its circles in its own
+    /// space, so `at` composes with that space and a squash stays a squash.
     #[must_use]
     pub fn placed(&self, at: Affine) -> Self {
         match self {
@@ -181,7 +171,6 @@ impl Paint {
     }
 }
 
-/// A surface point of a ramp, placed by `at`.
 fn placed_point(at: Affine, point: (f64, f64)) -> (f64, f64) {
     let placed = at * kurbo::Point::new(point.0, point.1);
     (placed.x, placed.y)
@@ -194,9 +183,7 @@ fn placed_point(at: Affine, point: (f64, f64)) -> (f64, f64) {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Stroke {
-    /// The width, the caps, the joins and the dashes.
     pub style: kurbo::Stroke,
-    /// The paint of the outline.
     pub paint: Paint,
 }
 
@@ -222,7 +209,6 @@ pub struct PlacedGlyph {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct GlyphRun {
-    /// The font file's bytes.
     pub font: Arc<[u8]>,
     /// The face inside the file, or 0 for a single font.
     pub face: u32,
@@ -243,13 +229,10 @@ pub struct GlyphRun {
 pub enum Primitive {
     /// A filled rectangle.
     ///
-    /// The shape most documents spend their paper on, and the one a treemap
-    /// needs. It carries no transform, so a producer states where it lands
-    /// directly.
+    /// It carries no transform, so a producer states where it lands directly.
     Rect {
         /// The rectangle, in surface units.
         rect: Rect,
-        /// The fill.
         paint: Paint,
     },
     /// A filled and stroked path.
@@ -267,13 +250,11 @@ pub enum Primitive {
     },
     /// A picture placed in the plane.
     ///
-    /// This is the leaf that everything else falls back to: an embedded image
-    /// inside a document, one label of a treemap, and a subtree whose
-    /// compositing the renderer cannot express.
-    /// The leaf stays off the wire: a picture is bytes and the document that
-    /// would carry them is a picture format, not a scene. A document that names
-    /// this variant is refused, so a producer cannot hand over a list that
-    /// half-paints.
+    /// The leaf that everything else falls back to: an embedded image inside a
+    /// document, one label of a treemap, and a subtree whose compositing the
+    /// renderer cannot express. It stays off the wire, because a picture is
+    /// bytes and the document that would carry them is a picture format, not a
+    /// scene; a producer cannot hand over a list that half-paints.
     #[serde(skip)]
     Image {
         /// The pixels, and their extents.
@@ -286,11 +267,9 @@ pub enum Primitive {
     /// The shapes come from the font rather than from a raster, so text stays
     /// sharp at any zoom and needs no picture per label.
     Glyphs {
-        /// The font, the size and the placed glyphs.
         run: GlyphRun,
         /// Where the run's own origin lands in surface units.
         transform: Affine,
-        /// The fill of every glyph.
         paint: Paint,
     },
     /// Open a clip for everything up to the matching [`Self::PopClip`].
@@ -321,13 +300,11 @@ impl Primitive {
     /// This primitive placed by `at`, in the units of a plane of its own.
     ///
     /// A list is written for one plane, so a caller that stacks several of them
-    /// — a book places one list per page — moves each one whole.
-    /// A transform on the primitive takes `at` on the left, and a ramp inside a
-    /// paint moves with it (see [`Paint::placed`]), because a ramp is written in
-    /// the units of the plane its list was built for.
-    /// A [`Self::Rect`] carries no transform of its own, so a placed rect is a
-    /// path in the shape of that rect with `at` around it: the same leaf, in the
-    /// one form that can be moved.
+    /// — a book places one list per page — moves each one whole. A transform on
+    /// the primitive takes `at` on the left, and a ramp inside a paint moves
+    /// with it (see [`Paint::placed`]). A [`Self::Rect`] carries no transform of
+    /// its own, so a placed rect answers a path in the shape of that rect with
+    /// `at` around it: the same leaf, in the one form that can be moved.
     #[must_use]
     pub fn placed(&self, at: Affine) -> Self {
         match self {
@@ -426,11 +403,6 @@ mod tests {
     use super::*;
     use crate::dim::{ImgH, ImgW};
 
-    /// A placed primitive carries the placement, one way or another.
-    ///
-    /// A list is written for one plane, and a caller that stacks several of them
-    /// — a book stacks one page per slot — moves each one whole, so the shape
-    /// has to land where `at` puts it and keep the paint it had.
     #[test]
     fn a_placed_primitive_moves_with_its_plane() {
         let at = Affine::scale(2.0) * Affine::translate((10.0, 20.0));
@@ -455,8 +427,6 @@ mod tests {
         assert_eq!(transform, at * own, "the placement goes on the left");
         assert_eq!(fill_rule, FillRule::EvenOdd, "and the rule rides along");
 
-        // A rect carries no transform of its own, so a placed one is a path in
-        // the shape of it, which is the leaf that can be moved.
         let rect = Primitive::Rect {
             rect: Rect::new(0.0, 0.0, 4.0, 2.0),
             paint: paint.clone(),
@@ -472,13 +442,9 @@ mod tests {
         };
         assert_eq!(transform, at);
         assert_eq!(fill, Some(paint));
-        // The path is the rect, and `at` puts it where it belongs: `at` scales
-        // by two around the origin and only then moves, so the corner of the
-        // rect lands at (20, 40).
         let bounds = at.transform_rect_bbox(kurbo::Shape::bounding_box(&path));
         assert_eq!(bounds, Rect::new(20.0, 40.0, 28.0, 44.0));
 
-        // A clip keeps its shape and takes the placement.
         let clip = Primitive::PushClip {
             path: BezPath::new(),
             transform: own,
@@ -489,7 +455,6 @@ mod tests {
         };
         assert_eq!(transform, at * own);
 
-        // A layer and the pops carry nothing that can move.
         assert_eq!(
             Primitive::PushLayer { alpha: 0.5 }.placed(at),
             Primitive::PushLayer { alpha: 0.5 }
@@ -498,12 +463,6 @@ mod tests {
         assert_eq!(Primitive::PopLayer.placed(at), Primitive::PopLayer);
     }
 
-    /// A ramp moves with the list that carries it.
-    ///
-    /// A ramp's axis and circles are geometry in the units of the plane its list
-    /// was built for, so a list placed into another plane has to carry its ramps
-    /// along: a book stacks pages in base units, and a ramp left in page points
-    /// would paint the colour of one place over another.
     #[test]
     fn a_placed_ramp_moves_with_its_plane() {
         let at = Affine::scale(2.0) * Affine::translate((10.0, 20.0));
@@ -538,8 +497,6 @@ mod tests {
             "the stops are colours, and colours move nowhere"
         );
 
-        // A radial keeps its circles in its own space, so the placement goes
-        // into that space and a squash stays a squash.
         let squash = Affine::scale_non_uniform(1.0, 0.5);
         let radial = Paint::Radial {
             center: (4.0, 0.0),
@@ -567,8 +524,6 @@ mod tests {
         );
         assert_eq!(radius, 2.0);
         assert_eq!(transform, at * squash, "and the space takes the placement");
-        // The two axes of that space are the ellipse the ramp draws: `at` scales
-        // by two and the squash halves the y axis.
         let [xx, yx, xy, yy, _, _] = transform.as_coeffs();
         assert_eq!((xx.hypot(yx), xy.hypot(yy)), (2.0, 1.0));
     }
@@ -598,8 +553,6 @@ mod tests {
 
     #[test]
     fn an_image_leaf_maps_its_pixels_onto_its_box() {
-        // Four pixels square into a box of twenty by ten: five across and two
-        // and a half down, from the box corner.
         let pixels = DecodedImage::from_exact(ImgW::new(4), ImgH::new(4), vec![0; 64]);
         let leaf = image_of(region::crop(10.0, 20.0, 20.0, 10.0), pixels);
         let Primitive::Image { transform, .. } = leaf else {

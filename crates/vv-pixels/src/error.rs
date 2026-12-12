@@ -1,9 +1,8 @@
 //! Errors for image decoding.
 //!
-//! [`DecodeError`] covers opening, sniffing and decoding a file.
-//! The buffer check of a decoded image is not one of these: it belongs to the
-//! container and answers [`vv_core::pixels::BufferError`], which this crate
-//! re-exports as [`crate::BufferError`].
+//! [`DecodeError`] covers opening, sniffing and decoding a file; the buffer check
+//! of a decoded image belongs to the container and answers
+//! [`vv_core::pixels::BufferError`].
 
 use derive_more::{Display, Error, From};
 
@@ -28,8 +27,7 @@ pub enum DecodeError {
     Channels(#[error(ignore)] u32),
     /// The SVG parser or painter rejected the file.
     ///
-    /// The variant carries a boxed error, like [`Self::Jxl`], so the code
-    /// builds it by hand: a `From` impl would collide with the JXL one.
+    /// The variant is built by hand: a `From` impl would collide with [`Self::Jxl`].
     #[display("svg: {_0}")]
     #[from(skip)]
     Svg(Box<dyn std::error::Error + Send + Sync + 'static>),

@@ -1,25 +1,17 @@
 //! GPU textures: the pixels of a picture, ready to sample.
 //!
-//! # Two bind groups, one texture
-//!
 //! wgpu makes the sampler a bind group member, so a texture carries one group
-//! per filter and a draw picks the group it wants.
-//! The two samplers are shared, so a group costs one texture view and nothing
-//! else.
+//! per filter and a draw picks the group it wants. The two samplers are shared,
+//! so a group costs one texture view and nothing else.
 //!
-//! # Uploads off the main thread
+//! `wgpu::Device` and `wgpu::Queue` are `Send + Sync`, so a decode worker uploads
+//! its own pixels through an [`Uploader`] and the main thread only draws what
+//! arrives.
 //!
-//! `wgpu::Device` and `wgpu::Queue` are `Send + Sync`, so a decode worker
-//! uploads its own pixels through an [`Uploader`] and the main thread only
-//! draws what arrives.
-//! [`Uploader`] holds cheap handles, so a job clones it for one file.
-//!
-//! # Format
-//!
-//! The texture format is a non-sRGB `Rgba8Unorm`, and the swapchain is a
-//! non-sRGB format too, so the decoder's bytes reach the screen unchanged.
-//! Alpha stays straight, because the decoders write straight bytes and
-//! the SVG backend un-premultiplies before it hands a picture over.
+//! The texture format is a non-sRGB `Rgba8Unorm`, and the swapchain is one too,
+//! so the decoder's bytes reach the screen unchanged. Alpha stays straight,
+//! because the decoders write straight bytes and the SVG backend un-premultiplies
+//! before it hands a picture over.
 
 use std::sync::Arc;
 
@@ -48,7 +40,6 @@ impl Filter {
         }
     }
 
-    /// The wgpu filter mode of this choice.
     #[must_use]
     fn mode(self) -> wgpu::FilterMode {
         match self {
@@ -61,7 +52,6 @@ impl Filter {
 /// Why a texture could not be made.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Display, Error)]
 pub enum TextureError {
-    /// The buffer does not hold `width * height * 4` bytes.
     #[display("the pixel buffer does not match its dimensions")]
     Buffer,
 }
@@ -169,10 +159,9 @@ impl Uploader {
         let side = width.max(height);
         let owned;
         let (rgba, width, height) = if side > self.shared.max_side {
-            // The picture that lands is not the picture that decoded, so the
-            // one place that shrinks a buffer for the adapter says so: a small
-            // `max_texture` in the GPU stack line is the other half of the
-            // report.
+            // The picture that lands is not the picture that decoded, so the one
+            // place that shrinks a buffer for the adapter reports it: a small
+            // `max_texture` in the GPU stack line is the other half.
             tracing::debug!(
                 wanted = side,
                 max = self.shared.max_side,
@@ -245,9 +234,9 @@ impl Uploader {
                 ],
             }))
         };
-        // The two bind groups hold the view, and the view holds the texture,
-        // so the allocation lives as long as this value does and no handle has
-        // to be kept beside them.
+        // The two bind groups hold the view and the view holds the texture, so
+        // the allocation lives as long as this value and no handle is kept
+        // beside them.
         Texture {
             dims,
             linear: group(&self.shared.linear),
@@ -274,8 +263,8 @@ pub struct Texture {
 #[allow(clippy::missing_fields_in_debug)] // the bind groups print as opaque handles
 impl std::fmt::Debug for Texture {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        // The wgpu handles print as opaque ids, so the size is the one fact a
-        // reader wants from a texture in a log line.
+        // The wgpu handles print as opaque ids, so the size is the fact a reader
+        // wants from a texture in a log line.
         f.debug_struct("Texture").field("dims", &self.dims).finish()
     }
 }
@@ -353,9 +342,6 @@ impl Ready {
     }
 
     /// Take the texture, when this frame was uploaded.
-    ///
-    /// A caller with no use for the pixels (the grid cell) moves the handle
-    /// and drops nothing else.
     #[must_use]
     pub fn into_texture(self) -> Option<Texture> {
         match self {
@@ -381,7 +367,6 @@ impl Ready {
 mod tests {
     use super::*;
 
-    /// The `a` key returns to the filter it left.
     #[test]
     fn a_toggle_returns_to_its_own_filter() {
         assert_eq!(Filter::Linear.toggled(), Filter::Nearest);

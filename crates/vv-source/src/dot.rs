@@ -23,24 +23,22 @@ use crate::convert::Rule;
 /// The layout program this build prefers.
 const OXIDOT: &str = "oxidot";
 
-/// The program a host without [`OXIDOT`] falls back to.
 const GRAPHVIZ_DOT: &str = "dot";
 
 /// The programs to look for, in the order they are tried.
 const CANDIDATES: [&str; 2] = [OXIDOT, GRAPHVIZ_DOT];
 
-/// The extensions the rule claims.
 const EXTENSIONS: [&str; 2] = ["dot", "gv"];
 
-/// The output flag of both programs: an SVG document on stdout.
+/// The SVG-on-stdout flag of both programs.
 const FLAG: &str = "-Tsvg";
 
 /// The rules this build ships for the DOT language.
 #[must_use]
 pub fn rules() -> Vec<Rule> {
     let program = program();
-    // Which program lays the graph out changes the picture, so a graph that
-    // differs from Graphviz names it at startup.
+    // The program changes the picture, so a graph that differs from Graphviz
+    // names it at startup.
     tracing::info!(program, "graphviz layout program");
     vec![Rule::builtin(&EXTENSIONS, &[program, FLAG])]
 }
@@ -66,8 +64,8 @@ fn chosen<'a>(candidates: &[&'a str], dirs: &[PathBuf]) -> Option<&'a str> {
         .find(|program| resolves(dirs, program))
 }
 
-/// Whether `program` resolves: a name that carries a separator is a path and
-/// is checked where it stands, and a bare name is looked up in `dirs`.
+/// A name that carries a separator is a path and is checked where it stands,
+/// and a bare name is looked up in `dirs`.
 fn resolves(dirs: &[PathBuf], program: &str) -> bool {
     if program.contains('/') {
         return executable(Path::new(program));
@@ -94,9 +92,8 @@ mod tests {
     /// A red rectangle on a transparent page.
     const SVG: &str = r##"<svg xmlns="http://www.w3.org/2000/svg" width="100" height="50"><rect width="100" height="50" fill="#ff0000"/></svg>"##;
 
-    // The two program names the tests use. They are literals, because the
-    // flake bakes a store path into `GRAPHVIZ_DOT` and no test may follow it
-    // there.
+    // Literals, because the flake bakes a store path into `GRAPHVIZ_DOT` and no
+    // test may follow it there.
     const NAME: &str = "oxidot";
     const OTHER: &str = "dot";
 
@@ -117,7 +114,6 @@ mod tests {
         assert!(table.claims(Path::new("graph.dot")));
         assert!(table.claims(Path::new("GRAPH.GV")));
         assert!(table.claims(Path::new("a/b/graph.gv")));
-        // The rule claims two suffixes and nothing that merely starts with one.
         assert!(!table.claims(Path::new("graph.dotx")));
         assert!(!table.claims(Path::new("graph.png")));
         assert!(!table.claims(Path::new("dot")));
@@ -149,7 +145,6 @@ mod tests {
         let dirs = vec![dir.path().to_path_buf()];
         std::fs::write(dir.path().join(NAME), "not a program").expect("write the file");
         assert!(!resolves(&dirs, NAME));
-        // A directory of that name is no program either.
         std::fs::create_dir(dir.path().join(OTHER)).expect("make the directory");
         assert!(!resolves(&dirs, OTHER));
     }
@@ -180,7 +175,6 @@ mod tests {
             .render(View::whole(0, 1.0))
             .expect("the base raster");
         assert_eq!(&base.as_rgba()[..4], &[255, 0, 0, 255]);
-        // The program is gone, so only the cached answer can open the file.
         std::fs::remove_file(&program).expect("remove the program");
         assert_eq!(
             table.open(&path).expect("the cached answer").plane_count(),

@@ -38,7 +38,6 @@
 //! The first rule previews a Mermaid diagram with `merman-cli`, a browserless
 //! renderer: it reads the source on stdin and writes the SVG document on
 //! stdout.
-//! A converter that starts a browser serves the same shape with `mmdc`.
 //!
 //! The second compiles a Typst document: the `typst` CLI reads the source on
 //! stdin and writes a PDF on stdout, which keeps one plane per page, so the
@@ -111,13 +110,11 @@ use crate::{
 /// below this.
 const MAX_SOURCE: usize = 8 * 1024 * 1024;
 
-/// The default wall clock of one conversion.
 const DEFAULT_TIMEOUT: Duration = Duration::from_secs(15);
 
 /// The default cap of the bytes a converter writes to stdout.
 const DEFAULT_OUTPUT: usize = 64 * 1024 * 1024;
 
-/// The default number of conversions that run at one time.
 const DEFAULT_SLOTS: usize = 2;
 
 /// The most stderr bytes kept for an error message.
@@ -149,7 +146,6 @@ const CONFIG_ENV: &str = "VV_CONVERTERS";
 /// Bump it when the payload of an entry changes, so no old entry loads.
 const KEY_VERSION: &str = "vv-converted-2";
 
-/// The magic of a PDF answer.
 const PDF_MAGIC: &[u8] = crate::pdf::MAGIC;
 
 /// Why a converter table did not load.
@@ -158,13 +154,10 @@ const PDF_MAGIC: &[u8] = crate::pdf::MAGIC;
 /// empty table.
 #[derive(Debug, Display, Error, From)]
 pub enum ConvertError {
-    /// The config file cannot be read.
     #[display("failed to read the converter config")]
     Io(#[from] std::io::Error),
-    /// The config file is not valid TOML.
     #[display("converter config is not TOML")]
     Toml(#[from] toml::de::Error),
-    /// The config file holds a key or a value this version does not know.
     #[display("converter config: {_0}")]
     Config(#[error(ignore)] String),
 }
@@ -176,9 +169,7 @@ pub struct Rule {
     extensions: Vec<String>,
     /// The argv of the program, where the first element is the program.
     command: Vec<String>,
-    /// The wall clock of one conversion.
     timeout: Duration,
-    /// The most bytes the program may write to stdout.
     max_output: usize,
     /// The paper under the paints, or `None` for a tree that paints its own
     /// page.
@@ -219,9 +210,7 @@ impl Rule {
 /// waits for a free one instead of starting a browser of its own.
 #[derive(Debug)]
 struct Slots {
-    /// The free slots.
     free: Mutex<usize>,
-    /// Signals a released slot.
     ready: Condvar,
 }
 
@@ -256,7 +245,6 @@ impl Slots {
 /// One held conversion slot, released on drop.
 #[derive(Debug)]
 struct Slot<'a> {
-    /// The pool this slot came from.
     slots: &'a Slots,
 }
 
@@ -277,9 +265,7 @@ impl Drop for Slot<'_> {
 pub struct Converters {
     /// The rules, in config order.
     rules: Vec<Rule>,
-    /// The conversions that run at one time.
     slots: Slots,
-    /// The converted SVG entries.
     cache: vv_cache::Cache,
 }
 
@@ -342,7 +328,6 @@ impl Converters {
     /// holds a rule without an extension or without a command.
     pub fn parse(text: &str) -> Result<Self, ConvertError> {
         let file: ConfigFile = toml::from_str(text)?;
-        // `[defaults]` first, because every rule inherits its values.
         let defaults = Defaults::new(file.defaults)?;
         let mut rules = Vec::with_capacity(file.convert.len());
         for rule in &file.convert {
@@ -684,7 +669,6 @@ fn kill_group(child: &mut Child) {
     }
 }
 
-/// The message of `reason` for `rule`, with the program name.
 fn diagnose(rule: &Rule, reason: &str) -> String {
     format!("the converter `{}` {reason}", rule.program_name())
 }
@@ -703,7 +687,6 @@ fn exit_note(status: ExitStatus) -> String {
 /// answer survives a pipe that never reaches its end.
 #[derive(Debug, Default, Clone)]
 struct PipeBytes {
-    /// The bytes read so far.
     bytes: Vec<u8>,
     /// The reader reached the end of the pipe.
     finished: bool,
@@ -773,7 +756,6 @@ fn lock_ignoring_poison(shared: &Mutex<PipeBytes>) -> MutexGuard<'_, PipeBytes> 
     shared.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
-/// The bytes `shared` holds once its pipe ends or `deadline` passes.
 fn bytes_until(shared: &Mutex<PipeBytes>, deadline: Instant) -> PipeBytes {
     loop {
         let pending = lock_ignoring_poison(shared);
@@ -838,22 +820,17 @@ struct ConfigFile {
 #[derive(Debug, Default, Clone, Copy, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct DefaultsFile {
-    /// The conversions that run at one time.
     slots: Option<usize>,
     /// The wall clock of one conversion, in milliseconds.
     timeout_ms: Option<usize>,
-    /// The most bytes a converter may write to stdout.
     max_output: Option<usize>,
 }
 
 /// The value of `[defaults]`, which every rule inherits.
 #[derive(Debug, Clone, Copy)]
 struct Defaults {
-    /// The conversions that run at one time.
     slots: usize,
-    /// The wall clock of one conversion.
     timeout: Duration,
-    /// The most bytes a converter may write to stdout.
     max_output: usize,
 }
 
@@ -896,7 +873,6 @@ struct RuleFile {
     command: Vec<String>,
     /// The wall clock of one conversion, in milliseconds.
     timeout_ms: Option<usize>,
-    /// The most bytes the program may write to stdout.
     max_output: Option<usize>,
     /// The paper under the paints, `#rrggbb` or `#rrggbbaa`.
     background: Option<String>,
@@ -1038,7 +1014,6 @@ mod tests {
     /// A small red square in the top-left corner of a transparent page.
     const PATCH: &str = r##"<svg xmlns="http://www.w3.org/2000/svg" width="100" height="50"><rect width="10" height="10" fill="#ff0000"/></svg>"##;
 
-    /// Write an executable shell script into `dir`.
     fn script(dir: &TempDir, name: &str, body: &str) -> PathBuf {
         use std::os::unix::fs::PermissionsExt as _;
         let path = dir.path().join(name);
@@ -1068,8 +1043,6 @@ mod tests {
         assert!(!table.claims(Path::new("flow.mermaid")));
         assert!(!table.claims(Path::new("notes.txt")));
         assert!(!table.claims(Path::new("noext")));
-        // The rule this build ships claims its own two suffixes and nothing
-        // the table of the user names.
         assert!(table.claims(Path::new("graph.dot")));
         assert!(table.claims(Path::new("graph.gv")));
     }
@@ -1095,16 +1068,12 @@ mod tests {
              [\".exr\"]\ncommand = [\"exr2svg\", \"-\"]\nbackground = \"#102030\"\n",
         )
         .expect("a valid table");
-        // The rule of the config claims its own extension, and no other rule
-        // of the table claims one.
         assert!(table.claims(Path::new("photo.EXR")));
         assert!(!table.claims(Path::new("flow.mmd")));
         assert!(!table.claims(Path::new("photo.png")));
         let exr = table.rule(Path::new("photo.exr")).expect("the exr rule");
         assert_eq!(exr.command, vec!["exr2svg".to_owned(), "-".to_owned()]);
         assert_eq!(exr.background, Some(Color::new(0x10, 0x20, 0x30, 0xff)));
-        // `[defaults]` reads before the rules, so the rule inherits its values
-        // even though `convert` sorts before `defaults` in the table.
         assert_eq!(exr.timeout, Duration::from_millis(250));
         assert_eq!(exr.max_output, 4096);
         assert_eq!(table.slots.lock().to_string(), "1");
@@ -1129,7 +1098,7 @@ mod tests {
 
     #[test]
     fn the_documented_table_parses() {
-        // The table of the README and of the module docstring, verbatim.
+        // The table of the module docstring, verbatim.
         let text = "\
 [defaults]
 slots = 2
@@ -1155,8 +1124,6 @@ timeout_ms = 30000
             vec!["merman-cli".to_owned(), "render".into(), "-".into()]
         );
         assert_eq!(rule.timeout, DEFAULT_TIMEOUT);
-        // The typst rule holds twice the clock of a diagram, because a large
-        // document takes a while.
         let typst = table.rule(Path::new("doc.typ")).expect("the typ rule");
         assert_eq!(typst.timeout, Duration::from_secs(30));
         assert_eq!(typst.background, None, "a page paints its own paper");
@@ -1175,15 +1142,12 @@ timeout_ms = 30000
 
     #[test]
     fn parse_rejects_a_zero_count() {
-        // A zero slot would queue every conversion forever, and a zero clock
-        // would kill the program before it started.
         assert!(Converters::parse("[defaults]\nslots = 0\n").is_err());
         assert!(Converters::parse("[defaults]\ntimeout_ms = 0\n").is_err());
         assert!(
             Converters::parse("[[convert]]\next = [\"exr\"]\ncommand = [\"x\"]\nmax_output = 0\n")
                 .is_err()
         );
-        // A negative count is no `usize`, so the TOML reader rejects it.
         assert!(Converters::parse("[defaults]\nmax_output = -1\n").is_err());
     }
 
@@ -1200,13 +1164,9 @@ timeout_ms = 30000
 
     #[test]
     fn parse_rejects_a_bad_table() {
-        // An unknown key.
         assert!(Converters::parse("[wat]\nx = 1\n").is_err());
-        // A rule without a command.
         assert!(Converters::parse("[[convert]]\next = [\"exr\"]\n").is_err());
-        // A rule without an extension.
         assert!(Converters::parse("[[convert]]\ncommand = [\"x\"]\n").is_err());
-        // A bad paper color.
         assert!(
             Converters::parse(
                 "[[convert]]\next = [\"exr\"]\ncommand = [\"x\"]\nbackground = \"white\"\n"
@@ -1228,7 +1188,6 @@ timeout_ms = 30000
         std::fs::write(&path, "flowchart LR\n").expect("write the source");
         let surface = table.open(&path).expect("the converted surface");
         assert_eq!(surface.plane_count(), 1);
-        // The declared 100 x 50 bakes at 1024 x 512, like a `.svg` file.
         let base = surface
             .render(View::whole(0, 1.0))
             .expect("the base raster");
@@ -1255,8 +1214,8 @@ timeout_ms = 30000
             .expect("the converted surface")
             .render(View::whole(0, 1.0))
             .expect("the base raster");
-        // The page is transparent below and right of the red square, so the
-        // paper `#ffffff` fills it opaque.
+        // The page is transparent below and right of the red square, which the
+        // rule's paper fills opaque.
         let last = base.as_rgba().len() - 4;
         assert_eq!(&base.as_rgba()[last..], &[255, 255, 255, 255]);
     }
@@ -1264,7 +1223,6 @@ timeout_ms = 30000
     #[test]
     fn a_converter_opens_a_pdf_answer_as_a_document() {
         let dir = tempfile::tempdir().expect("a temp dir");
-        // The stand-in converter answers the bytes of a two-page PDF.
         let pdf = dir.path().join("answer.pdf");
         std::fs::write(&pdf, crate::pdf::TWO_PAGE_PDF).expect("write the PDF");
         let program = script(
@@ -1276,8 +1234,6 @@ timeout_ms = 30000
         let path = dir.path().join("doc.mmd");
         std::fs::write(&path, "a source the viewer does not parse").expect("write the source");
         let surface = table.open(&path).expect("the converted document");
-        // A PDF answer keeps one plane per page, so the document keeps its
-        // pages and the book view wraps it.
         assert_eq!(surface.plane_count(), 2);
         assert_eq!(
             surface.bounds(1).expect("the second page"),
@@ -1302,7 +1258,6 @@ timeout_ms = 30000
         std::fs::write(&path, "x").expect("write the source");
         let plain = table.open(&path).expect("the converted document");
         assert_eq!(plain.plane_count(), 2);
-        // The book view stacks every spread of a multi-plane source.
         let inner: std::sync::Arc<dyn Surface> = plain.into();
         let book = crate::book::BookSurface::new(inner).expect("the book");
         assert_eq!(book.plane_count(), 1, "a book is one plane");

@@ -1,9 +1,6 @@
-// Pixel and coordinate math lives in f32 (window and source units) and
-// indices in usize and u32.
-// The casts between them belong to that boundary.
-// Every value here (window pixels, texture dimensions) stays far below
-// the f32 exact-integer range.
-// The pedantic cast lints are therefore noise.
+// Casts sit on the f32 (window, source) to usize/u32 (index) boundary, and every
+// value here stays far below the f32 exact-integer range, so the pedantic cast
+// lints are noise.
 #![allow(
     clippy::cast_precision_loss,
     clippy::cast_possible_truncation,
@@ -22,22 +19,11 @@
 //!
 //! Usage: `vv [--mcp] [--wid <id>] [--scene <file>] [<image-path-or-directory>]`
 //!
-//! `clap` derives the flags from the `Cli` struct below, which is the one place
-//! they are declared.
-//!
-//! `vv --scene <file>` shows a scene document: a plane and a display list that a
-//! producer in another process wrote (see `vv_source::scene_file`), so the
-//! viewer decodes nothing and draws the shapes at any zoom.
-//!
-//! `vv --wid <id> <path>` draws the image view inside a host window instead of
-//! a top-level window of its own (see `Pane`).
-//!
-//! `vv --mcp [<path>]` also serves the Model Context Protocol on stdio, and the
-//! window stays interactive: the server owns stdin and stdout, and the `Bridge`
-//! below hands its pushes to the frame loop (see `vv_mcp::mcp`).
-//!
-//! The launch modes, the key map and every environment variable live in
-//! `README.md`, which is the list a user reads first.
+//! `--scene` draws a plane and a display list that a producer in another process
+//! wrote, so the viewer decodes nothing, and `--wid` draws the image view inside
+//! a host window instead of a top-level one. `--mcp` serves the Model Context
+//! Protocol on stdio beside an interactive window: the server owns stdin and
+//! stdout, and the `Bridge` below hands its pushes to the frame loop.
 //!
 //! `RUST_LOG` sets the diagnostics, and `VV_DEBUG` and `VV_TIMING` stay as
 //! aliases of `vv=trace` and `vv=debug`.
@@ -74,29 +60,24 @@ use winit::{
 
 /// How long a frame sleeps when the window is off screen.
 ///
-/// A window that paints nothing still receives `RedrawRequested`, because the
-/// loop asks for one after every frame. Fifo paces a visible window, and a
-/// frame that paints nothing has nothing to pace, so without this pause the
-/// loop would read the map state and ask for another frame as fast as the core
-/// allows.
-/// Twenty wakeups a second cost one X round trip each and keep the return of
-/// the window immediate.
+/// Fifo paces a visible window, and a frame that paints nothing has nothing to
+/// pace, so without this pause the loop would read the map state and ask for
+/// another frame as fast as the core allows. Twenty wakeups a second cost one X
+/// round trip each and keep the return of the window immediate.
 const HIDDEN_PAUSE: Duration = Duration::from_millis(50);
 
 /// How long one tool call waits for its picture.
 ///
-/// A decode runs on the viewer's worker, so the MCP thread waits while the
-/// worker paints. A book costs one page render per spread, and a large raster
-/// costs its own decode, so the bound stays generous: a viewer that stopped
-/// drawing still answers the caller instead of hanging it.
+/// A decode runs on the viewer's worker, and a book costs one page render per
+/// spread, so the bound stays generous: a viewer that stopped drawing answers
+/// the caller instead of hanging it.
 const PUSH_TIMEOUT: Duration = Duration::from_secs(60);
 
 /// What kind of window this process draws into.
 ///
-/// A host application that wants the picture inside a window of its own passes
-/// that window with `--wid`, and the viewer then shows the image view inside it.
-/// Every policy that differs between the two kinds reads this one value, so no
-/// view code carries an `if embedded` test of its own.
+/// A host application passes its own window with `--wid` and the viewer fills
+/// it. Every policy that differs between the two kinds reads this one value, so
+/// no view code carries an `if embedded` test of its own.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Pane {
     /// A top-level window of our own: grid, title and `WM_CLASS`.
@@ -110,20 +91,18 @@ impl Pane {
     /// May the view fall back to the grid?
     ///
     /// A standalone window shows the grid, so `ESC` and `Enter` toggle between
-    /// the two views and a failed open leaves that grid on screen.
-    /// A host pane draws the image view only, so there is nothing to fall back
-    /// to: `ESC` and `Enter` never leave the picture, and a failed open ends the
-    /// process with the reason.
+    /// the two views and a failed open leaves that grid on screen, while a host
+    /// pane draws the image view only: those keys never leave the picture and a
+    /// failed open ends the process with the reason.
     const fn shows_grid(self) -> bool {
         matches!(self, Self::Window)
     }
 }
 /// The route a tool call takes to the picture.
 ///
-/// The MCP server runs on its own thread, and the frame loop owns the view, so
-/// every request rides one channel into `App::accept_pushes`.
-/// The reply channel travels inside the request, which is why the whole
-/// [`Push`] crosses the boundary instead of a bare command.
+/// The MCP server runs on its own thread and the frame loop owns the view, so
+/// every request rides one channel into `App::accept_pushes`, and the reply
+/// channel travels inside it.
 struct Bridge {
     tx: mpsc::Sender<Push>,
 }
@@ -133,8 +112,7 @@ impl Bridge {
     ///
     /// # Errors
     ///
-    /// The function answers when the frame loop stopped, which a closed
-    /// channel reports.
+    /// A closed channel reports that the frame loop stopped.
     fn send(&self, push: Push) -> Result<(), String> {
         self.tx
             .send(push)
@@ -142,9 +120,8 @@ impl Bridge {
     }
 }
 
-// The status and the shown answer name one type in both crates
-// (`vv_core::push`), so the bridge moves the viewer's answer through without
-// rewriting a field.
+// The status and the shown answer name one type in both crates (`vv_core::push`),
+// so the bridge moves the viewer's answer through without rewriting a field.
 impl mcp::Sink for Bridge {
     fn show_bytes(&self, data: Vec<u8>) -> Result<mcp::Shown, String> {
         let (reply, answers) = mpsc::channel();
@@ -160,9 +137,8 @@ impl mcp::Sink for Bridge {
 
     fn show_scene(&self, document: serde_json::Value) -> Result<mcp::Shown, String> {
         // The document is read here, on the server's thread, because this layer
-        // names the source layer and the protocol layer does not: a document
-        // this tree cannot read fails the call before the view hears of it, and
-        // the frame loop receives a list it can draw.
+        // names the source layer and the protocol layer does not: an unreadable
+        // document fails the call before the frame loop hears of it.
         let scene = scene_file::Scene::from_value(document).map_err(|err| err.to_string())?;
         let (reply, answers) = mpsc::channel();
         self.send(Push::Scene { scene, reply })?;
@@ -231,7 +207,6 @@ fn await_status(answers: &mpsc::Receiver<push::Status>) -> Result<push::Status, 
 ///
 /// The server owns stdin and stdout, and every diagnostic of the viewer goes to
 /// stderr, so no library writes a protocol frame by accident.
-/// `bridge` is the route from a tool call to the picture.
 fn start_mcp(bridge: Bridge) -> Result<()> {
     mcp::spawn(bridge).context("failed to start the MCP server")
 }
@@ -239,8 +214,7 @@ fn start_mcp(bridge: Bridge) -> Result<()> {
 /// The `winit` window the binary draws into.
 ///
 /// The viewer holds no window: it asks for four window actions through
-/// [`Host`], and this is this process's answer to them. An embedding host
-/// answers from its own toolkit.
+/// [`Host`], and this is this process's answer to them.
 #[derive(Clone, Copy)]
 struct WinitHost<'a> {
     window: &'a Window,
@@ -252,9 +226,8 @@ impl Host for WinitHost<'_> {
     }
 
     fn grab_pointer(&mut self) {
-        // `Locked` is the mode with no pointer motion at all, and X11 refuses
-        // it, so `Confined` is the fallback. The raw device deltas arrive
-        // either way, and the input layer makes them the pointer's motion.
+        // `Locked` is the mode with no pointer motion at all, and X11 refuses it,
+        // so `Confined` is the fallback. The raw device deltas arrive either way.
         for mode in [CursorGrabMode::Locked, CursorGrabMode::Confined] {
             if self.window.set_cursor_grab(mode).is_ok() {
                 break;
@@ -278,15 +251,14 @@ impl Host for WinitHost<'_> {
 ///
 /// Everything past the window and the device is a [`Viewer`], so the binary
 /// owns the platform and the library owns the picture.
-// The platform flags are independent by nature: the swapchain arrived, the
-// window is hidden, and the X server calls one window fully obscured. Each one
-// drives a different decision, so one enum would only blur them.
+// The platform flags are independent facts and not states of one enum: the
+// swapchain arrived, the window is off screen, and the X server calls it fully
+// obscured, and each drives a different decision.
 #[allow(clippy::struct_excessive_bools)]
 struct App {
     window: Option<Arc<Window>>,
     gpu: Option<Gpu>,
     viewer: Option<Viewer>,
-    /// What kind of window this process draws into.
     pane: Pane,
     /// The host window an embedded pane fills, so the pane follows its size.
     ///
@@ -301,22 +273,18 @@ struct App {
     launch_title: String,
     /// The swapchain arrived and the viewer drew its first frame.
     started: bool,
-    /// When the previous frame started, for the frame time.
     last_frame: Instant,
     /// A failure that stopped the loop, returned from `main`.
     fatal: Option<anyhow::Error>,
-    /// The swapchain answered no image on the last frame, so the loop paces
-    /// itself.
+    /// The swapchain answered no image, so the loop paces itself.
     occluded: bool,
-    /// The X map state of the window, or None when the display could not be
-    /// read, which then keeps painting: a picture that might be visible is
-    /// never left stale.
+    /// The X map state of the window, or None when the display could not be read,
+    /// which then keeps painting: a picture that might be visible is never stale.
     on_screen: Option<OnScreen>,
-    /// The last frame found the window off screen, so it painted nothing and
-    /// the loop paces itself.
+    /// The last frame found the window off screen, so it painted nothing.
     hidden: bool,
-    /// The X server reported the window fully obscured, so no pixel of it
-    /// reaches the display although it stays mapped.
+    /// The X server reported the window fully obscured: no pixel reaches the
+    /// display although it stays mapped.
     obscured: bool,
     /// The requests a tool call queued for the view.
     pushes: mpsc::Receiver<Push>,
@@ -348,9 +316,7 @@ impl App {
 
     /// Hand every queued tool request to the view.
     ///
-    /// The frame loop owns the view, so one drain per frame is the whole wire:
-    /// a caller that pushed bytes waits on its own reply channel while the
-    /// worker decodes.
+    /// The frame loop owns the view, so one drain per frame is the whole wire.
     /// A request that arrived before the window existed waits here, because
     /// nothing drains the channel until the first frame.
     fn accept_pushes(&mut self) {
@@ -377,34 +343,30 @@ impl App {
     /// Run one frame: take the swapchain image, let the viewer paint it, and
     /// present it.
     ///
-    /// The acquire and the present belong to the host that owns the surface,
-    /// and the batch belongs to the viewer, which paints into any texture view.
+    /// The acquire and the present belong to the host that owns the surface and
+    /// the batch to the viewer, which paints into any texture view.
     fn frame(&mut self) -> Result<()> {
         let Some(window) = self.window.clone() else {
             return Ok(());
         };
-        // A tool call lands before the frame reads the view, so the picture it
-        // pushed paints in this frame or the next.
+        // A tool call lands before the frame reads the view, so its picture
+        // paints in this frame.
         self.accept_pushes();
-        // The map state leads the frame, because a window that is off screen
-        // paints nothing: X keeps pacing a present to a window nobody mapped,
-        // so a frame here would rasterize, upload and composite a picture that
-        // no display shows, and every queue behind it would keep filling.
+        // The map state leads the frame: X keeps pacing a present to a window
+        // nobody mapped, so a frame here would rasterize, upload and composite a
+        // picture no display shows, and every queue behind it would keep filling.
         let shown = self.on_screen.as_mut().is_none_or(OnScreen::on_screen);
         let was_hidden = std::mem::replace(&mut self.hidden, !shown || self.obscured);
         if was_hidden != self.hidden {
-            // The one platform fact a support report asks about when a picture
-            // stops moving: nothing paints while the window is off screen.
+            // The one platform fact a support report asks about.
             tracing::debug!(off_screen = self.hidden, "window on screen");
         }
         if self.hidden {
-            // The clock stands still with the picture, so the frame that comes
-            // back starts where the last painted one left and no ease jumps by
-            // the time nothing was drawn.
+            // The clock stands still with the picture, so no ease jumps by the
+            // time nothing was drawn.
             return Ok(());
         }
-        // An embedded pane follows the size of the window it fills, before the
-        // frame reads the window size.
+        // An embedded pane follows the size of the window it fills.
         follow_pane(&mut self.pane_geometry, &window);
         let now = Instant::now();
         let dt = if was_hidden {
@@ -418,8 +380,7 @@ impl App {
             return Ok(());
         };
         // A dead device cannot draw again, and every later submit would fail
-        // silently. Stop with the reason the driver gave instead of showing a
-        // frozen picture.
+        // silently: stop with the reason the driver gave.
         if let Some(reason) = gpu.lost_reason() {
             bail!("the GPU device was lost: {reason}");
         }
@@ -430,8 +391,7 @@ impl App {
                     .texture
                     .create_view(&wgpu::TextureViewDescriptor::default());
                 let result = viewer.render(&mut host, &view, size, dt);
-                // wgpu 30 hands the present to the queue, so the frame value
-                // travels here instead of presenting itself.
+                // wgpu 30 hands the present to the queue, so the frame travels here.
                 gpu.queue().present(frame);
                 self.occluded = false;
                 result
@@ -442,8 +402,7 @@ impl App {
                 if err.needs_reconfigure() {
                     gpu.reconfigure();
                 } else if matches!(err, FrameError::Occluded | FrameError::Timeout) {
-                    // No image came out of the swapchain, so the window is
-                    // hidden: the loop paces itself instead of spinning.
+                    // No image came out: the loop paces itself instead of spinning.
                     self.occluded = true;
                 } else {
                     tracing::warn!(err = %err, "frame");
@@ -459,9 +418,8 @@ impl App {
 /// The host resizes the container it created and never the child this process
 /// draws into, so X sends the `ConfigureNotify` to the container alone. The pane
 /// therefore reads the parent geometry itself and asks for the same size, the
-/// way `mpv --wid` does. The swapchain reconfigures and the picture refits on
-/// the `Resized` that comes back, so this frame still draws at the size it
-/// already had.
+/// way `mpv --wid` does. The picture refits on the `Resized` that comes back, so
+/// this frame still draws at the size it already had.
 fn follow_pane(slot: &mut Option<PaneGeometry>, window: &Window) {
     let Some(geometry) = slot.as_mut() else {
         return;
@@ -472,8 +430,8 @@ fn follow_pane(slot: &mut Option<PaneGeometry>, window: &Window) {
         }
         Ok(None) => {}
         Err(err) => {
-            // A host window that went away ends the poll instead of reporting
-            // on every frame, and the pane keeps its size.
+            // A host window that went away ends the poll, and the pane keeps its
+            // size.
             tracing::warn!(err = %err, "pane geometry");
             *slot = None;
         }
@@ -484,8 +442,6 @@ fn follow_pane(slot: &mut Option<PaneGeometry>, window: &Window) {
 ///
 /// The map state of that id is what tells a hidden window from a shown one
 /// (see [`OnScreen`]), and winit names the window only as a raw handle.
-// The handle enum names one variant per windowing system, and this build
-// creates an X11 window.
 #[allow(
     clippy::wildcard_enum_match_arm,
     reason = "`RawWindowHandle` names every windowing system: this build makes an X11 window"
@@ -511,10 +467,8 @@ impl ApplicationHandler for App {
         };
         // A host window is the parent of the child this process draws into, so
         // `XCreateWindow` runs with that parent and the child never becomes a
-        // top-level window: no window manager frames it, and the host decides
-        // where it sits.
-        // A child window carries no decoration to name and no `WM_CLASS` to
-        // read, so neither is set.
+        // top-level window: no window manager frames it, the host decides where
+        // it sits, and it carries no decoration to name and no `WM_CLASS`.
         let (win0, win1) = launch.window_size();
         let mut attributes = Window::default_attributes()
             .with_inner_size(winit::dpi::PhysicalSize::new(win0, win1))
@@ -566,8 +520,6 @@ impl ApplicationHandler for App {
         self.window = Some(Arc::clone(&window));
         self.gpu = Some(gpu);
         self.viewer = Some(viewer);
-        // A host pane follows the container it fills, because the host resizes
-        // that container and never the child.
         // A display that cannot be reached leaves the pane at the size it
         // launched with instead of failing the run.
         self.pane_geometry = match self.pane {
@@ -580,11 +532,10 @@ impl ApplicationHandler for App {
                 }
             },
         };
-        // The map state of the window is the one signal a hide cannot
-        // swallow: a window manager unmaps it, and neither winit nor the
-        // swapchain says so (see `OnScreen`).
-        // A display that cannot be read leaves the frame loop painting, which
-        // is the picture it drew before this watcher existed.
+        // The map state of the window is the one signal a hide cannot swallow: a
+        // window manager unmaps it, and neither winit nor the swapchain says so
+        // (see `OnScreen`). A display that cannot be read leaves the loop
+        // painting.
         self.on_screen = x11_window(&window).and_then(|id| match OnScreen::new(id) {
             Ok(state) => Some(state),
             Err(err) => {
@@ -592,8 +543,7 @@ impl ApplicationHandler for App {
                 None
             }
         });
-        // The content scale is the one display fact a drag can read, and a
-        // feel report needs it next to the travel the release reports.
+        // The content scale is the one display fact a drag can read.
         tracing::debug!(scale_factor = window.scale_factor(), "window");
         self.started = true;
         self.last_frame = Instant::now();
@@ -613,13 +563,12 @@ impl ApplicationHandler for App {
                     if self.viewer.as_ref().is_some_and(Viewer::quit) {
                         event_loop.exit();
                     } else if let Some(window) = &self.window {
-                        // A hidden window paints nothing, so the loop sleeps
-                        // instead of spinning on a picture nobody sees.
+                        // A hidden window paints nothing, so the loop sleeps.
                         if self.hidden || self.occluded {
                             std::thread::sleep(HIDDEN_PAUSE);
                         }
-                        // A continuous loop, like the ramps and the eases need:
-                        // a held key or a running ease draws the next frame.
+                        // A continuous loop, as the ramps and the eases need: a
+                        // held key or a running ease draws the next frame.
                         window.request_redraw();
                     }
                 }
@@ -670,8 +619,8 @@ impl ApplicationHandler for App {
                 self.send(Event::Button { button, state });
             }
             WindowEvent::Focused(focused) => self.send(Event::Focus(focused)),
-            // The X server says the window covers no pixel of the screen: it
-            // stays mapped, and a window manager above it hides it whole.
+            // The X server says the window covers no pixel: it stays mapped, and
+            // a window manager above it hides it whole.
             WindowEvent::Occluded(obscured) => self.obscured = obscured,
             _ => {}
         }
@@ -680,14 +629,12 @@ impl ApplicationHandler for App {
     fn device_event(&mut self, _event_loop: &ActiveEventLoop, _id: DeviceId, event: DeviceEvent) {
         if let DeviceEvent::MouseMotion { delta } = event {
             // The raw travel of the device: no pointer acceleration and no
-            // desktop scale, which is the source the view reads for a drag.
+            // desktop scale, which the view reads for a drag.
             self.send(Event::Travel(Vec2::new(delta.0 as f32, delta.1 as f32)));
         }
     }
 }
 
-// The command line of one run.
-//
 // `--help` and `--version` come from the derive, and neither reaches `main`:
 // clap prints its line and exits before a window exists.
 #[derive(Debug, Clone, PartialEq, Eq, Parser)]
@@ -725,23 +672,17 @@ struct Cli {
 
 /// Read the `--wid` value, naming the flag when it is not a window id.
 ///
-/// The value reads apart (`--wid 74`) or joined (`--wid=74`), because a wrapper
-/// script and a `.desktop` file usually write the joined form.
+/// The value reads apart (`--wid 74`) or joined (`--wid=74`), which is what a
+/// wrapper script and a `.desktop` file write.
 fn parse_wid(value: &str) -> Result<Wid, String> {
     Wid::parse(value).ok_or_else(|| format!("--wid needs a window id, not {value:?}"))
 }
 
 /// Start the diagnostics of this process.
 ///
-/// The application owns the subscriber: the format, the level and the
-/// destination.
-/// Every layer below only emits events through `tracing`, so this call is the
-/// one place a diagnostic reaches a terminal.
-///
-/// The writer stays on stderr, because the MCP server owns stdout and a
-/// protocol frame must never carry a log line.
-/// The environment is read once, here, and `RUST_LOG` wins over the two
-/// aliases the README documents.
+/// The writer stays on stderr, because the MCP server owns stdout and a protocol
+/// frame must never carry a log line. The environment is read once, here, and
+/// `RUST_LOG` wins over the two aliases the README documents.
 fn init_logging() {
     use tracing_subscriber::EnvFilter;
     let filter =
@@ -755,9 +696,6 @@ fn init_logging() {
 
 /// The filter `VV_DEBUG` or `VV_TIMING` asks for, in that order.
 ///
-/// `VV_DEBUG` traced the input and the drag geometry, which event `trace`
-/// holds, and `VV_TIMING` traced the GPU stack and the slow frames, which the
-/// `debug` level holds.
 /// With neither variable the process reports warnings and errors alone.
 fn default_filter() -> &'static str {
     if std::env::var_os("VV_DEBUG").is_some() {
@@ -772,19 +710,16 @@ fn default_filter() -> &'static str {
 fn main() -> Result<()> {
     init_logging();
     let cli = Cli::parse();
-    // The wire from a tool call to the picture. A run without `--mcp` keeps the
-    // sender dropped, so the drain below never sees a request.
+    // A run without `--mcp` keeps the sender dropped, so the drain never sees a
+    // request.
     let (push_tx, push_rx) = mpsc::channel();
     if cli.mcp {
         start_mcp(Bridge { tx: push_tx })?;
     }
-    // A host that passes `--wid` shows the picture inside its own window, and
-    // every policy that differs between the two kinds reads this one value.
     let pane = match cli.wid {
         Some(wid) => Pane::Embedded(wid),
         None => Pane::Window,
     };
-    // A run without a path opens blank, so the first picture comes from a tool.
     let launch = match (cli.scene, cli.path) {
         (Some(path), _) => Launch::scene(&path, pane.shows_grid())?,
         (None, Some(path)) => Launch::open(&path, pane.shows_grid())?,
@@ -813,7 +748,6 @@ mod tests {
         Cli::try_parse_from(std::iter::once("vv").chain(args.iter().copied()))
     }
 
-    /// The path of a parsed command line, for a test that cares about it.
     fn parsed_path(args: &[&str]) -> PathBuf {
         parsed(args).expect("the argv parses").path.expect("a path")
     }
@@ -824,13 +758,10 @@ mod tests {
         assert_eq!(before.wid, Wid::parse("0x4a00007"));
         assert_eq!(before.path, Some(PathBuf::from("pic.jpg")));
         assert!(!before.mcp);
-        // The joined form, which a wrapper script writes.
         let joined = parsed(&["--wid=74", "pic.jpg"]).expect("parses");
         assert_eq!(joined.wid, Wid::parse("74"));
-        // The path first, the flag after.
         let after = parsed(&["pic.jpg", "--wid", "74"]).expect("parses");
         assert_eq!(after.wid, Wid::parse("74"));
-        // No window: a top-level launch keeps no id.
         assert_eq!(parsed_path(&["pic.jpg"]), PathBuf::from("pic.jpg"));
         assert_eq!(parsed(&["pic.jpg"]).expect("parses").wid, None);
     }
@@ -842,7 +773,6 @@ mod tests {
             assert!(cli.mcp, "{args:?}");
             assert_eq!(cli.path, Some(PathBuf::from("pics")));
         }
-        // Both flags, so an agent path and a display path may run at once.
         let cli = parsed(&["--mcp", "--wid", "0x4a00007", "pics"]).expect("parses");
         assert!(cli.mcp);
         assert_eq!(cli.wid, Wid::parse("0x4a00007"));
@@ -864,8 +794,6 @@ mod tests {
 
     #[test]
     fn a_run_without_a_path_needs_the_mcp_flag() {
-        // The viewer shows nothing until a tool pushes a picture, so the path
-        // stays optional for that run alone.
         let cli = parsed(&["--mcp"]).expect("parses");
         assert!(cli.mcp);
         assert_eq!(cli.path, None);
@@ -875,12 +803,9 @@ mod tests {
 
     #[test]
     fn the_scene_flag_takes_the_slot_of_the_path() {
-        // A scene document replaces the path and never joins it: one run shows
-        // one thing, and the launch reads the file differently.
         let cli = parsed(&["--scene", "drawing.scene.json"]).expect("parses");
         assert_eq!(cli.scene, Some(PathBuf::from("drawing.scene.json")));
         assert_eq!(cli.path, None);
-        // The joined form, and either order against the other flags.
         assert_eq!(
             parsed(&["--scene=drawing.scene.json"])
                 .expect("parses")
@@ -890,10 +815,8 @@ mod tests {
         let with_pane = parsed(&["--wid", "74", "--scene", "drawing.scene.json"]).expect("parses");
         assert_eq!(with_pane.wid, Wid::parse("74"));
         assert_eq!(with_pane.scene, Some(PathBuf::from("drawing.scene.json")));
-        // A run that names both says two things at once.
         let err = parsed(&["--scene", "drawing.scene.json", "pic.jpg"]).expect_err("two sources");
         assert!(err.to_string().contains("--scene"), "{err}");
-        // And the flag is enough on its own, beside `--mcp`.
         assert!(parsed(&["--mcp", "--scene", "drawing.scene.json"]).is_ok());
     }
 
@@ -913,10 +836,7 @@ mod tests {
 
     #[test]
     fn a_host_pane_falls_back_to_no_grid() {
-        // A standalone window toggles between the grid and the image view, and
-        // its failed open leaves the grid on screen.
         assert!(Pane::Window.shows_grid());
-        // A child window inside a host draws the image view only.
         let wid = Wid::parse("0x4a00007").expect("a window id");
         assert!(!Pane::Embedded(wid).shows_grid());
     }

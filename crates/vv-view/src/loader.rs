@@ -1,30 +1,24 @@
 //! Background streaming loader for the image view.
 //!
-//! The loader renders one [`Surface`] plane off the main thread.
-//! It streams results back over a channel.
-//! JPEG XL decodes progressively.
-//! The worker reads fixed-size chunks from the surface's byte stream
-//! ([`crate::surface::ChunkSource`]) and feeds them into jxl-oxide.
-//! The stream hides where the bytes come from, so a source with no file can
-//! still stream, and the file-backed one memory-maps the file.
-//! jxl-oxide renders a blurry full-size preview long before all bytes arrive.
-//! The worker sends the final full-quality render when decoding completes.
-//! Every other content renders in one step, and it announces the plane size
-//! from [`Surface::bounds`] first, so the window fits the picture at once.
-//! A book is the exception: one plane holds every page, so a whole-plane
-//! render interprets every page.
-//! `stream_book` paints the spread the fit frames first and sends it as a
-//! [`DecodeMsg::Preview`] that carries its [`region::Patch`], so the sharp open
-//! picture lands after one spread render, and the coarse whole book follows as
-//! the zoom-out fallback.
+//! The loader renders one [`Surface`] plane off the main thread and streams the
+//! results back over a channel.
+//! JPEG XL decodes progressively: the worker reads fixed-size chunks from the
+//! surface's byte stream ([`crate::surface::ChunkSource`]) and feeds them into
+//! jxl-oxide, which renders a blurry full-size preview long before all bytes
+//! arrive.
+//! Every other content renders in one step, and it announces the plane size from
+//! [`Surface::bounds`] first, so the window fits the picture at once.
+//! A book is the exception: one plane holds every page, so `stream_book` paints
+//! the spread the fit frames first and sends it as a [`DecodeMsg::Preview`] that
+//! carries its [`region::Patch`], and the coarse whole book follows as the
+//! zoom-out fallback.
 //!
-//! Cancellation: dropping the `Loader` sets a flag.
-//! The worker checks this flag between chunks and closes the channel.
-//! Pending sends fail then, and the worker exits.
+//! Cancellation: dropping the `Loader` sets a flag that the worker checks
+//! between chunks, and a worker whose channel closed exits.
 //!
-//! The map is a plain read-only mapping.
-//! A file rewritten under the map faults with SIGBUS instead of returning
-//! short data, so the viewer assumes the files it opens stay put.
+//! The map is a plain read-only mapping: a file rewritten under the map faults
+//! with SIGBUS instead of returning short data, so the viewer assumes the files
+//! it opens stay put.
 
 use std::{
     sync::{
@@ -77,60 +71,44 @@ pub enum LoadError {
 }
 
 /// Convert a jxl-oxide error into a [`LoadError`].
-/// The input is a bare boxed trait object.
-/// The function consumes the box.
 fn jxl_err(e: Box<dyn std::error::Error + Send + Sync + 'static>) -> LoadError {
     LoadError::from(e)
 }
 
-/// Normal feed chunk size.
-/// The size is large enough that the streaming decoder never waits on the
+/// A feed chunk large enough that the streaming decoder never waits on the
 /// loop.
 const CHUNK: usize = 256 * 1024;
-/// Minimum time between progressive preview uploads.
-/// The main thread then gets no flood of full-size RGBA buffers.
+/// Minimum time between progressive preview uploads, so the main thread never
+/// gets a flood of full-size RGBA buffers.
 const PREVIEW_INTERVAL: Duration = Duration::from_millis(100);
-/// Chunk size for `VV_SLOW_STREAM`=1.
-/// With this setting the worker sends chunks of this size with a pause
-/// between them.
-/// It continues until the first preview renders or `SLOW_DRIBBLE_MAX` bytes
-/// go out.
-/// After that it continues normally.
-/// This setting makes progressive decoding visible in debug runs.
+/// Chunk size for `VV_SLOW_STREAM`=1, which dribbles chunks of this size with a
+/// pause between them until the first preview renders or `SLOW_DRIBBLE_MAX`
+/// bytes go out: this makes progressive decoding visible in debug runs.
 const SLOW_CHUNK: usize = 4 * 1024;
 const SLOW_PAUSE: Duration = Duration::from_secs(1);
 const SLOW_DRIBBLE_MAX: usize = 256 * 1024;
 
 /// Messages from the loader worker to the main thread.
 ///
-/// The type carries only successes.
-/// A decode failure arrives as an [`Err`] through the same channel.
-/// [`Loader::try_recv`] can then return both as one
+/// The type carries only successes: a decode failure arrives as an [`Err`]
+/// through the same channel, so [`Loader::try_recv`] answers one
 /// `Result<DecodeMsg, LoadError>`.
-/// The `?` operator composes this result.
 pub enum DecodeMsg {
-    /// The JXL header is parsed.
-    /// The code knows the final dimensions, with the orientation applied.
-    /// No pixel data arrives yet.
+    /// The JXL header is parsed: the final dimensions, orientation applied, and
+    /// no pixel data yet.
     Header { width: ImgW, height: ImgH },
-    /// A progressive preview of the still-loading frame.
-    /// The frame is full-size and stays blurry until the end.
-    /// The worker sends a preview at most every `PREVIEW_INTERVAL`.
-    /// `blur` is the tiny blurred copy for the `VV_BLUR_BG` gimmick.
-    /// It is `None` when the gimmick is off.
+    /// A progressive preview of the still-loading frame, full-size and blurry:
+    /// the JXL path sends one at most every `PREVIEW_INTERVAL`.
     Preview {
         frame: Ready,
-        /// The tiny blurred copy for the `VV_BLUR_BG` gimmick, which measures
-        /// `VV_BLUR_PX` on its long side and uploads in one cheap call.
+        /// The tiny blurred copy for the `VV_BLUR_BG` gimmick, when the job
+        /// asked for one.
         blur: Option<DecodedImage>,
-        /// The source rect and scale the frame covers, for a loader that
-        /// paints one region instead of the whole plane.
+        /// The source rect and scale the frame covers, for a loader that paints
+        /// one region instead of the whole plane.
         ///
-        /// A book answers its first spread, because that spread is what the
-        /// fit frames at open.
-        /// The view adopts such a frame as its region patch, so the sharp
-        /// open picture lands on the first frame instead of after a whole-book
-        /// render.
+        /// A book answers its first spread, because that spread is what the fit
+        /// frames at open, and the view adopts such a frame as its region patch.
         /// None means the frame covers the whole plane.
         patch: Option<region::Patch>,
     },
@@ -139,10 +117,8 @@ pub enum DecodeMsg {
         frame: Ready,
         blur: Option<DecodedImage>,
         /// The milliseconds this worker spent on the plane, from its first
-        /// byte to this answer.
-        ///
-        /// The worker measures it, so the number is the decode and not the
-        /// wait of a channel the frame drained on a later frame.
+        /// byte to this answer: the wait of a channel a later frame drained is
+        /// not part of it.
         ms: f64,
         /// The progressive previews this worker sent for the plane, so a
         /// report names whether the streaming path ran at all.
@@ -174,9 +150,8 @@ pub struct Loader {
 
 impl Loader {
     /// Start the worker for `surface`, which renders plane 0.
-    /// `preview_px` limits the long side of progressive-preview buffers.
-    /// The screen never shows more pixels than that.
-    /// Full-size RGBA every `PREVIEW_INTERVAL` wastes allocations.
+    /// `preview_px` limits the long side of progressive-preview buffers,
+    /// because the screen never shows more pixels than that.
     #[must_use]
     pub fn start(
         surface: Box<dyn Surface>,
@@ -186,10 +161,10 @@ impl Loader {
         Self::start_plane(surface.into(), 0, preview_px, uploader)
     }
 
-    /// Start the worker for one plane of `surface`.
-    /// [`Self::start`] is the plane-0 shorthand.
-    /// Only plane 0 of a one-plane surface can stream: the progressive byte
-    /// path renders the whole file into that plane.
+    /// Start the worker for one plane of `surface`, of which [`Self::start`] is
+    /// the plane-0 shorthand.
+    /// Only plane 0 of a one-plane surface can stream: the progressive byte path
+    /// renders the whole file into that plane.
     ///
     /// `uploader` turns every finished frame into a texture on this worker, so
     /// the main thread only draws. A caller with no device (`None`, which is
@@ -204,20 +179,16 @@ impl Loader {
         let (tx, rx) = channel();
         let cancel = Arc::new(AtomicBool::new(false));
         let worker_cancel = cancel.clone();
-        // Detached on purpose: the main thread never joins.
-        // The worker ends on cancellation or when the sends start to fail
-        // (the receiver dropped).
-        // The gimmick settings are parsed once per load, so a worker never
-        // reads the environment.
+        // Detached on purpose: the main thread never joins, and the worker ends
+        // on cancellation or when the sends start to fail.
         let blur = blurbg::Config::from_env_if_enabled();
         let uploader = uploader.clone();
         std::thread::spawn(move || {
-            // One span for the worker body, so every event a stream emits
-            // names the decode it belongs to and not the frame that drained
-            // it.
-            // The level is ERROR because the one event of a stream that a
-            // default run shows is the upload failure, and a span below the
-            // filter is disabled with its fields unrecorded.
+            // One span for the worker body, so every event a stream emits names
+            // the decode it belongs to and not the frame that drained it.
+            // The level is ERROR because a default run only shows the upload
+            // failure of a stream, and a span below the filter is disabled with
+            // its fields unrecorded.
             let span = tracing::error_span!("decode", plane, preview_px = preview_px.raw());
             let _e = span.enter();
             match stream(
@@ -242,8 +213,7 @@ impl Loader {
         Loader { cancel, rx }
     }
 
-    /// Poll the next queued message.
-    /// The function does not block.
+    /// Poll the next queued message, without blocking.
     #[must_use]
     pub fn try_recv(&self) -> Option<Result<DecodeMsg, LoadError>> {
         self.rx.try_recv().ok()
@@ -258,10 +228,9 @@ impl Drop for Loader {
 
 /// The worker body.
 ///
-/// `Ok(Some(msg))` is a terminal success (`Done`).
-/// `Ok(None)` means the worker stopped and sends nothing.
-/// Any other progress (`Header`, `Preview`) goes out through `tx`
-/// directly.
+/// `Ok(Some(msg))` is a terminal success (`Done`), and `Ok(None)` means the
+/// worker stopped and sends nothing.
+/// Any other progress (`Header`, `Preview`) goes out through `tx` directly
 fn stream(
     surface: &dyn Surface,
     plane: usize,
@@ -288,11 +257,10 @@ fn stream(
     );
     let _ = tx.send(Ok(DecodeMsg::Header { width, height }));
 
-    // A book holds every page in one plane, so a whole-plane render
-    // interprets every page, and its cost grows with the page count.
-    // The fit frames the first spread, so that spread is the one picture the
-    // window shows at open: render it first, and let the coarse whole-book
-    // render follow as the zoom-out fallback.
+    // A book holds every page in one plane, so a whole-plane render interprets
+    // every page and its cost grows with the page count: render the spread the
+    // fit frames first, and let the coarse whole-book render follow as the
+    // zoom-out fallback.
     if surface.spread_count() > 0 {
         return stream_book(surface, plane, info, tx, blur, preview_px, uploader);
     }
@@ -328,14 +296,11 @@ fn stream(
 
 /// The loader of a book: one spread, then the coarse whole book.
 ///
-/// The first message paints the spread the fit frames, so the sharp open
-/// picture lands after one spread render instead of after a whole-book
-/// render.
-/// The view adopts it as its region patch, and the ordinary region painter
-/// refines it with a margin once the view holds still.
-/// The last message renders the whole book at the preview scale, never at
-/// 1.0: the whole book only ever shows as the fallback under the patch, and
-/// a scale-1.0 pass would interpret every page a second time for pixels the
+/// The first message paints the spread the fit frames, and the view adopts it as
+/// its region patch, which the ordinary region painter refines with a margin
+/// once the view holds still.
+/// The last message renders the whole book at the preview scale and never at
+/// 1.0: a scale-1.0 pass would interpret every page a second time for pixels the
 /// screen never shows.
 fn stream_book(
     surface: &dyn Surface,
@@ -354,10 +319,9 @@ fn stream_book(
         let long = spread.width().max(spread.height()).max(1.0);
         let scale = (preview_px.raw() as f32 / long).max(f32::MIN_POSITIVE);
         if let Ok(image) = surface.render(View::region(plane, spread, scale)) {
-            // The render clamps its own scale, so the patch takes the scale
-            // the pixels really hold.
-            // Both axes approximate that one number, and the larger one keeps
-            // the patch from claiming less detail than it has.
+            // The render clamps its own scale, so the patch takes the scale the
+            // pixels really hold: the larger axis approximation keeps it from
+            // claiming less detail than it has.
             let used = (image.width().raw() as f32 / spread.width().max(1.0))
                 .max(image.height().raw() as f32 / spread.height().max(1.0));
             if used.is_finite() && used > 0.0 {
@@ -383,11 +347,9 @@ fn stream_book(
     }))
 }
 
-/// JPEG XL progressive decode.
-/// The function reads fixed-size chunks from the source's byte stream and
-/// feeds them into jxl-oxide.
-/// jxl-oxide renders previews while the first frame still loads.
-/// The worker sends the full render at the end.
+/// JPEG XL progressive decode: the function reads chunks from the source's byte
+/// stream, feeds them into jxl-oxide, and sends the previews it renders while
+/// the first frame still loads.
 fn stream_jxl(
     source: &mut dyn ChunkSource,
     cancel: &AtomicBool,
@@ -398,9 +360,8 @@ fn stream_jxl(
 ) -> Result<Option<DecodeMsg>, LoadError> {
     let start = Instant::now();
     let slow = std::env::var_os("VV_SLOW_STREAM").is_some();
-    // `try_init` consumes the uninit image.
-    // The code keeps it in an Option so the NeedMoreData branch can put it
-    // back.
+    // An Option, because `try_init` consumes the uninit image and the
+    // NeedMoreData branch puts it back.
     let mut uninit = Some(JxlImage::builder().build_uninit());
     let mut image: Option<JxlImage> = None;
     let mut last_preview: Option<Instant> = None;
@@ -412,10 +373,8 @@ fn stream_jxl(
         if cancel.load(Ordering::Relaxed) {
             return Ok(None);
         }
-        // Slow mode: keep dribbling small chunks (with pauses) until the
-        // first preview renders.
-        // A single dribble usually carries only the header and shows
-        // nothing.
+        // Slow mode: keep dribbling small chunks, with pauses, until the first
+        // preview renders: a single dribble usually carries only the header.
         let dribbling = slow && last_preview.is_none() && dribbled < SLOW_DRIBBLE_MAX;
         let chunk_size = if dribbling { SLOW_CHUNK } else { CHUNK };
         let n = read_chunk(source, &mut buf[..chunk_size])?;
@@ -444,26 +403,22 @@ fn stream_jxl(
             }
         }
 
-        // Progressive preview while the first frame still loads.
-        // Once any frame finishes (the only frame, for stills), wait for
-        // the final render.
-        // This also stops animations from overwriting frame 0 with a
-        // half-loaded frame 1.
+        // Progressive preview while the first frame still loads, and none once
+        // any frame finishes (the only frame, for stills): this also stops
+        // animations from overwriting frame 0 with a half-loaded frame 1.
         if let Some(img) = &mut image
             && img.num_loaded_keyframes() == 0
             && !img.is_loading_done()
         {
             let due = last_preview.is_none_or(|t| t.elapsed() >= PREVIEW_INTERVAL);
             if due {
-                // Render errors are normal while groups or passes are
-                // missing.
-                // The code ignores them and retries after the next chunk.
+                // Render errors are normal while groups or passes are missing,
+                // so the code ignores them and retries after the next chunk.
                 if let Ok(render) = img.render_loading_frame() {
                     let image = fb_to_rgba(&render.image_all_channels())?;
-                    // Previews never need full resolution (the screen is
-                    // smaller).
-                    // The code caps the long side so a 50 MP image does not
-                    // allocate ~200 MB of RGBA per preview.
+                    // A preview never needs full resolution: the long side is
+                    // capped so a 50 MP image does not allocate ~200 MB of RGBA
+                    // per preview.
                     let image = downscale_rgba(image, LongSide::new(preview_px.raw()));
                     let blur = blur.map(|config| config.blur(&image));
                     let _ = tx.send(Ok(DecodeMsg::Preview {
@@ -485,7 +440,7 @@ fn stream_jxl(
 
         if dribbling {
             dribbled += n;
-            // Cancel-aware pause so ESC never sticks for a full pause.
+            // A cancel-aware pause, so ESC never sticks for a full pause.
             for _ in 0..(SLOW_PAUSE.as_millis() / 50) {
                 if cancel.load(Ordering::Relaxed) {
                     return Ok(None);
@@ -512,9 +467,7 @@ fn stream_jxl(
 }
 
 /// Upload a rendered frame when the worker holds a device, so the main thread
-/// only draws it.
-///
-/// A test passes no uploader, and the frame stays pixels.
+/// only draws it, and leave the frame as pixels when a test passes no uploader.
 fn ready(image: DecodedImage, uploader: Option<&Uploader>) -> Ready {
     match uploader {
         Some(uploader) => match uploader.image(&image) {
@@ -531,10 +484,9 @@ fn ready(image: DecodedImage, uploader: Option<&Uploader>) -> Ready {
     }
 }
 
-/// Read up to `buf.len()` bytes from the stream.
-/// The function returns 0 at the end of the stream.
-/// It makes a single read call.
-/// Short reads are correct: the next loop iteration reads more data then.
+/// Read up to `buf.len()` bytes from the stream, 0 at the end.
+///
+/// Short reads are correct: the next loop iteration reads the rest.
 fn read_chunk(source: &mut dyn ChunkSource, buf: &mut [u8]) -> Result<usize, LoadError> {
     source.read(buf).map_err(LoadError::Io)
 }
@@ -549,7 +501,6 @@ mod tests {
         tempfile::TempDir::new().unwrap()
     }
 
-    /// Poll the loader until a message arrives or `timeout` goes by.
     fn wait(loader: &Loader, timeout: Duration) -> Option<Result<DecodeMsg, LoadError>> {
         let start = Instant::now();
         while start.elapsed() < timeout {
@@ -566,14 +517,13 @@ mod tests {
         let img = |w: u32, h: u32, v: u8| {
             DecodedImage::from_exact(ImgW::new(w), ImgH::new(h), vec![v; (w * h * 4) as usize])
         };
-        // Above the cap: 800x200 with cap 64 -> 64x16, RGBA8 length matches.
+        // 800x200 with cap 64: 64x16, and the RGBA8 length matches.
         let out = downscale_rgba(img(800, 200, 7), LongSide::new(64));
         assert_eq!((out.width(), out.height()), (ImgW::new(64), ImgH::new(16)));
         assert_eq!(
             out.as_rgba().len(),
             (out.width().raw() * out.height().raw() * 4) as usize
         );
-        // Below the cap: returned untouched.
         let src = img(32, 16, 7);
         let out = downscale_rgba(src.clone(), LongSide::new(64));
         assert_eq!((out.width(), out.height()), (ImgW::new(32), ImgH::new(16)));
@@ -583,8 +533,8 @@ mod tests {
     #[test]
     fn png_loads_as_header_then_done() {
         // Non-JXL content has no progressive data: a Header with the natural
-        // dimensions (so the view fits at once), then exactly one Done.
-        // No Preview: an image does not set `previews()`.
+        // dimensions, so the view fits at once, then exactly one Done and no
+        // Preview, because an image does not set `previews()`.
         let tmp = temp_dir();
         let dir = tmp.path();
         let path = dir.join("img.png");
@@ -619,20 +569,17 @@ mod tests {
             (ImgW::new(done.dims().0), ImgH::new(done.dims().1)),
             (ImgW::new(4), ImgH::new(3))
         );
-        // A test passes no uploader, so the frame stays pixels and its buffer
-        // is checked here.
+        // A test passes no uploader, so the frame stays pixels.
         assert_eq!(done.pixels().unwrap().as_rgba().len(), 4 * 3 * 4);
-        // The answer carries what the decode cost, so the frame that adopts it
-        // reports a worker's time and not a queue's.
         assert_eq!(previews, 0, "an image sends no preview");
         assert!((0.0..10_000.0).contains(&ms), "a 4x3 png is not slow: {ms}");
     }
 
     #[test]
     fn a_vector_file_announces_its_base_size_then_paints() {
-        // A vector file parses in a few milliseconds and paints in tens, so
-        // the Header goes out first and the window fits the picture while the
-        // base raster arrives.
+        // A vector file parses in a few milliseconds and paints in tens, so the
+        // Header goes out first and the window fits the picture while the base
+        // raster arrives.
         let tmp = temp_dir();
         let dir = tmp.path();
         let path = dir.join("drawing.svg");
@@ -707,11 +654,9 @@ mod tests {
 
     #[test]
     fn a_book_paints_its_first_spread_then_a_coarse_whole_book() {
-        // A book holds every page in one plane, so a whole-plane render
-        // interprets every page.
-        // The loader therefore paints the spread the fit frames first, as a
-        // region patch, and the whole book only as the coarse fallback: never
-        // at scale 1.0, whose pixels the screen never shows.
+        // A book holds every page in one plane, so the loader paints the spread
+        // the fit frames first, as a region patch, and the whole book only as
+        // the coarse fallback.
         let tmp = temp_dir();
         let dir = tmp.path();
         let path = dir.join("book.pdf");
@@ -741,8 +686,8 @@ mod tests {
                 DecodeMsg::Preview {
                     frame, patch: p, ..
                 } => {
-                    // One spread, never the whole book, and it covers the
-                    // window at the opened fit.
+                    // One spread, never the whole book, and it covers the window
+                    // at the opened fit.
                     let rect = p.expect("a book previews one region").rect;
                     assert_eq!(rect.width(), plane.w);
                     assert!(rect.height() < plane.h, "one row, not the book");
@@ -760,10 +705,7 @@ mod tests {
             ))
         );
         assert!(patch.is_some(), "the opening spread paints first");
-        // The book sent exactly that one spread before the fallback, which is
-        // what the answer's own count says.
         assert_eq!(previews, 1, "one spread, then the whole book");
-        // The fallback carries the whole plane at the preview scale.
         let (width, height) = done.dims();
         assert!(width.max(height) <= 512, "the fallback stays coarse");
         assert!(f32::from(u16::try_from(height).unwrap()) < plane.h);
@@ -771,8 +713,7 @@ mod tests {
 
     #[test]
     fn garbage_jxl_extension_fails_cleanly() {
-        // The .jxl extension decides before the code sniffs the content.
-        // The content is not a codestream.
+        // The `.jxl` extension decides before the code sniffs the content.
         let tmp = temp_dir();
         let dir = tmp.path();
         let path = dir.join("x.jxl");
@@ -810,10 +751,9 @@ mod tests {
 
     #[test]
     fn cancel_stops_the_worker() {
-        // Dropping the loader must terminate the worker without a hang.
-        // A fresh handle cannot join the thread.
-        // Instead start a loader on a big-ish file, drop it immediately,
-        // and assert that no more messages arrive (the channel is closed).
+        // Dropping the loader must terminate the worker without a hang, and a
+        // fresh handle cannot join the thread: start a loader on a big-ish file,
+        // drop it at once, and assert that this test finishes.
         let tmp = temp_dir();
         let dir = tmp.path();
         let path = dir.join("img.png");
@@ -823,8 +763,7 @@ mod tests {
         let loader = Loader::start(surface, PreviewPx::new(512), &None);
         drop(loader);
         std::thread::sleep(Duration::from_millis(50));
-        // Nothing to assert beyond "no panic, no hang".
-        // A `try_recv` on the dropped receiver never becomes observable.
-        // The real check is that this test finishes.
+        // Nothing to assert beyond "no panic, no hang": a `try_recv` on the
+        // dropped receiver never becomes observable.
     }
 }

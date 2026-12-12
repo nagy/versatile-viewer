@@ -16,16 +16,10 @@
 //! built from `scene::Primitive` — a producer that linked this tree would be a
 //! second copy of it in its own build.
 //!
-//! The four steps a client takes:
-//!
-//! 1. spawn `vv --mcp`, whose stdout carries protocol frames and nothing else;
-//! 2. write a `tools/call` line naming `vv_show_scene` and its `document`;
-//! 3. read the answer line and check `isError`;
-//! 4. keep speaking, or wait, while the window stays interactive.
-//!
 //! Revision `2026-07-28` is stateless: there is no `initialize` handshake and no
 //! session, and every request carries the protocol version and the client's own
-//! name in its `_meta` fields.
+//! name in its `_meta` fields. `vv --mcp` writes protocol frames on stdout and
+//! nothing else.
 
 use std::{
     io::{BufRead, BufReader, Write},
@@ -49,8 +43,6 @@ fn main() -> Result<()> {
     };
     let document = document();
     match out {
-        // The file route: the same document, painted by a launch instead of a
-        // tool call.
         Some(path) => {
             std::fs::write(&path, serde_json::to_vec_pretty(&document)?)
                 .with_context(|| format!("cannot write {}", path.display()))?;
@@ -70,22 +62,19 @@ fn main() -> Result<()> {
 ///
 /// The list is stated in plane units and carries no scale, so the viewer decides
 /// where those units land: a zoom is a change of the transform and never a new
-/// document. A producer whose two axes are independent (a time axis and a price
-/// axis, a map's two meridians) states a `viewport` box of the plane instead and
-/// each axis takes its own ratio. This drawing is one picture with one aspect,
-/// so it states no box and the viewer frames the whole plane uniformly.
+/// document. This drawing is one picture with one aspect, so it states no
+/// `viewport` box and the viewer frames the whole plane uniformly.
 fn document() -> serde_json::Value {
     serde_json::json!({
         "version": 2,
         "plane": { "width": 320.0, "height": 200.0 },
         "primitives": [
-            // The paper. A producer paints what it drew on: a list that paints
-            // none shows the window background through the gaps.
+            // The paper: a list that paints none shows the window background
+            // through the gaps.
             { "Rect": {
                 "rect": { "x0": 0.0, "y0": 0.0, "x1": 320.0, "y1": 200.0 },
                 "paint": { "Solid": { "r": 250, "g": 248, "b": 244, "a": 255 } } } },
-            // A bar with a ramp. `from` and `to` are in surface units, and the
-            // stops are the colors along them.
+            // A bar with a ramp. The stops are the colors along `from` to `to`.
             { "Path": {
                 "path": [
                     { "MoveTo": { "x": 40.0, "y": 150.0 } },
@@ -105,8 +94,8 @@ fn document() -> serde_json::Value {
                     "spread": "Pad" } },
                 "fill_rule": "NonZero",
                 "stroke": null } },
-            // The data: a polyline with a stroke and no fill, so its width, its
-            // caps, its joins and its dashes travel with the shape.
+            // The data: a polyline with a stroke and no fill, so its width, caps,
+            // joins and dashes travel with the shape.
             { "Path": {
                 "path": [
                     { "MoveTo": { "x": 40.0, "y": 120.0 } },
@@ -141,9 +130,8 @@ fn document() -> serde_json::Value {
 /// Spawn `vv --mcp`, hand it the document and wait for the window to close.
 ///
 /// The tool is asked for first, because a `vv` that does not serve it answers a
-/// protocol error and no picture at all: a binary built before the tool existed
-/// is a stale build far more often than it is a missing feature, so the message
-/// names the binary and the command that rebuilds it.
+/// protocol error and no picture at all: a stale build is the cause far more
+/// often than a missing feature, so the message names the rebuild.
 fn show(document: &serde_json::Value) -> Result<()> {
     let binary = executable();
     let mut child = spawn(&binary)?;
@@ -281,9 +269,8 @@ fn executable() -> PathBuf {
 
 /// Start `vv --mcp` with its own pipes.
 ///
-/// Its stdin and stdout belong to this conversation, so they are piped.
-/// Its stderr is inherited: a diagnostic from the viewer belongs on the
-/// terminal that ran the producer.
+/// Its stderr is inherited: a diagnostic from the viewer belongs on the terminal
+/// that ran the producer.
 fn spawn(binary: &Path) -> Result<Child> {
     Command::new(binary)
         .arg("--mcp")

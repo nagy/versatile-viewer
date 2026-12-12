@@ -11,26 +11,21 @@
 //! rects with the squarified algorithm of Bruls, Huizing and van Wijk, so a
 //! weight reads as an area and a rect stays as square as the grid allows.
 //! [`laid_out`] is the shape the surface draws: it lays the tree out for
-//! [`layout_frame`]'s grid and stretches the rects onto the plane, because a
-//! squarified layout is discontinuous in the shape it fills and a window dragged
-//! a pixel at a time would otherwise choose new rows on every pixel.
-//! No gutter is laid out. The rects tile the frame edge to edge, and each level
-//! paints its own outline over the lines it lands on: an outline straddles its
-//! line, half on each side, so the outlines of two neighbours cover the same
-//! pixels and the line shows the thicker of the two. A nesting level therefore
-//! never adds to the room another one took, and the depth still reads, because
-//! [`outline_for`] gives a containing group a heavier line than its children and
-//! a tile the finest line of the map.
-//! [`painted`] paints one layout: a tile is a fill, a rect's boundary is a
-//! stroke, and a label is the outlines of the host's sans-serif face, so a
-//! region paint pays only for the pixels the window shows.
-//! No document stands between the layout and the pixels: an SVG text, its XML
-//! parse and a rasterizer built for whole documents cost four megabytes and a
-//! round trip to draw sixteen hundred rectangles.
+//! [`layout_frame`]'s grid and stretches the rects onto the plane.
+//!
+//! No gutter is laid out.
+//! The rects tile the frame edge to edge, and each level paints its own outline
+//! over the lines it lands on: an outline straddles its line, half on each side,
+//! so the outlines of two neighbours cover the same pixels and the line shows the
+//! thicker of the two. A nesting level therefore never adds to the room another
+//! one took, and the depth still reads, because [`outline_for`] gives a
+//! containing group a heavier line than its children and a tile the finest line
+//! of the map.
+//! [`painted`] paints one layout into a pixmap: a tile is a fill, a rect's
+//! boundary is a stroke, and a label is the outlines of the host's sans-serif
+//! face, so a region paint pays only for the pixels the window shows.
 //! A label takes the largest size its own rect leaves room for, under the caps
-//! of [`cap_for`] and over the floor of `FONT_MIN`, so a wide sector carries a
-//! header that a narrow group could not hold, and a small tile carries a word a
-//! zoom makes readable.
+//! of [`cap_for`] and over the floor of `FONT_MIN`.
 //!
 //! A future zoomable treemap keeps [`layout`] as it stands: the frame is an
 //! argument, so a zoom re-lays-out the sub-frame under the viewport with the
@@ -39,13 +34,12 @@
 //! The map's *alternative zoom* ([`Surface::alt_zoom`]) is the scale of its
 //! labels: it multiplies the largest size a rect may take (see [`cap_for`] and
 //! [`leaf_label`]), and a group's band grows with the header it holds, so a step
-//! of that zoom takes room from the group's children and the tiles below lay
-//! themselves out around it. That is why the level is an argument of [`layout`]
-//! rather than a paint setting: a label's size decides the shape of the map.
+//! of that zoom takes room from the group's children.
+//! That is why the level is an argument of [`layout`] rather than a paint
+//! setting: a label's size decides the shape of the map.
 //! The scale is a ceiling and never a floor: [`FONT_MIN`] is the size a word
 //! needs to read at all, so it stays where it is, and a scale that lifted it
-//! would delete every caption a small tile could hold instead of leaving the
-//! map's text to grow where its rects leave room.
+//! would delete every caption a small tile could hold.
 //! A treemap opens at 1.0 and holds [`TEXT_MIN`] to [`TEXT_MAX`].
 
 use std::{
@@ -83,7 +77,7 @@ const OUTLINE_LEAF: f32 = 1.4;
 const FONT_TOP: f32 = 22.0;
 /// The largest label size of an inner group, in frame pixels.
 const FONT_MID: f32 = 15.0;
-/// The largest label size inside one leaf.
+/// The largest label size inside one leaf, in frame pixels.
 const FONT_LEAF: f32 = 18.0;
 /// The smallest label size a rect carries, in frame pixels.
 ///
@@ -104,10 +98,10 @@ const LEAF_PAD: f32 = 2.5;
 /// The advance of an uppercase letter or a digit, per unit of label size.
 ///
 /// The fit is an estimate: the size a rect takes is decided when the tree is laid
-/// out, before any face is known, and `usvg` measures the real run only when it
-/// parses the document. This is the mean advance of `A-Z` and `0-9` in the face
-/// the devshell resolves (0.642, and 0.937 at its widest, the `W`), with a margin
-/// that keeps all but a couple of a map's labels inside their rect.
+/// out, before any face is known, and the real run is measured only when the face
+/// resolves. This is the mean advance of `A-Z` and `0-9` in the face the devshell
+/// resolves (0.642, and 0.937 at its widest, the `W`), with a margin that keeps
+/// all but a couple of a map's labels inside their rect.
 const ADVANCE_UPPER: f32 = 0.68;
 /// The advance of a lowercase letter, per unit of label size.
 ///
@@ -128,9 +122,7 @@ const TEXT_MIN: f32 = 0.5;
 ///
 /// At this scale a sector's header reaches eighty-eight units and its band a
 /// third of its rect, so the tiles below it lay themselves out again in what is
-/// left: the map rearranges around its own words. A tile's caption is its own
-/// rect's to grow into, so it thins as the bands take the room and never grows
-/// past what that rect holds.
+/// left: the map rearranges around its own words.
 const TEXT_MAX: f32 = 4.0;
 /// The levels the map's alternative zoom moves between.
 ///
@@ -239,7 +231,6 @@ pub struct Node {
     /// A group carries the sum of its children, so one weight rules the whole
     /// map.
     pub weight: f32,
-    /// The children of a group, empty for a leaf.
     pub children: Vec<Node>,
 }
 
@@ -352,7 +343,6 @@ pub struct Placed<'a> {
     pub depth: u8,
     /// The fill of the rect, and the shade its band takes.
     pub fill: Color,
-    /// What the rect puts on the paper.
     pub ink: Ink,
 }
 
@@ -364,11 +354,7 @@ pub struct Placed<'a> {
 ///
 /// A squarified layout is discontinuous in the shape it fills: the rows are
 /// chosen by comparing aspect ratios, and one pixel of aspect can put a row of
-/// tiles somewhere else — a window 1280 wide beside one 1299 wide moves a
-/// hundred leaves by up to three hundred units, while 1284 beside 1285 moves
-/// none. A window dragged a pixel at a time therefore lays the tree out again on
-/// every pixel it lands on, and the map reads as jumping.
-///
+/// tiles somewhere else.
 /// So the layout is computed for [`layout_frame`]'s shape and stretched onto
 /// `frame`: a drag of a few pixels rescales the same rectangles instead of
 /// choosing new ones, and the tree is laid out again only when the window's
@@ -659,8 +645,6 @@ fn clip(rect: Crop, limit: Crop) -> Crop {
 ///
 /// The size itself comes from the room a rect leaves (see [`band_for`] and
 /// [`leaf_label`]); this is the ceiling that keeps one huge tile from shouting.
-/// The alternative zoom scales the ceiling, so the same rect carries a larger
-/// word at a higher level of it.
 fn cap_for(depth: u8, labels: f32) -> f32 {
     labels
         * match depth {
@@ -894,9 +878,6 @@ fn dim(color: Color) -> Color {
 /// The map is painted from the layout itself, the way it is listed from it: a
 /// tile is a fill, a rect's boundary is a stroke, and a label is the outlines of
 /// the host's sans-serif face.
-/// A document and an XML parse stood here before, and a picture of sixteen
-/// hundred rectangles paid four megabytes of tree and a round trip through
-/// `<rect>` elements to land on the same pixels this function writes.
 fn painted(
     layout: &[Placed],
     region: Crop,
@@ -1088,9 +1069,8 @@ impl Sheet {
 /// `color` as the rasterizer's paint.
 fn paint_of(color: Color) -> tiny_skia::Paint<'static> {
     // The pixmap is handed up as straight alpha (see [`Sheet::finish`]), which is
-    // true only while every paint of a map is opaque: the paper, the ink and the
-    // shades of [`shade`] all are, and a translucent one would darken the plane
-    // silently instead of reading as a see-through color.
+    // true only while every paint of a map is opaque: a translucent one would
+    // darken the plane silently instead of reading as a see-through color.
     debug_assert_eq!(color.a, 255, "a treemap paints opaque colors only");
     tiny_skia::Paint {
         shader: tiny_skia::Shader::SolidColor(rgba(color)),
@@ -1108,10 +1088,9 @@ fn rgba(color: Color) -> tiny_skia::Color {
 ///
 /// One entry per glyph id, because [`crate::svg::sans_serif_face`] hands out one
 /// face for the process: an outline is a pure function of an id under that face,
-/// and a size scales it when it is painted, so a tile's caption and a sector's
-/// header share the entry. Resolving one walks the face's own glyph table, which
-/// is worth a memo when a map draws four thousand glyphs of some hundred
-/// letters.
+/// and a size scales it when it is painted. Resolving one walks the face's own
+/// glyph table, which is worth a memo when a map draws four thousand glyphs of
+/// some hundred letters.
 fn glyph_path(id: u32) -> Option<Arc<tiny_skia::Path>> {
     // A memo of a pure function: a poisoned lock answers the table it holds,
     // because the entry it lost is one a later call resolves again.
@@ -1732,8 +1711,7 @@ mod tests {
 
     /// The bands take their share and the outlines take none, so the leaves
     /// cover most of the frame: every level's line is painted over the tiles
-    /// rather than taken out of them, and only the group headers keep area for
-    /// themselves.
+    /// rather than taken out of them.
     #[test]
     fn the_leaves_cover_most_of_the_frame_and_leave_it_only_to_the_bands() {
         let outer = frame();
@@ -1747,10 +1725,6 @@ mod tests {
 
     /// A containing group draws a heavier line than what it holds, so the depth
     /// of a group still reads now that the lines overlap instead of adding up.
-    ///
-    /// A sector of the sample map draws the heaviest line and an industry the one
-    /// below it, and a tile the finest — which is the whole table, read off the
-    /// map a reader sees rather than off the three constants.
     #[test]
     fn a_containing_group_draws_a_heavier_line() {
         let tree = sample_tree();
@@ -1787,12 +1761,9 @@ mod tests {
         );
     }
 
-    /// A tile is a tile wherever it sits, and never the line of a group.
-    ///
-    /// The line used to follow the node's depth alone, so a tree of two levels —
-    /// a sector whose children are leaves, which is what the public `Node` lets a
-    /// caller build — drew its tiles at an industry's weight, and a tree of one
-    /// level drew a sector's line around the whole plane.
+    /// A tile is a tile wherever it sits, and never the line of a group: a tree
+    /// of two levels, which is what the public `Node` lets a caller build, draws
+    /// its tiles at the finest weight.
     #[test]
     fn a_tile_carries_the_finest_line_wherever_it_sits() {
         let tree = Node::group(
@@ -1826,14 +1797,6 @@ mod tests {
 
     /// A boundary between two tiles of this map is one line of ink, and never
     /// two lines and a gutter.
-    ///
-    /// Each rect used to deflate before it laid its children out, so a nesting
-    /// level took room out of the level below it and the black of a map was the
-    /// sum of every level it crossed: two companies of different sectors were
-    /// 13 frame pixels apart (`2.5 + 2.5 + 1.5` on each side), those of two
-    /// industries of one sector 8, and those of one industry 3. The lines
-    /// straddle their boundaries now, so nothing is taken out of the plane and
-    /// the black between two tiles is one line.
     #[test]
     fn a_level_takes_no_room_out_of_the_plane() {
         let outer = frame();
@@ -1863,11 +1826,6 @@ mod tests {
 
     /// The black across a boundary is one line, and never two lines and a
     /// gutter.
-    ///
-    /// The gutters used to add up per level, so a map of fifteen hundred tiles
-    /// read as a wall of black frames. The outlines straddle their boundaries
-    /// now, so the lines on one boundary cover the same pixels and the black a
-    /// reader sees is the heaviest of them and never their sum.
     #[test]
     fn a_boundary_between_two_tiles_shows_one_line() {
         let tree = sample_tree();
@@ -1959,8 +1917,7 @@ mod tests {
     }
 
     /// A tile whose room runs out keeps its label at the floor and lets a zoom
-    /// read it, and one that cannot hold even those letters carries none: the
-    /// run would cross the outline into the tile beside it.
+    /// read it, and one that cannot hold even those letters carries none.
     #[test]
     fn a_tile_too_small_for_a_readable_label_still_keeps_one_it_can_hold() {
         // A tile that only holds a label below the size a reader could make out:
@@ -2216,12 +2173,6 @@ mod tests {
     }
 
     /// A pixel of window stretches the map instead of laying it out again.
-    ///
-    /// A squarified layout is discontinuous in the shape it fills: 1280 beside
-    /// 1299 moves a hundred leaves by up to three hundred units, so a window
-    /// dragged a pixel at a time lands on a new layout on every frame. The grid
-    /// holds the tree still across a run of pixels, so the map stretches by a
-    /// fraction of a percent instead of jumping, and it still fills the plane.
     #[test]
     fn a_drag_of_a_pixel_stretches_the_map_instead_of_laying_it_out() {
         let tree = sample_tree();
@@ -2419,10 +2370,6 @@ mod tests {
     }
 
     /// Every label of a map names one face, so the display pass parses it once.
-    ///
-    /// A copy per label would copy the whole face per rectangle of the map, and
-    /// the pass caches the outlines it resolved by the bytes of the face, so one
-    /// shared `Arc` is what keeps a relaid map cheap.
     #[test]
     fn the_labels_of_a_map_share_one_face() {
         let surface = TreemapSurface::from_tree(sample_tree());
@@ -2473,13 +2420,6 @@ mod tests {
 
     /// A header's pen starts at its band's pad and a caption centers on its
     /// rect's middle, and the list places its glyphs from the same anchor.
-    ///
-    /// The first frames of a launch paint the raster plane and the frame the
-    /// list arrives paints the glyphs instead, so a placement the two painters
-    /// derived apart showed as a jump: a header the list centered on the
-    /// *estimate* of its width landed nine to twelve units right of the raster's
-    /// own x. Both now read one placement per label (`label_at`), and this walks
-    /// the list and the layout against the two anchors the map means.
     #[test]
     fn a_header_starts_at_its_band_and_a_caption_centers_on_its_rect() {
         let Some((font, face)) = crate::svg::sans_serif_face() else {
@@ -2558,11 +2498,6 @@ mod tests {
     }
 
     /// One measurement of a label serves every frame that lays it out.
-    ///
-    /// Resolving a run parses the face and walks its charmap, and a map fits
-    /// five hundred labels into a frame, so a resize that measured them again
-    /// paid a third of the list it rebuilt. The entry outlives the frame and the
-    /// list: a relaid map draws its labels from what the first layout measured.
     #[test]
     fn a_label_is_measured_once() {
         let Some((font, face)) = crate::svg::sans_serif_face() else {
@@ -2637,10 +2572,6 @@ mod tests {
 
     /// The plane carries the paper under its lines, the fills of its tiles, and
     /// the ink of its labels.
-    ///
-    /// A document and a rasterizer stood here: the map writes its three passes
-    /// into a pixmap, so a level of the alternative zoom costs a megabyte and no
-    /// XML tree.
     #[test]
     fn the_painted_plane_carries_the_paper_the_tiles_and_the_ink() {
         let tree = sample_tree();
@@ -2696,9 +2627,6 @@ mod tests {
 
     /// A patch paints the rect it is asked for, and paints it exactly the way
     /// the whole plane paints that same rect.
-    ///
-    /// The layout is the region's anchor, so a window that shows a corner of the
-    /// map pays for that corner and never for the plane it lies on.
     #[test]
     fn a_patch_paints_the_region_it_is_asked_for() {
         let tree = sample_tree();
@@ -2742,10 +2670,6 @@ mod tests {
     }
 
     /// One outline serves every label and every size that names its glyph.
-    ///
-    /// Resolving one walks the face's glyph table, and a map draws four thousand
-    /// glyphs of some hundred letters, so the outline is kept at one em and the
-    /// paint scales it.
     #[test]
     fn a_glyph_outline_is_resolved_once() {
         let Some(advances) = label_run_of("VERSATILE") else {
