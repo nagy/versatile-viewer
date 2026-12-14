@@ -24,7 +24,7 @@ License: AGPL-3.0-or-later.
 - `flake.nix` — the inputs, the runtime libraries, the environment and the member list. The derivations come from the house Rust part (`nagy.rust`), the formatter settings from the house treefmt part.
 - `nix/vv-module.nix` — the NixOS module: installs `vv` and writes configured converter rules to `/etc/xdg/vv/converters.toml`.
 
-A crate under `crates/` needs a line in `nagy.rust.members`, because the part derives one package, one rustdoc tree and three checks per member. `checks.workspace-members` compares that list against the workspace cargo reports and fails the gate when the two differ.
+A crate under `crates/` needs a line in `nagy.rust.members`, because the part derives one package and one rustdoc tree per member. The checks run once over the workspace (`checks.tests`, `checks.clippy`, `checks.doctests`), so the per-member list still keys the packages, and `checks.workspace-members` compares it against the workspace cargo reports and fails the gate when the two differ.
 
 The edges run one way: `vv-core` <- `vv-pixels` <- {`vv-gpu`, `vv-cache`, `vv-source`} <- `vv-view` <- `vv-cli`, and `vv-mcp` names `vv-core` alone.
 ADR 0004 records the layer split and ADR 0005 the cache split.
@@ -32,7 +32,7 @@ ADR 0004 records the layer split and ADR 0005 the cache split.
 ## Build and test
 
 - Run both gates before you call a change done. `nix flake check` covers the tree, and `nix build .#default` proves the shipped binary.
-- The flake carries one check per member: `<member>-tests`, `<member>-clippy` and `<member>-doctests`. Run `nix build .#checks.vv-cli-tests` for a fast loop over the binary's tests, the headless GPU paints included.
+- The flake carries one workspace test check, one clippy check and one doctest check: `checks.tests`, `checks.clippy`, `checks.doctests`. Run `nix build .#checks.tests` for a fast loop over the workspace tests, the headless GPU paints included.
 - Run `nix fmt` to format the tree.
 - The devshell exports the driver and `VV_GPU_REQUIRED=1` that the `#[ignore]`d paints need, so one command runs them and a host without an adapter fails instead of skipping:
   ```sh

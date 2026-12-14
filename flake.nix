@@ -138,9 +138,10 @@
             '';
 
           # One member per crate: cargo fingerprints dependencies per invocation, so
-          # a shared derivation would recompile the graph inside every target, and
-          # `checks.workspace-members` fails the gate when this list drifts from the
-          # workspace. `vv-cli` backs `packages.default`.
+          # each package and docs target gets its own release dependency derivation.
+          # The workspace checks run once over `--workspace` and share one dev cache,
+          # and `checks.workspace-members` fails the gate when this list drifts from
+          # the workspace. `vv-cli` backs `packages.default`.
           nagy.rust = {
             enable = true;
             src = ./.;
@@ -170,7 +171,8 @@
 
             inherit env;
 
-            # The test check runs the suite, so the package build repeats nothing.
+            # The workspace test check runs the suite, so the package build
+            # repeats nothing and its release deps build only the binary.
             testInPackage = false;
 
             # The paints are `#[ignore]`d, because a host with no display has no

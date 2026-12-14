@@ -647,9 +647,9 @@ A converted document opens as the same book. See
 
 ```sh
 nix build                # package
-nix build .#checks.vv-cli-tests   # tests, with the headless GPU paints
-nix build .#checks.vv-core-clippy # one layer's lint gate
-nix build .#vv-cli-doc   # one member's rustdoc
+nix build .#checks.tests # workspace tests, with the headless GPU paints
+nix build .#checks.clippy # workspace lint gate
+nix build .#vv-cli-doc    # one member's rustdoc
 nix fmt                  # treefmt: rustfmt, taplo, nixfmt
 nix develop              # shell with the lavapipe driver and LD_LIBRARY_PATH
 ```
