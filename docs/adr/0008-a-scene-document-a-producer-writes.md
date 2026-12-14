@@ -21,7 +21,7 @@ copy of the encoded stream and no walk of the geometry.
 
 Every fact such a producer needs is already in place. The vocabulary has a
 variant for a rect, a path with a fill and a `kurbo::Stroke`, a glyph run, a
-clip and an opacity layer. `SceneView::draw` encodes a list once per band and
+clip and an opacity layer. `DisplayPass::draw` encodes a list once per band and
 places it per frame. What is missing is the wire: nothing here has ever read a
 list from bytes it did not parse into a tree of its own.
 
@@ -79,7 +79,7 @@ book fits its first spread.
 **With no source adopted, a frame that draws no list draws nothing.**
 `wants_patch` reads `list_drawn`, and a source is what paints a fallback patch,
 so a scene launch leaves `source` empty: `refresh_plane` on a resize records the
-offer and stops, and a frame the pass refuses (`SceneView::draw` past
+offer and stops, and a frame the pass refuses (`DisplayPass::draw` past
 `LINE_BUDGET`) shows the window background instead of a plane texture that never
 existed. That is the honest picture rather than a new policy: nothing has
 rasterized this plane and nothing can.

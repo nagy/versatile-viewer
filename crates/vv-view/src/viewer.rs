@@ -52,7 +52,7 @@ use crate::{
     DecodedImage, TAP_SLACK,
     blurbg::{self, BlurBg},
     dim::{self, PreviewPx, WinH, WinW},
-    display::{Fallback, Request},
+    display::{DisplayPass, Fallback, Request},
     draw::{Color, Vec2},
     grid::{DecodeFailure, Grid, GridAction, Plan},
     input::Input,
@@ -68,12 +68,12 @@ use crate::{
     texture::Texture,
     theme,
     view::{
-        ALT_ZOOM_STEP, BACKGROUND, CropState, EASE_TIME, ListPass, Mode, NavKeys, OpenAlign,
-        PAN_RATE, Prefetch, ROTATE_DRAG_SPAN, ROTATE_DRAG_SPEED, Ramps, ViewState,
-        ZOOM_ANCHOR_DRIFT, ZOOM_DRAG_SPAN, ZOOM_DRAG_SPEED, ZOOM_IN, ZOOM_OUT, ZoomMode,
-        aim_fill_pan, attach_blur_bg, draw_cell, draw_patch, draw_selection, draw_turned,
-        keep_pivot, page_glide, pan_drag_speed, patch_covers, plane_drawn_at, put_back_view,
-        read_nav_mouse, same_plane, selection_rect, show_entry, view_filter,
+        ALT_ZOOM_STEP, BACKGROUND, CropState, EASE_TIME, Mode, NavKeys, OpenAlign, PAN_RATE,
+        Prefetch, ROTATE_DRAG_SPAN, ROTATE_DRAG_SPEED, Ramps, ViewState, ZOOM_ANCHOR_DRIFT,
+        ZOOM_DRAG_SPAN, ZOOM_DRAG_SPEED, ZOOM_IN, ZOOM_OUT, ZoomMode, aim_fill_pan, attach_blur_bg,
+        draw_cell, draw_patch, draw_selection, draw_turned, keep_pivot, page_glide, pan_drag_speed,
+        patch_covers, plane_drawn_at, put_back_view, read_nav_mouse, same_plane, selection_rect,
+        show_entry, view_filter,
     },
     zoomkeys::TypedKeys,
 };
@@ -620,7 +620,7 @@ pub struct Viewer {
     ///
     /// Vello compiles its compute pipelines when the pass is built, so a run that
     /// shows only pictures never pays for it.
-    scene_pass: ListPass,
+    scene_pass: DisplayPass,
 
     // --- what the viewer shows ---
     st: ViewState,
@@ -648,7 +648,7 @@ pub struct Viewer {
     title_open_id: Option<u64>,
     /// The picture [`ViewState::picture_gen`] counted when the display pass last
     /// saw it, so a frame that finds another one tells the pass to drop the paint
-    /// it holds (see [`ListPass::forget`]).
+    /// it holds (see [`DisplayPass::forget`]).
     painted_gen: u64,
     /// Set when the viewer exits entirely.
     quit: bool,
@@ -783,7 +783,7 @@ impl Viewer {
                 scene_wanted: false,
                 scene_pending: false,
             },
-            scene_pass: ListPass::default(),
+            scene_pass: DisplayPass::default(),
             grid: None,
             shows_grid: launch.shows_grid,
             keys: true,

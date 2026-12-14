@@ -46,7 +46,7 @@ use vv_core::{
     theme::THEME,
 };
 use vv_gpu::{
-    display::{Fallback, Request},
+    display::{DisplayPass, Fallback, Request},
     render::Renderer,
     texture::Filter,
 };
@@ -718,33 +718,9 @@ fn a_listed_pdf_page_lands_on_its_plane() {
         scale: vv_core::region::Scale::uniform(200.0 / plane.w),
         angle: 0.0,
     };
-    let mut pass = canvas
-        .renderer
-        .display_pass(&canvas.device)
-        .expect("a display-list pass");
-    let painted = pass
-        .draw(
-            &canvas.device,
-            &canvas.queue,
-            &list,
-            Request {
-                frame: &frame,
-                size: canvas.size,
-                fallback: Fallback::Nothing,
-                ahead: [None; 2],
-                list_box: None,
-            },
-        )
-        .expect("the list draws")
-        .expect("the list fits the frame");
-    canvas.renderer.texture(
-        painted.texture,
-        painted.src,
-        painted.quad,
-        Color::WHITE,
-        Filter::Linear,
-    );
-    let pixels = canvas.print();
+    let mut pass = DisplayPass::default();
+    let pixels =
+        show_list_frame(&mut canvas, &mut pass, &list, &frame).expect("the list fits the frame");
     assert_eq!(
         pixels.at(50, 50),
         [255, 0, 0, 255],
@@ -809,33 +785,9 @@ fn a_nested_document_lands_in_its_box() {
         scale: vv_core::region::Scale::uniform(200.0 / plane),
         angle: 0.0,
     };
-    let mut pass = canvas
-        .renderer
-        .display_pass(&canvas.device)
-        .expect("a display-list pass");
-    let painted = pass
-        .draw(
-            &canvas.device,
-            &canvas.queue,
-            &list,
-            Request {
-                frame: &frame,
-                size: canvas.size,
-                fallback: Fallback::Nothing,
-                ahead: [None; 2],
-                list_box: None,
-            },
-        )
-        .expect("the list draws")
-        .expect("the list fits the frame");
-    canvas.renderer.texture(
-        painted.texture,
-        painted.src,
-        painted.quad,
-        Color::WHITE,
-        Filter::Linear,
-    );
-    let pixels = canvas.print();
+    let mut pass = DisplayPass::default();
+    let pixels =
+        show_list_frame(&mut canvas, &mut pass, &list, &frame).expect("the list fits the frame");
     assert_eq!(pixels.at(50, 100), [0, 0, 255, 255], "the outer document");
     assert_eq!(
         pixels.at(150, 100),
@@ -881,33 +833,9 @@ fn a_display_list_paints_its_rects_and_its_pictures() {
         },
         scene::image_of(region::crop(120.0, 20.0, 40.0, 40.0), pixels),
     ]);
-    let mut pass = canvas
-        .renderer
-        .display_pass(&canvas.device)
-        .expect("a display-list pass");
-    let painted = pass
-        .draw(
-            &canvas.device,
-            &canvas.queue,
-            &list,
-            Request {
-                frame: &frame,
-                size: canvas.size,
-                fallback: Fallback::Nothing,
-                ahead: [None; 2],
-                list_box: None,
-            },
-        )
-        .expect("the list draws")
-        .expect("the list fits the frame");
-    canvas.renderer.texture(
-        painted.texture,
-        painted.src,
-        painted.quad,
-        Color::WHITE,
-        Filter::Linear,
-    );
-    let out = canvas.print();
+    let mut pass = DisplayPass::default();
+    let out =
+        show_list_frame(&mut canvas, &mut pass, &list, &frame).expect("the list fits the frame");
     assert_eq!(out.at(50, 50), [255, 0, 0, 255], "the rect fills its half");
     assert_eq!(out.at(140, 40), blue, "the picture lands in its box");
     assert_eq!(
@@ -920,7 +848,7 @@ fn a_display_list_paints_its_rects_and_its_pictures() {
 /// A list draws at every scale it is placed at.
 ///
 /// The pass encodes the list once in surface units and places the whole of it
-/// with one append per frame (see `SceneView::draw`), so a zoom has to move the
+/// with one append per frame (see `DisplayPass::draw`), so a zoom has to move the
 /// geometry exactly as the frame says and keep the curves sharp.
 #[test]
 #[ignore = "needs a Vulkan device"]
@@ -948,62 +876,15 @@ fn a_zoomed_list_follows_its_frame() {
     }]);
 
     let mut canvas = canvas!(200, 200);
-    let mut pass = canvas
-        .renderer
-        .display_pass(&canvas.device)
-        .expect("a display-list pass");
-    let at_one = pass
-        .draw(
-            &canvas.device,
-            &canvas.queue,
-            &list,
-            Request {
-                frame: &frame(1.0),
-                size: canvas.size,
-                fallback: Fallback::Nothing,
-                ahead: [None; 2],
-                list_box: None,
-            },
-        )
-        .expect("the list draws")
+    let mut pass = DisplayPass::default();
+    let one = show_list_frame(&mut canvas, &mut pass, &list, &frame(1.0))
         .expect("the list fits the frame");
-    canvas.begin(CLEAR);
-    canvas.renderer.texture(
-        at_one.texture,
-        at_one.src,
-        at_one.quad,
-        Color::WHITE,
-        Filter::Linear,
-    );
-    let one = canvas.print();
     assert_eq!(one.at(60, 60), [255, 0, 0, 255], "the rect at scale 1");
 
     // At scale 2 the rect spans window -50..50, so the pixel inside it at scale
     // 1 is background now.
-    let at_two = pass
-        .draw(
-            &canvas.device,
-            &canvas.queue,
-            &list,
-            Request {
-                frame: &frame(2.0),
-                size: canvas.size,
-                fallback: Fallback::Nothing,
-                ahead: [None; 2],
-                list_box: None,
-            },
-        )
-        .expect("the list draws")
+    let two = show_list_frame(&mut canvas, &mut pass, &list, &frame(2.0))
         .expect("the list fits the frame");
-    canvas.begin(CLEAR);
-    canvas.renderer.texture(
-        at_two.texture,
-        at_two.src,
-        at_two.quad,
-        Color::WHITE,
-        Filter::Linear,
-    );
-    let two = canvas.print();
     assert_eq!(two.at(20, 20), [255, 0, 0, 255], "the rect at scale 2");
     assert_eq!(
         two.at(60, 60),
@@ -1045,34 +926,16 @@ fn a_listed_opacity_layer_blends_its_content() {
     ]);
 
     let mut canvas = canvas!(200, 200);
-    let mut pass = canvas
-        .renderer
-        .display_pass(&canvas.device)
-        .expect("a display-list pass");
-    let painted = pass
-        .draw(
-            &canvas.device,
-            &canvas.queue,
-            &list,
-            Request {
-                frame: &frame(2.0),
-                size: canvas.size,
-                fallback: Fallback::Nothing,
-                ahead: [None; 2],
-                list_box: None,
-            },
-        )
-        .expect("the list draws")
-        .expect("the list fits the frame");
-    canvas.begin(Color::BLACK);
-    canvas.renderer.texture(
-        painted.texture,
-        painted.src,
-        painted.quad,
-        Color::WHITE,
-        Filter::Linear,
-    );
-    let out = canvas.print();
+    let mut pass = DisplayPass::default();
+    let out = show_list_frame_with(
+        &mut canvas,
+        &mut pass,
+        &list,
+        &frame(2.0),
+        Fallback::Nothing,
+        Color::BLACK,
+    )
+    .expect("the list fits the frame");
     let [r, g, b, a] = out.at(100, 100);
     // A red cover at half alpha over black reads about 128 of red, which is what
     // a layer that lost its content would not read.
@@ -1088,7 +951,7 @@ fn a_listed_opacity_layer_blends_its_content() {
 /// window puts it, from the paint the pass already has.
 ///
 /// The pass reuses its last paint while the window is still moving (see
-/// `SceneView::draw`), so the pixels have to land where a paint of the new window
+/// `DisplayPass::draw`), so the pixels have to land where a paint of the new window
 /// would have put them: a red half and a blue half tell a stretch that ignored
 /// the fit from a picture that landed at another scale.
 #[test]
@@ -1122,53 +985,22 @@ fn a_resized_window_places_the_paint_it_has() {
             paint: Paint::Solid(Color::new(0, 0, 255, 255)),
         },
     ]);
-    let mut pass = canvas
-        .renderer
-        .display_pass(&canvas.device)
-        .expect("a display-list pass");
-    let _ = pass
-        .draw(
-            &canvas.device,
-            &canvas.queue,
-            &list,
-            Request {
-                frame: &frame((200.0, 100.0)),
-                size: (200, 100),
-                fallback: Fallback::Nothing,
-                ahead: [None; 2],
-                list_box: None,
-            },
-        )
-        .expect("the list draws")
-        .expect("the list fits the frame");
+    let mut pass = DisplayPass::default();
+    let _ = show_list_frame_sized(
+        &mut canvas,
+        &mut pass,
+        &list,
+        &frame((200.0, 100.0)),
+        (200, 100),
+        Fallback::Nothing,
+        CLEAR,
+    )
+    .expect("the list fits the frame");
 
     // The window doubles, so the paint of the first frame covers the whole of
     // it and the halves stay halves.
-    let painted = pass
-        .draw(
-            &canvas.device,
-            &canvas.queue,
-            &list,
-            Request {
-                frame: &frame((400.0, 200.0)),
-                size: canvas.size,
-                fallback: Fallback::Nothing,
-                ahead: [None; 2],
-                list_box: None,
-            },
-        )
-        .expect("the list draws")
+    let out = show_list_frame(&mut canvas, &mut pass, &list, &frame((400.0, 200.0)))
         .expect("the list fits the frame");
-
-    canvas.begin(CLEAR);
-    canvas.renderer.texture(
-        painted.texture,
-        painted.src,
-        painted.quad,
-        Color::WHITE,
-        Filter::Linear,
-    );
-    let out = canvas.print();
     assert_eq!(
         out.at(100, 100),
         [255, 0, 0, 255],
@@ -2286,33 +2118,9 @@ fn a_listed_svg_lands_where_its_plane_does() {
         scale: vv_core::region::Scale::uniform(200.0 / plane),
         angle: 0.0,
     };
-    let mut pass = canvas
-        .renderer
-        .display_pass(&canvas.device)
-        .expect("a display-list pass");
-    let painted = pass
-        .draw(
-            &canvas.device,
-            &canvas.queue,
-            &list,
-            Request {
-                frame: &frame,
-                size: canvas.size,
-                fallback: Fallback::Nothing,
-                ahead: [None; 2],
-                list_box: None,
-            },
-        )
-        .expect("the list draws")
-        .expect("the list fits the frame");
-    canvas.renderer.texture(
-        painted.texture,
-        painted.src,
-        painted.quad,
-        Color::WHITE,
-        Filter::Linear,
-    );
-    let pixels = canvas.print();
+    let mut pass = DisplayPass::default();
+    let pixels =
+        show_list_frame(&mut canvas, &mut pass, &list, &frame).expect("the list fits the frame");
 
     assert_eq!(pixels.at(60, 60), [255, 0, 0, 255], "the square, moved");
     assert_eq!(
@@ -2686,33 +2494,8 @@ fn a_glyph_run_that_names_no_face_paints_nothing() {
             paint: Paint::Solid(Color::WHITE),
         },
     ]);
-    let mut pass = canvas
-        .renderer
-        .display_pass(&canvas.device)
-        .expect("a display-list pass");
-    let painted = pass
-        .draw(
-            &canvas.device,
-            &canvas.queue,
-            &list,
-            Request {
-                frame: &frame,
-                size: canvas.size,
-                fallback: Fallback::Nothing,
-                ahead: [None; 2],
-                list_box: None,
-            },
-        )
-        .expect("the frame draws")
-        .expect("the frame fits");
-    canvas.renderer.texture(
-        painted.texture,
-        painted.src,
-        painted.quad,
-        Color::WHITE,
-        Filter::Linear,
-    );
-    let out = canvas.print();
+    let mut pass = DisplayPass::default();
+    let out = show_list_frame(&mut canvas, &mut pass, &list, &frame).expect("the frame fits");
     assert_eq!(out.at(50, 50), [255, 0, 0, 255], "the rect still paints");
     assert_eq!(
         out.at(150, 50),
@@ -3166,33 +2949,9 @@ fn a_listed_book_places_its_pages() {
         scale: vv_core::region::Scale::uniform((256.0 / plane.w).min(256.0 / plane.h)),
         angle: 0.0,
     };
-    let mut pass = canvas
-        .renderer
-        .display_pass(&canvas.device)
-        .expect("a display-list pass");
-    let painted = pass
-        .draw(
-            &canvas.device,
-            &canvas.queue,
-            &list,
-            Request {
-                frame: &frame,
-                size: canvas.size,
-                fallback: Fallback::Nothing,
-                ahead: [None; 2],
-                list_box: None,
-            },
-        )
-        .expect("the list draws")
-        .expect("the list fits the frame");
-    canvas.renderer.texture(
-        painted.texture,
-        painted.src,
-        painted.quad,
-        Color::WHITE,
-        Filter::Linear,
-    );
-    let pixels = canvas.print();
+    let mut pass = DisplayPass::default();
+    let pixels =
+        show_list_frame(&mut canvas, &mut pass, &list, &frame).expect("the list fits the frame");
 
     for (page, want) in [(0usize, [255, 0, 0, 255]), (1usize, [0, 0, 255, 255])] {
         let slot = surface.page_box(page).expect("the page has a slot");
@@ -3260,33 +3019,9 @@ fn a_listed_book_places_its_pages_below_one_base_unit() {
         scale: vv_core::region::Scale::uniform((win_w / plane.w).min(win_h / plane.h)),
         angle: 0.0,
     };
-    let mut pass = canvas
-        .renderer
-        .display_pass(&canvas.device)
-        .expect("a display-list pass");
-    let painted = pass
-        .draw(
-            &canvas.device,
-            &canvas.queue,
-            &list,
-            Request {
-                frame: &frame,
-                size: canvas.size,
-                fallback: Fallback::Nothing,
-                ahead: [None; 2],
-                list_box: None,
-            },
-        )
-        .expect("the list draws")
-        .expect("the list fits the frame");
-    canvas.renderer.texture(
-        painted.texture,
-        painted.src,
-        painted.quad,
-        Color::WHITE,
-        Filter::Linear,
-    );
-    let pixels = canvas.print();
+    let mut pass = DisplayPass::default();
+    let pixels =
+        show_list_frame(&mut canvas, &mut pass, &list, &frame).expect("the list fits the frame");
 
     for page in 0..surface.inner().plane_count() {
         let slot = surface.page_box(page).expect("the page has a slot");
@@ -3398,10 +3133,7 @@ fn a_long_book_lists_the_spread_its_window_shows() {
         angle: 0.0,
     };
     let mut canvas = canvas!(256, 256);
-    let mut pass = canvas
-        .renderer
-        .display_pass(&canvas.device)
-        .expect("a display-list pass");
+    let mut pass = DisplayPass::default();
     let pixels = show_list_frame(&mut canvas, &mut pass, &list, &frame)
         .expect("the spread fits the renderer");
 
@@ -3497,40 +3229,137 @@ fn a_listed_page_paints_what_the_raster_path_paints() {
     );
 }
 
-/// Paint one frame of `list` through `pass` and read the window back, or `None`
-/// when the pass refuses the frame.
+/// How long a painted frame must stay unchanged before a test reads it.
+const SETTLE_QUIET: std::time::Duration = std::time::Duration::from_millis(150);
+
+/// How long a test waits for the display pass to answer a frame.
+const PUMP_LIMIT: std::time::Duration = std::time::Duration::from_secs(30);
+
+/// Draw `list` through `pass` with `fallback` until the frame settles, and
+/// answer the last painted window or `None` when the pass refuses the frame.
+///
+/// The pass encodes on its worker, so a frame can paint the previous encode for
+/// a moment before the current one lands. A test keeps drawing until the pixels
+/// stay still for [`SETTLE_QUIET`], or until [`PUMP_LIMIT`] ends.
+fn show_list_frame_sized(
+    canvas: &mut Canvas,
+    pass: &mut DisplayPass,
+    list: &std::sync::Arc<[vv_source::scene::Primitive]>,
+    frame: &vv_core::region::Frame,
+    size: (u32, u32),
+    fallback: Fallback,
+    clear: Color,
+) -> Option<Pixels> {
+    let deadline = std::time::Instant::now() + PUMP_LIMIT;
+    let mut stable: Option<(Pixels, std::time::Instant)> = None;
+    loop {
+        canvas.begin(clear);
+        let painted = pass.draw(
+            &mut canvas.renderer,
+            &canvas.device,
+            &canvas.queue,
+            list,
+            Request {
+                frame,
+                size,
+                fallback,
+                ahead: [None; 2],
+                list_box: None,
+            },
+        );
+        if painted {
+            let pixels = canvas.print();
+            let same = stable.as_ref().is_some_and(|(previous, since)| {
+                previous.data == pixels.data && since.elapsed() >= SETTLE_QUIET
+            });
+            if same {
+                return Some(pixels);
+            }
+            if stable
+                .as_ref()
+                .is_none_or(|(previous, _)| previous.data != pixels.data)
+            {
+                stable = Some((pixels, std::time::Instant::now()));
+            }
+        } else {
+            stable = None;
+        }
+        if std::time::Instant::now() >= deadline {
+            return stable.map(|(pixels, _)| pixels);
+        }
+        std::thread::sleep(std::time::Duration::from_millis(2));
+    }
+}
+
+/// Paint one settled frame of `list` through `pass` with the raster fallback,
+/// and read the window back, or `None` when the pass refuses the frame.
 ///
 /// The pass is the caller's, so a test can ask the same one for a zoom after a
 /// fit and read what the pass kept across the two.
 fn show_list_frame(
     canvas: &mut Canvas,
-    pass: &mut vv_gpu::display::SceneView,
+    pass: &mut DisplayPass,
     list: &std::sync::Arc<[vv_source::scene::Primitive]>,
     frame: &vv_core::region::Frame,
 ) -> Option<Pixels> {
-    canvas.begin(CLEAR);
-    let painted = pass
-        .draw(
+    show_list_frame_sized(
+        canvas,
+        pass,
+        list,
+        frame,
+        canvas.size,
+        Fallback::Nothing,
+        CLEAR,
+    )
+}
+
+/// Draw one settled frame with `fallback` and `clear` behind the list.
+fn show_list_frame_with(
+    canvas: &mut Canvas,
+    pass: &mut DisplayPass,
+    list: &std::sync::Arc<[vv_source::scene::Primitive]>,
+    frame: &vv_core::region::Frame,
+    fallback: Fallback,
+    clear: Color,
+) -> Option<Pixels> {
+    show_list_frame_sized(canvas, pass, list, frame, canvas.size, fallback, clear)
+}
+
+/// Pump a warm pass until it answers the fallback, and answer whether it did.
+///
+/// The caller warms the pass with a fitting frame first, so a `false` here is a
+/// refusal and not the lazy build still running.
+fn list_frame_refuses(
+    canvas: &mut Canvas,
+    pass: &mut DisplayPass,
+    list: &std::sync::Arc<[vv_source::scene::Primitive]>,
+    frame: &vv_core::region::Frame,
+    fallback: Fallback,
+) -> bool {
+    let deadline = std::time::Instant::now() + PUMP_LIMIT;
+    loop {
+        canvas.begin(CLEAR);
+        let painted = pass.draw(
+            &mut canvas.renderer,
             &canvas.device,
             &canvas.queue,
             list,
             Request {
                 frame,
                 size: canvas.size,
-                fallback: Fallback::Nothing,
+                fallback,
                 ahead: [None; 2],
                 list_box: None,
             },
-        )
-        .expect("the pass answers")?;
-    canvas.renderer.texture(
-        painted.texture,
-        painted.src,
-        painted.quad,
-        Color::WHITE,
-        Filter::Linear,
-    );
-    Some(canvas.print())
+        );
+        if !painted {
+            return true;
+        }
+        if std::time::Instant::now() >= deadline {
+            return false;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(2));
+    }
 }
 
 /// Paint a list into `canvas` at one output pixel per unit, and read it back.
@@ -3563,34 +3392,8 @@ fn paint_list_at(
     list: &std::sync::Arc<[vv_source::scene::Primitive]>,
     frame: vv_core::region::Frame,
 ) -> Pixels {
-    canvas.begin(CLEAR);
-    let mut pass = canvas
-        .renderer
-        .display_pass(&canvas.device)
-        .expect("a display-list pass");
-    let painted = pass
-        .draw(
-            &canvas.device,
-            &canvas.queue,
-            list,
-            Request {
-                frame: &frame,
-                size: canvas.size,
-                fallback: Fallback::Nothing,
-                ahead: [None; 2],
-                list_box: None,
-            },
-        )
-        .expect("the list draws")
-        .expect("the list fits the frame");
-    canvas.renderer.texture(
-        painted.texture,
-        painted.src,
-        painted.quad,
-        Color::WHITE,
-        Filter::Linear,
-    );
-    canvas.print()
+    let mut pass = DisplayPass::default();
+    show_list_frame(canvas, &mut pass, list, &frame).expect("the list fits the frame")
 }
 
 /// Assert that a painted frame agrees with a rendered picture at `probes`.
@@ -3965,10 +3768,7 @@ fn a_deep_frame_paints_the_ink_the_band_holds() {
     };
 
     let mut canvas = canvas!(256, 256);
-    let mut pass = canvas
-        .renderer
-        .display_pass(&canvas.device)
-        .expect("a display-list pass");
+    let mut pass = DisplayPass::default();
 
     // One to one is a frame the pass paints, and its middle is the paper the
     // document states.
@@ -4671,7 +4471,8 @@ fn a_step_between_two_documents_keeps_the_file_before_it_out_of_the_window() {
 /// The pass keeps painting the encode it holds while a worker writes the next
 /// one, and `paints_held` reads the plane and never the list: two files of one
 /// page size measure one plane, so a view that dropped only the paint on screen
-/// showed the encode of the file the reader left. `SceneView::forget` drops both.
+/// showed the encode of the file the reader left. `DisplayPass::forget` drops
+/// both.
 #[test]
 #[ignore = "needs a Vulkan device"]
 fn a_step_between_two_files_of_one_plane_keeps_the_file_before_it_out_of_the_window() {
@@ -5465,29 +5266,13 @@ fn a_zoom_back_in_answers_the_list_again() {
     let whole = page(0, 256.0 / plane.height);
     let one = page(0, 256.0 / PAGE_HEIGHT as f32);
 
-    let canvas = canvas!(256, 256);
-    let mut pass = canvas
-        .renderer
-        .display_pass(&canvas.device)
-        .expect("a display-list pass");
+    let mut canvas = canvas!(256, 256);
+    let mut pass = DisplayPass::default();
 
     // Every page of the plane at once fits the renderer as the window leaves it,
     // so this frame paints the list and keeps a band of the whole plane.
     assert!(
-        pass.draw(
-            &canvas.device,
-            &canvas.queue,
-            &list,
-            Request {
-                frame: &whole,
-                size: canvas.size,
-                fallback: Fallback::Nothing,
-                ahead: [None; 2],
-                list_box: None,
-            },
-        )
-        .expect("the pass answers")
-        .is_some(),
+        show_list_frame(&mut canvas, &mut pass, &list, &whole).is_some(),
         "the whole plane at the fit scale paints the list"
     );
 
@@ -5495,20 +5280,7 @@ fn a_zoom_back_in_answers_the_list_again() {
     // a zoom back in draws: the band of the whole plane must not be what decides
     // it.
     assert!(
-        pass.draw(
-            &canvas.device,
-            &canvas.queue,
-            &list,
-            Request {
-                frame: &one,
-                size: canvas.size,
-                fallback: Fallback::Nothing,
-                ahead: [None; 2],
-                list_box: None,
-            },
-        )
-        .expect("the pass answers")
-        .is_some(),
+        show_list_frame(&mut canvas, &mut pass, &list, &one).is_some(),
         "a page of the plane the window zoomed into paints the list"
     );
 
@@ -5516,20 +5288,7 @@ fn a_zoom_back_in_answers_the_list_again() {
     // band a frame gives up is the band of the frame before it and never one the
     // picture needs.
     assert!(
-        pass.draw(
-            &canvas.device,
-            &canvas.queue,
-            &list,
-            Request {
-                frame: &whole,
-                size: canvas.size,
-                fallback: Fallback::Nothing,
-                ahead: [None; 2],
-                list_box: None,
-            },
-        )
-        .expect("the pass answers")
-        .is_some(),
+        show_list_frame(&mut canvas, &mut pass, &list, &whole).is_some(),
         "a zoom back out paints the list it painted before"
     );
 }
@@ -5545,7 +5304,7 @@ fn a_zoom_back_in_answers_the_list_again() {
 /// The page is stroked with dashes because that is the shape the encoder cannot
 /// clip: a dash is laid along the whole length of a path, so a piece the clip
 /// left out would move every dash after it, and the pass keeps the path whole
-/// past the budget instead (see `SceneView::clipped`). A filled page would be
+/// past the budget instead (see `clippable`). A filled page would be
 /// clipped to the band and paint, however deep the zoom.
 #[test]
 #[ignore = "needs a Vulkan device"]
@@ -5585,12 +5344,17 @@ fn a_band_past_the_budget_is_the_frame_the_renderer_blanks_on() {
         .find(|&scale| vello_shot(&mut renderer, &canvas, &list, &frame(scale)).lit() == 0)
         .expect("a deep enough zoom of this page runs the renderer out");
 
-    let mut pass = canvas
-        .renderer
-        .display_pass(&canvas.device)
-        .expect("a display-list pass");
+    let mut pass = DisplayPass::default();
+    let _ = show_list_frame(&mut canvas, &mut pass, &list, &frame(1.0))
+        .expect("the page paints at one to one");
     assert!(
-        show_list_frame(&mut canvas, &mut pass, &list, &frame(blank)).is_none(),
+        list_frame_refuses(
+            &mut canvas,
+            &mut pass,
+            &list,
+            &frame(blank),
+            Fallback::Nothing
+        ),
         "the frame the renderer blanks on is a frame the pass refuses"
     );
 
@@ -5724,7 +5488,7 @@ fn vello_color(color: vv_core::draw::Color) -> vello::peniko::Color {
 /// The square is the one window pixel the paint of this list must put in the
 /// middle of the window. A dash is laid along the whole length of a path, so a
 /// piece of it the encoder leaves out would move every dash after it, and the
-/// pass keeps a dashed stroke whole (see `SceneView::clipped`).
+/// pass keeps a dashed stroke whole (see `clippable`).
 fn dashed_page_with_a_square(red: [u8; 4]) -> std::sync::Arc<[vv_source::scene::Primitive]> {
     use vv_core::{
         region,
@@ -5751,13 +5515,11 @@ fn dashed_page_with_a_square(red: [u8; 4]) -> std::sync::Arc<[vv_source::scene::
     primitives.into()
 }
 
-/// A frame that waits for its encode never shows the picture of another list.
+/// A frame that waits for a new list never shows the paint of the list before it.
 ///
-/// The pass places the paint on screen for a frame it cannot paint yet, and the
-/// paint on screen is the one of the list before it: a new spread of a book is a
-/// new list on every box, so painting that stale picture would show the spread
-/// before it — and the frame counts as drawn, which keeps the caller's own raster
-/// off the window.
+/// The first list paints, then another list arrives with a raster behind it. The
+/// frame that asks for the second encode must answer `false`, so the window
+/// shows the caller's raster and not the previous list stretched over it.
 #[test]
 #[ignore = "needs a Vulkan device"]
 fn a_waiting_frame_drops_another_lists_paint() {
@@ -5766,7 +5528,6 @@ fn a_waiting_frame_drops_another_lists_paint() {
         region,
         scene::{self, Paint, Primitive},
     };
-    use vv_gpu::display::{Decision, Request};
 
     let one = |color: Color| -> std::sync::Arc<[Primitive]> {
         vec![Primitive::Rect {
@@ -5778,7 +5539,7 @@ fn a_waiting_frame_drops_another_lists_paint() {
     let first = one(Color::new(220, 40, 40, 255));
     let second = one(Color::new(40, 200, 80, 255));
 
-    let canvas = canvas!(64, 64);
+    let mut canvas = canvas!(64, 64);
     let frame = region::Frame {
         img: SurfaceSize::new(64.0, 64.0),
         win: WindowSize::new(64.0, 64.0),
@@ -5786,139 +5547,29 @@ fn a_waiting_frame_drops_another_lists_paint() {
         scale: region::Scale::uniform(1.0),
         angle: 0.0,
     };
-    let request = Request {
-        frame: &frame,
-        size: canvas.size,
-        fallback: Fallback::Nothing,
-        ahead: [None; 2],
-        list_box: None,
-    };
-    let mut pass = canvas
-        .renderer
-        .display_pass(&canvas.device)
-        .expect("a display-list pass");
+    let mut pass = DisplayPass::default();
     // The first list paints, so the pass holds a picture on screen.
     assert!(
-        pass.draw(&canvas.device, &canvas.queue, &first, request)
-            .expect("the pass answers")
-            .is_some(),
+        show_list_frame(&mut canvas, &mut pass, &first, &frame).is_some(),
         "the first list paints"
     );
-    // The encoder goes elsewhere, so the second list waits for one, and it must
-    // not place the paint of the list that came before it.
-    let _encoder = pass.take_encoder().expect("the pass has an encoder");
-    let decision = pass
-        .frame(&canvas.device, &canvas.queue, &second, request)
-        .expect("the pass answers");
-    assert!(
-        matches!(decision, Decision::Needs(_)),
-        "a pass with no encode asks for one, and it answered {decision:?}"
+    // The second list is another picture, so the frame that asks for its encode
+    // must not place the paint of the list that came before it.
+    canvas.begin(CLEAR);
+    let painted = pass.draw(
+        &mut canvas.renderer,
+        &canvas.device,
+        &canvas.queue,
+        &second,
+        Request {
+            frame: &frame,
+            size: canvas.size,
+            fallback: Fallback::Nothing,
+            ahead: [None; 2],
+            list_box: None,
+        },
     );
-    assert!(
-        pass.painted(&decision, &frame).is_none(),
-        "another list's paint is not this list's picture"
-    );
-}
-
-/// A list whose encoder runs elsewhere paints the same picture as one that
-/// encodes its own frame.
-///
-/// That is what a caller does when it hands the encode to a worker (see
-/// `SceneView::take_encoder`): the frame answers `Needs`, the encode is written
-/// where the caller put it, and the frame that installs it paints. The two
-/// passes see the same list, so the pixels must agree.
-#[test]
-#[ignore = "needs a Vulkan device"]
-fn a_list_encoded_elsewhere_paints_the_same_frame() {
-    use vv_core::{
-        dim::{SurfaceSize, WindowSize, WindowVector},
-        region,
-        scene::{self, Paint, Primitive},
-    };
-    use vv_gpu::display::{Decision, Request};
-
-    let mut primitives = Vec::new();
-    for (index, color) in [
-        Color::new(220, 40, 40, 255),
-        Color::new(40, 200, 80, 255),
-        Color::new(40, 80, 220, 255),
-    ]
-    .into_iter()
-    .enumerate()
-    {
-        primitives.push(Primitive::Rect {
-            rect: scene::rect_of(region::crop(10.0, 10.0 + index as f32 * 70.0, 80.0, 60.0)),
-            paint: Paint::Solid(color),
-        });
-    }
-    let list: std::sync::Arc<[Primitive]> = primitives.into();
-
-    let mut inline = canvas!(256, 256);
-    let frame = region::Frame {
-        img: SurfaceSize::new(256.0, 256.0),
-        win: WindowSize::new(256.0, 256.0),
-        pan: WindowVector::zero(),
-        scale: region::Scale::uniform(1.0),
-        angle: 0.0,
-    };
-    let known = paint_list_flat(&mut inline, &list);
-
-    let mut elsewhere = canvas!(256, 256);
-    let mut pass = elsewhere
-        .renderer
-        .display_pass(&elsewhere.device)
-        .expect("a display-list pass");
-    // The pass keeps no encoder, so it can only paint what a caller installs.
-    let mut encoder = pass.take_encoder().expect("the pass has an encoder");
-    elsewhere.begin(CLEAR);
-    let request = Request {
-        frame: &frame,
-        size: elsewhere.size,
-        fallback: Fallback::Nothing,
-        ahead: [None; 2],
-        list_box: None,
-    };
-    let asked = pass
-        .frame(&elsewhere.device, &elsewhere.queue, &list, request)
-        .expect("the pass answers");
-    let Decision::Needs(ask) = asked else {
-        panic!("a pass with no encode asks for one, and it answered {asked:?}");
-    };
-    let prepared = ask
-        .prepare(&mut encoder)
-        .expect("a list of three rects is a box the walk can pay for");
-    pass.install(prepared);
-    let painted = match pass
-        .frame(&elsewhere.device, &elsewhere.queue, &list, request)
-        .expect("the pass answers")
-    {
-        Decision::Fresh => pass
-            .painted(&Decision::Fresh, &frame)
-            .expect("an installed encode paints"),
-        other @ (Decision::Stale | Decision::Needs(_) | Decision::Nothing) => {
-            panic!("the frame it was encoded for paints, and it answered {other:?}");
-        }
-    };
-    elsewhere.renderer.texture(
-        painted.texture,
-        painted.src,
-        painted.quad,
-        Color::WHITE,
-        Filter::Linear,
-    );
-    let elsewhere = elsewhere.print();
-
-    let mut different = 0;
-    for y in 0..256 {
-        for x in 0..256 {
-            if known.at(x, y) != elsewhere.at(x, y) {
-                different += 1;
-            }
-        }
-    }
-    assert_eq!(different, 0, "the same list paints the same frame");
-    assert_eq!(elsewhere.at(40, 40), [220, 40, 40, 255], "the first rect");
-    assert_eq!(elsewhere.at(40, 110), [40, 200, 80, 255], "the second");
+    assert!(!painted, "another list's paint is not this list's picture");
 }
 
 /// A frame past the budget shows the paint the pass has, so a list with no
@@ -5953,76 +5604,52 @@ fn a_refused_frame_keeps_the_paint_it_has() {
     let deep = frame(400.0);
 
     let mut canvas = canvas!(256, 256);
-    let mut pass = canvas
-        .renderer
-        .display_pass(&canvas.device)
-        .expect("a display-list pass");
-    let paint = |canvas: &mut Canvas, painted: vv_gpu::display::Painted<'_>| {
-        canvas.renderer.texture(
-            painted.texture,
-            painted.src,
-            painted.quad,
-            Color::WHITE,
-            Filter::Linear,
-        );
-    };
-    // One frame of the pass, painted into the window it names.
-    let mut show = |canvas: &mut Canvas, frame: &region::Frame, fallback: Fallback| {
-        canvas.begin(CLEAR);
-        let painted = pass
-            .draw(
-                &canvas.device,
-                &canvas.queue,
-                &list,
-                Request {
-                    frame,
-                    size: canvas.size,
-                    fallback,
-                    ahead: [None; 2],
-                    list_box: None,
-                },
-            )
-            .expect("the pass answers");
-        if let Some(painted) = painted {
-            paint(canvas, painted);
-        }
-        painted.is_some()
-    };
+    let mut pass = DisplayPass::default();
 
     // The page at the fit scale is a frame the pass paints, and its middle is
     // the square.
-    assert!(show(&mut canvas, &fit, Fallback::Nothing), "the page fits");
-    assert_eq!(
-        canvas.print().at(128, 128),
-        red,
-        "the page paints its middle"
-    );
+    let pixels = show_list_frame_with(
+        &mut canvas,
+        &mut pass,
+        &list,
+        &fit,
+        Fallback::Nothing,
+        CLEAR,
+    )
+    .expect("the page fits");
+    assert_eq!(pixels.at(128, 128), red, "the page paints its middle");
 
     // The same page at 400x asks for more curves than the flattening holds, so
     // the frame is refused, and a caller that holds a raster is told to paint
     // it.
     assert!(
-        !show(&mut canvas, &deep, Fallback::Nothing),
+        list_frame_refuses(&mut canvas, &mut pass, &list, &deep, Fallback::Nothing),
         "a caller that holds a raster is told to paint it"
     );
 
     // A caller with nowhere else to look keeps the paint it has: the same page
     // at the fit scale, then the refusal.
-    assert!(
-        show(&mut canvas, &fit, Fallback::LastPaint),
-        "the page fits"
-    );
+    let pixels = show_list_frame_with(
+        &mut canvas,
+        &mut pass,
+        &list,
+        &fit,
+        Fallback::LastPaint,
+        CLEAR,
+    )
+    .expect("the page fits");
+    assert_eq!(pixels.at(128, 128), red, "the page paints its middle");
+    let pixels = show_list_frame_with(
+        &mut canvas,
+        &mut pass,
+        &list,
+        &deep,
+        Fallback::LastPaint,
+        CLEAR,
+    )
+    .expect("a refusal keeps the paint it has");
     assert_eq!(
-        canvas.read().at(128, 128),
-        red,
-        "the page paints its middle"
-    );
-    assert!(
-        show(&mut canvas, &deep, Fallback::LastPaint),
-        "a refusal keeps the paint it has"
-    );
-    assert_eq!(
-        canvas.print().at(128, 128),
+        pixels.at(128, 128),
         red,
         "the refused frame shows the paint it has, and not the window background"
     );

@@ -34,7 +34,7 @@ of a value says which case it means, and `Scale::coarsest` is the one number a
 paint of both axes can honestly serve, which is what the raster patch, the
 turned texture draw and the grid cell take.
 
-Nothing in the paint path had to learn about the two factors. `SceneView::draw`
+Nothing in the paint path had to learn about the two factors. `DisplayPass::draw`
 already built one `Affine` per frame and every consumer below it — the band, the
 window hull, the placement of a reused paint — reads that affine and never the
 frame. The one place that reads the linear part directly is `too_heavy`'s

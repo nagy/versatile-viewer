@@ -6,10 +6,10 @@
 //! device and queue this crate already holds, so no second `wgpu` exists here.
 //!
 //! `vello` renders with compute work into an `Rgba8Unorm` texture that carries
-//! `STORAGE_BINDING`, and [`SceneView::draw`] answers it in the form a quad draw
-//! samples. The target is the size of the window and the transform maps surface
-//! units onto window pixels, so a zoom re-renders the placed list rather than
-//! re-rasterizing a patch.
+//! `STORAGE_BINDING`, and the display pass composites it as a quad draw. The
+//! target is the size of the window and the transform maps surface units onto
+//! window pixels, so a zoom re-renders the placed list rather than re-rasterizing
+//! a patch.
 //!
 //! A list carries no scale and no region, so the encode is in surface units and
 //! every frame places all of it with one [`Vello::append`]: a zoom or a pan costs
@@ -21,7 +21,7 @@
 //! picked for a bench scene: a book zoomed a few times overflows them and paints
 //! *nothing*, with no error to report. A frame therefore keeps the primitives
 //! whose boxes meet the window's box in surface units, padded by
-//! [`BAND_MARGIN`], and always keeps a clip, a layer and a marker: the stack must
+//! `BAND_MARGIN`, and always keeps a clip, a layer and a marker: the stack must
 //! keep its shape.
 //!
 //! A band bounds one document's worth of work, not one primitive's. A
@@ -139,7 +139,7 @@ impl Prepared {
     /// Whether this encode answers `ask`.
     ///
     /// A view that takes another picture over forgets the encode it asked for
-    /// (see [`SceneView::forget`]), and an answer a worker writes anyway belongs
+    /// (see `SceneView::forget`), and an answer a worker writes anyway belongs
     /// to the file before it: [`SceneView::paints_held`] reads the plane and never
     /// the list.
     #[must_use]
@@ -280,7 +280,7 @@ struct Drawn {
     ///
     /// A source that lays itself out for the window (a treemap) answers a plane of
     /// another size on the frame the window moves, and the paint covers the plane
-    /// it was made for (see [`SceneView::place_stale`]).
+    /// it was made for (see `SceneView::place_stale`).
     plane: (f32, f32),
     /// The target size it painted at.
     size: (u32, u32),
@@ -297,13 +297,13 @@ pub enum Fallback {
     /// the plane draws that instead, at the window's own scale.
     Nothing,
     /// The paint the pass already made, placed where this frame's transform puts
-    /// it (see [`SceneView::place_stale`]).
+    /// it (see `SceneView::place_stale`).
     ///
     /// This is the answer for a list with no raster behind it: a document that
     /// arrived as a list alone, a source whose patch the plane moved away from (a
     /// treemap mid-drag), or one that holds no patch yet. A paint that lags in
     /// sharpness beats the window background, and a view that takes another picture
-    /// over drops it first ([`SceneView::forget`]).
+    /// over drops it first (`SceneView::forget`).
     LastPaint,
 }
 
@@ -322,7 +322,7 @@ pub struct Request<'a> {
     pub fallback: Fallback,
     /// The frames a page step would land on, one each way, in the same window.
     ///
-    /// A pass whose worker is idle encodes those bands (see [`SceneView::ahead`]),
+    /// A pass whose worker is idle encodes those bands (see `SceneView::ahead`),
     /// so the frame that lands there paints from an encode it already holds. A
     /// source with no spread column hands none.
     pub ahead: [Option<region::Frame>; 2],
@@ -332,7 +332,7 @@ pub struct Request<'a> {
     /// A book lists the pages a box reaches, so an encode of that list is the
     /// picture of every window inside the box and of nothing outside it: the pass
     /// paints from a held encode only while the box its list answers holds the
-    /// window too (see [`SceneView::holding`]). A list of the whole plane answers
+    /// window too (see `SceneView::holding`). A list of the whole plane answers
     /// no box, and then only the list the frame holds may paint it.
     pub list_box: Option<region::Crop>,
 }
@@ -362,21 +362,21 @@ pub struct Painted<'a> {
 #[derive(Clone)]
 pub struct Ask {
     /// The list to encode.
-    list: Arc<[Primitive]>,
+    pub(super) list: Arc<[Primitive]>,
     /// The plane the list is written in.
-    plane: (f32, f32),
+    pub(super) plane: (f32, f32),
     /// The surface box the window reaches, padded.
-    band: kurbo::Rect,
+    pub(super) band: kurbo::Rect,
     /// The largest factor the frame's transform scales by.
-    scale: f64,
+    pub(super) scale: f64,
     /// The box of the plane the list answers, which bounds the ink of the
     /// encode this ask builds (see [`Request::list_box`]).
-    list_box: Option<region::Crop>,
+    pub(super) list_box: Option<region::Crop>,
     /// Whether the installed encode already answers this frame.
     ///
     /// Then the band outgrew it, and no encode is written before
     /// [`Encoder::tighten`] decides.
-    holds: bool,
+    pub(super) holds: bool,
 }
 
 #[allow(
@@ -427,6 +427,20 @@ impl Ask {
             && self.band == other.band
             && self.scale == other.scale
     }
+}
+
+/// What an in-place encode of one [`Ask`] answered.
+#[allow(
+    clippy::large_enum_variant,
+    reason = "an inline encode carries one scene, and a box would add an allocation to every frame"
+)]
+pub enum InlineEncode {
+    /// The encode is ready to install.
+    Prepared(Prepared),
+    /// The box this frame shows cannot pay for the walk.
+    Refused,
+    /// The encoder already left for a worker.
+    NoEncoder,
 }
 
 /// What one frame of the pass answers, before anything is composited.
@@ -951,66 +965,25 @@ impl SceneView {
         self.encoder.take()
     }
 
-    /// Draw `list` in window pixels and answer the texture to composite.
+    /// Encode `ask` on the calling thread when the pass still owns its encoder.
     ///
-    /// This is [`Self::frame`] with the encode run in place. A pass whose encoder a
-    /// caller took answers the paint on screen for a frame it cannot paint yet, and
-    /// the caller installs the encode it asked a worker for.
-    ///
-    /// `frame` maps surface units onto the window, so the list encodes once and a
-    /// zoom or a pan costs a copy of it and not an encode (see [`Encoder`]).
-    ///
-    /// A frame whose geometry would run past vello's fixed allocators answers what
-    /// [`Request::fallback`] names, and an encode that does not land answers
-    /// nothing.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`SceneError`] when vello refuses the frame, which a missing
-    /// device feature causes.
-    pub fn draw(
-        &mut self,
-        device: &wgpu::Device,
-        queue: &wgpu::Queue,
-        list: &Arc<[Primitive]>,
-        request: Request<'_>,
-    ) -> Result<Option<Painted<'_>>, SceneError> {
-        // An encode that does not answer the frame that asked for it asks again
-        // on the next pass, which would encode forever on a frame no encode can
-        // hold: paint what is there instead, the way a refused frame does.
-        let mut encodes = 0;
-        loop {
-            match self.frame(device, queue, list, request)? {
-                Decision::Needs(ask) => {
-                    let Some(encoder) = self.encoder.as_mut() else {
-                        // A caller took the encoder and this frame is its own to
-                        // install: paint the paint on screen and let it land.
-                        return Ok(self.painted(&Decision::Needs(ask), request.frame));
-                    };
-                    let Some(prepared) = ask.prepare(encoder) else {
-                        // The box this frame shows cannot pay for the walk, so
-                        // the frame is past the budget and answers its fallback.
-                        let refused = self.refusal(list, request.fallback);
-                        return Ok(self.painted(&refused, request.frame));
-                    };
-                    self.install(prepared);
-                    encodes += 1;
-                    if encodes > 2 {
-                        tracing::warn!("display list encode did not land");
-                        return Ok(self.painted(&Decision::Nothing, request.frame));
-                    }
-                }
-                decision @ (Decision::Fresh | Decision::Stale | Decision::Nothing) => {
-                    return Ok(self.painted(&decision, request.frame));
-                }
-            }
+    /// The caller decides what a refusal shows and when to install the answer;
+    /// this is the encode half of the in-place adapter (see
+    /// [`crate::display::DisplayPass`]).
+    pub fn encode_inline(&mut self, ask: Ask) -> InlineEncode {
+        let Some(encoder) = self.encoder.as_mut() else {
+            return InlineEncode::NoEncoder;
+        };
+        match ask.prepare(encoder) {
+            Some(prepared) => InlineEncode::Prepared(prepared),
+            None => InlineEncode::Refused,
         }
     }
 
     /// One frame of the pass, up to the paint.
     ///
     /// `frame` maps surface units onto the window, so a zoom and a pan cost a copy
-    /// of the encoded list and not an encode (see [`Self::draw`]).
+    /// of the encoded list and not an encode (see [`Self::encode_inline`]).
     ///
     /// # Errors
     ///
@@ -1027,7 +1000,7 @@ impl SceneView {
             size,
             fallback,
             // The aims are the caller's prefetch, read by `vv-view`'s pass once
-            // this frame is painted (see [`SceneView::ahead`]).
+            // this frame is painted (see `SceneView::ahead`).
             ahead: _,
             list_box,
         } = request;
@@ -1454,12 +1427,12 @@ fn window_hull(to_window: Affine, size: (u32, u32)) -> kurbo::Rect {
     hull
 }
 
-/// The box of a plane that `frame` shows, padded by [`BAND_MARGIN`] on each
+/// The box of a plane that `frame` shows, padded by `BAND_MARGIN` on each
 /// side, or `None` for a frame whose window maps onto no box.
 ///
-/// This is the box [`SceneView`] culls its encode to, and the box a source that
+/// This is the box `SceneView` culls its encode to, and the box a source that
 /// lists one part of its plane is asked for (see
-/// [`vv_source::surface::Surface::display_box`]): one policy for both, so a source
+/// `Surface::display_box`): one policy for both, so a source
 /// never builds a list of ink the frame cannot show.
 #[must_use]
 pub fn band_for(frame: &region::Frame) -> Option<region::Crop> {
@@ -1469,7 +1442,7 @@ pub fn band_for(frame: &region::Frame) -> Option<region::Crop> {
 /// The box a band encoded ahead of a page step keeps, or `None` for a frame
 /// whose window maps onto no box.
 ///
-/// This is [`band_for`] widened by [`AHEAD_MARGIN`], and it is the box a source
+/// This is [`band_for`] widened by `AHEAD_MARGIN`, and it is the box a source
 /// that lists one part of its plane is asked for beside the box the window shows:
 /// the list has to hold the ink of the spreads a step can reach, or the encode of
 /// that band would paint the half of them its own list happened to keep.
@@ -1504,8 +1477,8 @@ fn box_of(frame: &region::Frame, margin: f64) -> Option<region::Crop> {
 }
 
 /// The band an encode keeps for the window `visible` names: that box, padded by
-/// `margin` times its size on each side ([`BAND_MARGIN`] for a frame's own band
-/// and [`AHEAD_MARGIN`] for one encoded ahead of a page step).
+/// `margin` times its size on each side (`BAND_MARGIN` for a frame's own band
+/// and `AHEAD_MARGIN` for one encoded ahead of a page step).
 ///
 /// A box that is not finite (a frame whose scale is zero or NaN) answers a band that
 /// holds everything, because dropping primitives would only add a second failure to
@@ -1636,7 +1609,7 @@ fn longest_axis(transform: &Affine) -> f64 {
     xx.hypot(yx).max(xy.hypot(yy))
 }
 
-/// Whether [`SceneView::clipped`] has an answer for `primitive`.
+/// Whether the pass can clip `primitive` to the band.
 ///
 /// A fill always does, and so does a stroke whose outline is laid along the path
 /// alone. A dashed stroke is the one shape the clip cannot state, and a placement
