@@ -17,6 +17,7 @@
 
   outputs =
     inputs@{
+      self,
       flake-parts,
       crane,
       treefmt-nix,
@@ -29,6 +30,10 @@
         common.flakeModules.treefmt
         common.flakeModules.rust
       ];
+
+      # The module writes configured rules under `/etc/xdg`, which the reader
+      # searches before the built-in rules.
+      flake.nixosModules.default = import ./nix/vv-module.nix { inherit self; };
 
       systems = [ "x86_64-linux" ];
 
@@ -77,6 +82,61 @@
           };
         in
         {
+          # The module must generate a system table the reader parses, with limits
+          # and rule fields carried through.
+          checks.vv-nixos-module =
+            let
+              evaluated = inputs.nixpkgs.lib.nixosSystem {
+                system = "x86_64-linux";
+                modules = [
+                  self.nixosModules.default
+                  ({ pkgs, ... }: {
+                    system.stateVersion = "25.11";
+                    programs.vv = {
+                      enable = true;
+                      package = pkgs.writeShellScriptBin "vv" "exit 0";
+                      defaults.slots = 2;
+                      converters = [
+                        {
+                          ext = [
+                            "mmd"
+                            "mermaid"
+                          ];
+                          command = [
+                            "merman-cli"
+                            "render"
+                            "-"
+                          ];
+                          background = "#ffffff";
+                        }
+                        {
+                          ext = [ "typ" ];
+                          command = [
+                            pkgs.typst
+                            "compile"
+                            "--format"
+                            "pdf"
+                            "-"
+                            "/dev/stdout"
+                          ];
+                          timeout_ms = 30000;
+                        }
+                      ];
+                    };
+                  })
+                ];
+              };
+              config = evaluated.config.environment.etc."xdg/vv/converters.toml".source;
+            in
+            pkgs.runCommand "vv-nixos-module-check" { } ''
+              grep -F 'slots = 2' ${config}
+              grep -F 'background = "#ffffff"' ${config}
+              grep -F 'timeout_ms = 30000' ${config}
+              grep -F 'ext = ["mmd", "mermaid"]' ${config}
+              grep -F '/bin/typst' ${config}
+              touch $out
+            '';
+
           # One member per crate: cargo fingerprints dependencies per invocation, so
           # a shared derivation would recompile the graph inside every target, and
           # `checks.workspace-members` fails the gate when this list drifts from the

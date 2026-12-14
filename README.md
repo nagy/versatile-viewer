@@ -291,8 +291,15 @@ the frame of the press instead of gliding.
 
 A file format this viewer does not parse becomes showable through a program.
 The program reads the source bytes on stdin and writes an SVG document or a PDF
-on stdout. No format engine then links into the binary. Rules live in
-`$XDG_CONFIG_HOME/vv/converters.toml`, and `VV_CONVERTERS` names another file.
+on stdout. No format engine then links into the binary. Rules merge from
+`$XDG_CONFIG_HOME/vv/converters.toml` (falling back to
+`$HOME/.config/vv/converters.toml`), from every directory in
+`XDG_CONFIG_DIRS` (default `/etc/xdg`), and from the built-in DOT rule.
+`VV_CONVERTERS` names one file and skips the user and system files. A missing
+file is skipped. The first rule that claims an extension wins, so a user rule
+overrides a system rule and a system rule overrides a built-in one. Each
+file's `[defaults]` applies to its own rules, and `slots` comes from the first
+file that sets it.
 The viewer ships one rule of its own, for the DOT language; every other format
 converts only after you name its program.
 
@@ -355,6 +362,39 @@ The converters hold two slots by default, because a browser-backed converter
 costs a second and hundreds of megabytes. The rest of the conversions queue.
 The viewer kills a converter that outlives its wall clock or its output cap, so
 a stuck program never holds a decode worker.
+
+### NixOS module
+
+The flake exports `nixosModules.default`, which installs `vv` and writes
+`/etc/xdg/vv/converters.toml` from typed options:
+
+```nix
+{
+  imports = [ inputs.versatile-viewer.nixosModules.default ];
+
+  programs.vv = {
+    enable = true;
+    defaults.slots = 2;
+    converters = [
+      {
+        ext = [ "mmd" "mermaid" ];
+        command = [ "merman-cli", "render", "-" ];
+        background = "#ffffff";
+      }
+      {
+        ext = [ "typ" ];
+        command = [ pkgs.typst, "compile", "--format", "pdf", "-", "/dev/stdout" ];
+        timeout_ms = 30000;
+      }
+    ];
+  };
+}
+```
+
+`programs.vv.package` defaults to the flake's package. Each `command` element
+may be a string or a package; a package resolves through `lib.getExe`. A rule
+in `$XDG_CONFIG_HOME/vv/converters.toml` still overrides a system rule that
+claims the same extension.
 
 ## Scene documents
 
@@ -555,7 +595,7 @@ container, pane).
 |`VV_BG_DIM=0..1`|brightness of the blurred background (default 0.6)|
 |`VV_BLUR_PX=<n>`|long side of the blur texture, 8..=1024 (default 128; fewer = blurrier)|
 |`VV_CACHE=0`|do not read or write the thumbnail cache under `$XDG_CACHE_HOME`|
-|`VV_CONVERTERS=`|path to the rule table (default `$XDG_CONFIG_HOME/vv/converters.toml`)|
+|`VV_CONVERTERS=`|path to one rule table; when set, skip the user and system files|
 |`VV_PRESENT=`|swapchain present mode: `fifo` (default), `relaxed`, `mailbox`, `immediate`|
 |`VV_PAN_DRAG_SPEED=`|picture pixels per unit of drag travel (default 1.0, range 0.05..=16)|
 |`VV_PAGE_GLIDE=`|ease of a page step in milliseconds (default 50, range 0..=500; `0` lands the step at once)|

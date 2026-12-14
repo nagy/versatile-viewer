@@ -22,6 +22,7 @@ License: AGPL-3.0-or-later.
 - `crates/vv-cli/` — `main.rs` (bin `vv`), integration tests, examples. It carries no library target.
 - `docs/adr/` — one record per decision. `docs/measurements/` — the numbers behind a budget.
 - `flake.nix` — the inputs, the runtime libraries, the environment and the member list. The derivations come from the house Rust part (`nagy.rust`), the formatter settings from the house treefmt part.
+- `nix/vv-module.nix` — the NixOS module: installs `vv` and writes configured converter rules to `/etc/xdg/vv/converters.toml`.
 
 A crate under `crates/` needs a line in `nagy.rust.members`, because the part derives one package, one rustdoc tree and three checks per member. `checks.workspace-members` compares that list against the workspace cargo reports and fails the gate when the two differ.
 

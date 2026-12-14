@@ -8,10 +8,16 @@
 //! never parses an unknown format, never links a heavy engine, and never
 //! needs a rebuild for one.
 //!
-//! The table comes from `$XDG_CONFIG_HOME/vv/converters.toml`, which
-//! `VV_CONVERTERS` can point at another file.
-//! A missing file leaves the built-in rules alone, so a format of the user
-//! arrives only through a rule the user writes.
+//! The table merges the user file `$XDG_CONFIG_HOME/vv/converters.toml` (or
+//! `$HOME/.config/vv/converters.toml`), then every
+//! `$XDG_CONFIG_DIRS/vv/converters.toml` in order (`/etc/xdg` by default), and
+//! the built-in rules last. `VV_CONVERTERS` names one file and skips the rest.
+//! A missing file is skipped, so a format of the user arrives only through a
+//! rule someone writes.
+//! The first rule that claims an extension wins, so a rule of the user
+//! overrides a system rule and a system rule overrides a built-in one.
+//! Each file's `[defaults]` fills the rules of that file, and `slots` comes
+//! from the first file that names it.
 //! [`crate::dot`] is the one rule this build ships: a `.dot` or `.gv` file lays
 //! out through `oxidot`, or through the Graphviz `dot` binary when the host
 //! holds no `oxidot`.
@@ -86,6 +92,7 @@
 //! user.
 
 use std::{
+    ffi::OsStr,
     fs,
     io::{Read, Write as _},
     os::unix::process::CommandExt as _,
@@ -135,8 +142,11 @@ const GRACE: Duration = Duration::from_secs(2);
 /// The starts tried while the program answers `ETXTBSY`.
 const SPAWN_TRIES: u32 = 20;
 
-/// The config file under the XDG config home.
+/// The config file under the user config home and every system config dir.
 const CONFIG: &str = "vv/converters.toml";
+
+/// The XDG default system config directory.
+const DEFAULT_CONFIG_DIRS: &str = "/etc/xdg";
 
 /// The variable that names another config file.
 const CONFIG_ENV: &str = "VV_CONVERTERS";
@@ -258,9 +268,8 @@ impl Drop for Slot<'_> {
 
 /// The converter table.
 ///
-/// The rules of the config come first and the built-in rules follow them, so
-/// the first matching rule is the rule of the user when the two claim one
-/// extension.
+/// The rules of the config files come first, highest precedence first, and the
+/// built-in rules follow them, so the first matching rule wins.
 #[derive(Debug)]
 pub struct Converters {
     /// The rules, in config order.
@@ -319,43 +328,66 @@ impl Converters {
 
     /// Parse a config file.
     ///
-    /// Every rule of the user comes from the text, and the built-in rules
-    /// follow them.
+    /// Every rule comes from the text, and the built-in rules follow them.
     ///
     /// # Errors
     ///
     /// The function errors when the text is not TOML, holds an unknown key, or
     /// holds a rule without an extension or without a command.
     pub fn parse(text: &str) -> Result<Self, ConvertError> {
-        let file: ConfigFile = toml::from_str(text)?;
-        let defaults = Defaults::new(file.defaults)?;
-        let mut rules = Vec::with_capacity(file.convert.len());
-        for rule in &file.convert {
-            rules.push(Rule::new(rule, &defaults)?);
-        }
-        Ok(Self::from_rules(rules, defaults.slots))
+        Ok(Self::from_parts(std::iter::once(parse_file(text)?)))
     }
 
-    /// Load the table from the config file.
+    /// Merge the config files in precedence order, then append the built-in
+    /// rules.
+    fn from_parts(parts: impl IntoIterator<Item = ConfigPart>) -> Self {
+        let mut rules = Vec::new();
+        let mut slots = None;
+        for part in parts {
+            rules.extend(part.rules);
+            if slots.is_none() {
+                slots = part.slots;
+            }
+        }
+        Self::from_rules(rules, slots.unwrap_or(DEFAULT_SLOTS))
+    }
+
+    /// Load the table from the user and system config files.
     ///
-    /// A missing file answers the built-in rules, so no format of the user
-    /// converts until the user writes a rule.
+    /// A missing file is skipped, so no format of the user converts until
+    /// someone writes a rule.
     ///
     /// # Errors
     ///
-    /// The function errors when the file cannot be read or does not parse.
+    /// The function errors when a file cannot be read or does not parse.
     pub fn load() -> Result<Self, ConvertError> {
-        let Some(path) = config_path() else {
-            return Ok(Self::builtin());
-        };
-        let text = match fs::read_to_string(&path) {
-            Ok(text) => text,
-            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
-                return Ok(Self::builtin());
-            }
-            Err(err) => return Err(ConvertError::Io(err)),
-        };
-        Self::parse(&text).map_err(|err| ConvertError::Config(format!("{}: {err}", path.display())))
+        let override_path = std::env::var_os(CONFIG_ENV);
+        let config_home = std::env::var_os("XDG_CONFIG_HOME");
+        let home = std::env::var_os("HOME");
+        let config_dirs = std::env::var_os("XDG_CONFIG_DIRS");
+        let paths = lookup_paths(
+            override_path.as_deref(),
+            config_home.as_deref(),
+            home.as_deref(),
+            config_dirs.as_deref(),
+        );
+        Self::load_paths(&paths)
+    }
+
+    /// Load and merge the config files at `paths`, highest precedence first.
+    fn load_paths(paths: &[PathBuf]) -> Result<Self, ConvertError> {
+        let mut parts = Vec::new();
+        for path in paths {
+            let text = match fs::read_to_string(path) {
+                Ok(text) => text,
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => continue,
+                Err(err) => return Err(ConvertError::Io(err)),
+            };
+            let part = parse_file(&text)
+                .map_err(|err| ConvertError::Config(format!("{}: {err}", path.display())))?;
+            parts.push(part);
+        }
+        Ok(Self::from_parts(parts))
     }
 
     /// Whether a rule claims `path`.
@@ -767,16 +799,35 @@ fn bytes_until(shared: &Mutex<PipeBytes>, deadline: Instant) -> PipeBytes {
     }
 }
 
-/// The name of the config file, or `None` without a config home.
-fn config_path() -> Option<PathBuf> {
-    if let Some(path) = std::env::var_os(CONFIG_ENV) {
-        return Some(PathBuf::from(path));
+/// The config files to read, highest precedence first.
+///
+/// The user file comes first, then each directory in `XDG_CONFIG_DIRS`, and
+/// `/etc/xdg` stands in for that variable when it is unset or empty.
+fn lookup_paths(
+    override_path: Option<&OsStr>,
+    config_home: Option<&OsStr>,
+    home: Option<&OsStr>,
+    config_dirs: Option<&OsStr>,
+) -> Vec<PathBuf> {
+    if let Some(path) = override_path {
+        return vec![PathBuf::from(path)];
     }
-    if let Some(dir) = std::env::var_os("XDG_CONFIG_HOME").filter(|dir| !dir.is_empty()) {
-        return Some(PathBuf::from(dir).join(CONFIG));
+    let mut paths = Vec::new();
+    if let Some(dir) = config_home.filter(|dir| !dir.is_empty() && Path::new(dir).is_absolute()) {
+        paths.push(Path::new(dir).join(CONFIG));
+    } else if let Some(home) = home.filter(|dir| !dir.is_empty()) {
+        paths.push(Path::new(home).join(".config").join(CONFIG));
     }
-    let home = std::env::var_os("HOME")?;
-    Some(PathBuf::from(home).join(".config").join(CONFIG))
+    if let Some(dirs) = config_dirs.filter(|dirs| !dirs.is_empty()) {
+        paths.extend(
+            std::env::split_paths(dirs)
+                .filter(|dir| dir.is_absolute())
+                .map(|dir| dir.join(CONFIG)),
+        );
+    } else {
+        paths.push(Path::new(DEFAULT_CONFIG_DIRS).join(CONFIG));
+    }
+    paths
 }
 
 /// The cache key of one conversion: the argv and the source bytes.
@@ -796,6 +847,32 @@ fn key(rule: &Rule, source: &[u8]) -> String {
         let _ = write!(key, "{byte:02x}");
     }
     key
+}
+
+/// One parsed config file and the slot count it states, if any.
+#[derive(Debug)]
+struct ConfigPart {
+    rules: Vec<Rule>,
+    slots: Option<usize>,
+}
+
+/// Parse one config file into its rules and optional slot count.
+///
+/// # Errors
+///
+/// The function errors when the text is not TOML, holds an unknown key, or
+/// holds a rule without an extension or without a command.
+fn parse_file(text: &str) -> Result<ConfigPart, ConvertError> {
+    let file: ConfigFile = toml::from_str(text)?;
+    let defaults = Defaults::new(file.defaults)?;
+    let mut rules = Vec::with_capacity(file.convert.len());
+    for rule in &file.convert {
+        rules.push(Rule::new(rule, &defaults)?);
+    }
+    Ok(ConfigPart {
+        rules,
+        slots: file.defaults.slots.map(|_| defaults.slots),
+    })
 }
 
 /// One config file, as the text states it.
@@ -1033,6 +1110,144 @@ mod tests {
             max_output: DEFAULT_OUTPUT,
             background: None,
         }
+    }
+
+    /// Merge config files in the order they are written.
+    fn merged(texts: &[&str]) -> Converters {
+        let parts = texts
+            .iter()
+            .map(|text| parse_file(text).expect("a valid config"));
+        Converters::from_parts(parts)
+    }
+
+    #[test]
+    fn lookup_reads_user_then_xdg_config_dirs() {
+        let paths = lookup_paths(
+            None,
+            Some(OsStr::new("/home/u/.config")),
+            Some(OsStr::new("/home/u")),
+            Some(OsStr::new("/etc/vv:relative:/opt/config")),
+        );
+        assert_eq!(
+            paths,
+            vec![
+                PathBuf::from("/home/u/.config/vv/converters.toml"),
+                PathBuf::from("/etc/vv/vv/converters.toml"),
+                PathBuf::from("/opt/config/vv/converters.toml"),
+            ]
+        );
+    }
+
+    #[test]
+    fn lookup_falls_back_to_home_and_etc_xdg() {
+        let paths = lookup_paths(None, None, Some(OsStr::new("/home/u")), None);
+        assert_eq!(
+            paths,
+            vec![
+                PathBuf::from("/home/u/.config/vv/converters.toml"),
+                PathBuf::from("/etc/xdg/vv/converters.toml"),
+            ]
+        );
+    }
+
+    #[test]
+    fn a_relative_xdg_config_home_falls_back_to_home() {
+        let paths = lookup_paths(
+            None,
+            Some(OsStr::new("relative")),
+            Some(OsStr::new("/home/u")),
+            None,
+        );
+        assert_eq!(
+            paths,
+            vec![
+                PathBuf::from("/home/u/.config/vv/converters.toml"),
+                PathBuf::from("/etc/xdg/vv/converters.toml"),
+            ]
+        );
+    }
+
+    #[test]
+    fn an_override_path_skips_the_user_and_system_files() {
+        let paths = lookup_paths(
+            Some(OsStr::new("/tmp/only.toml")),
+            Some(OsStr::new("/home/u/.config")),
+            Some(OsStr::new("/home/u")),
+            Some(OsStr::new("/opt/config")),
+        );
+        assert_eq!(paths, vec![PathBuf::from("/tmp/only.toml")]);
+    }
+
+    #[test]
+    fn a_higher_config_wins_one_extension_and_a_lower_rule_keeps_another() {
+        let table = merged(&[
+            "[[convert]]\next = [\"mmd\"]\ncommand = [\"user\"]\n",
+            "[[convert]]\next = [\"mmd\", \"exr\"]\ncommand = [\"system\"]\n",
+        ]);
+        let mmd = table.rule(Path::new("a.mmd")).expect("the mmd rule");
+        assert_eq!(mmd.program_name(), "user");
+        let exr = table.rule(Path::new("a.exr")).expect("the exr rule");
+        assert_eq!(exr.program_name(), "system");
+    }
+
+    #[test]
+    fn each_config_file_applies_its_own_defaults() {
+        let table = merged(&[
+            "[defaults]\nslots = 1\ntimeout_ms = 100\n\n[[convert]]\next = [\"mmd\"]\ncommand = \
+             [\"user\"]\n",
+            "[defaults]\nslots = 3\ntimeout_ms = 200\nmax_output = 2048\n\n[[convert]]\next = \
+             [\"exr\"]\ncommand = [\"system\"]\n",
+        ]);
+        let mmd = table.rule(Path::new("a.mmd")).expect("the mmd rule");
+        assert_eq!(mmd.timeout, Duration::from_millis(100));
+        assert_eq!(mmd.max_output, DEFAULT_OUTPUT);
+        let exr = table.rule(Path::new("a.exr")).expect("the exr rule");
+        assert_eq!(exr.timeout, Duration::from_millis(200));
+        assert_eq!(exr.max_output, 2048);
+        assert_eq!(table.slots.lock().to_string(), "1");
+    }
+
+    #[test]
+    fn slots_come_from_the_first_file_that_sets_them() {
+        let table = merged(&[
+            "[[convert]]\next = [\"mmd\"]\ncommand = [\"user\"]\n",
+            "[defaults]\nslots = 3\n\n[[convert]]\next = [\"exr\"]\ncommand = [\"system\"]\n",
+        ]);
+        assert_eq!(table.slots.lock().to_string(), "3");
+    }
+
+    #[test]
+    fn load_paths_skips_missing_files_and_merges_the_present_ones() {
+        let dir = tempfile::tempdir().expect("a temp dir");
+        let user = dir.path().join("user.toml");
+        let system = dir.path().join("system.toml");
+        std::fs::write(
+            &user,
+            "[[convert]]\next = [\"mmd\"]\ncommand = [\"user\"]\n",
+        )
+        .expect("write the user config");
+        std::fs::write(
+            &system,
+            "[[convert]]\next = [\"exr\"]\ncommand = [\"system\"]\n",
+        )
+        .expect("write the system config");
+        let table = Converters::load_paths(&[dir.path().join("missing.toml"), user, system])
+            .expect("the present files load")
+            .with_cache_dir(dir.path());
+        assert_eq!(
+            table
+                .rule(Path::new("a.mmd"))
+                .expect("the user rule")
+                .program_name(),
+            "user"
+        );
+        assert_eq!(
+            table
+                .rule(Path::new("a.exr"))
+                .expect("the system rule")
+                .program_name(),
+            "system"
+        );
     }
 
     #[test]
