@@ -70,6 +70,7 @@ A format this viewer does not parse arrives only as a converter's answer, which 
 
 - `viewer::Viewer` is the library seam. It holds no window, no surface and no clock: the host owns all three, maps its toolkit into `viewer::Event`, and presents the texture. `main.rs` and `examples/viewer_host.rs` are two hosts of that seam.
 - `Viewer::frame` is the whole of a frame. `main.rs` keeps the window, the surface, the acquire, the present and the CLI, so no view code reads a raw `winit` event.
+- One frame runs four private stages under `crates/vv-view/src/viewer/`: `open` loads and moves modes, `gesture` maps input to captures and intents, `advance` moves the view without naming a GPU type, and `compose` draws. `Viewer::frame` only sequences them.
 - One `Pane` carries the `--wid` policy, and no view code tests whether the pane is embedded.
 - A captured drag grabs the pointer and reads raw device deltas. A free pointer reads the platform position. `Input::capture` owns that swap.
 - A lost focus forgets every held key and button and drops the grab, because the releases never arrive.

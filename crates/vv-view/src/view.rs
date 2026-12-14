@@ -2451,7 +2451,7 @@ pub fn show_entry(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{surface::SurfaceError, theme};
+    use crate::{fixtures::view_state, surface::SurfaceError, theme};
 
     #[test]
     fn the_recolor_paper_is_the_window_background() {
@@ -3042,58 +3042,6 @@ mod tests {
             }
             *held = level;
             true
-        }
-    }
-
-    /// A fresh view with a channel pair and no open source.
-    fn view_state() -> ViewState {
-        let (crop_tx, crop_rx) = std::sync::mpsc::channel();
-        ViewState {
-            mode: Mode::Image,
-            open_id: None,
-            view_from_grid: None,
-            view_tex: None,
-            view_loading: false,
-            img: Size { w: 0.0, h: 0.0 },
-            zoom: ZoomMode::FitDown,
-            pan: Vec2::ZERO,
-            target_pan: Vec2::ZERO,
-            view_scale: None,
-            alt_zoom: 1.0,
-            alt_zoom_target: 1.0,
-            viewport: None,
-            zoom_anchor: None,
-            angle: 0.0,
-            pivot: None,
-            selection: None,
-            ramps: Ramps::default(),
-            pixelated: false,
-            loader: None,
-            blur_bg: None,
-            source: None,
-            source_plane: 0,
-            loader_plane: None,
-            plane_stale: false,
-            list_drawn: false,
-            open_box: None,
-            cell_box: None,
-            open_align: OpenAlign::Free,
-            spread_glide: None,
-            prefetch: Prefetch::Idle,
-            prefetch_seq: 0,
-            crop: None,
-            crop_pending: false,
-            crop_gen: 0,
-            picture_gen: 0,
-            crop_seen: None,
-            crop_quiet_at: Instant::now(),
-            crop_tx,
-            crop_rx,
-            scene: None,
-            scene_box: None,
-            asked_box: None,
-            scene_wanted: false,
-            scene_pending: false,
         }
     }
 

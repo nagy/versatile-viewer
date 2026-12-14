@@ -817,7 +817,7 @@ impl Grid {
     ///
     /// [`Grid::from_dir`] hands it the listing, and a caller that names its own
     /// entries comes here. No file launch builds one: a grid of one cell is no
-    /// grid, so the image view never returns to it (`Viewer::grid_behind`).
+    /// grid, so the image view never returns to it.
     #[must_use]
     pub fn from_paths(paths: Vec<PathBuf>) -> Grid {
         let (res_tx, res_rx) = channel::<DecodeResult>();
