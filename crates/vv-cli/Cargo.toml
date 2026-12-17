@@ -14,17 +14,17 @@ name = "vv"
 path = "src/main.rs"
 
 [dependencies]
-anyhow = "1.0.104"
+anyhow = "1.0.105"
 # The diagnostics facade, which every layer below emits events through.
-tracing = "0.1.44"
+tracing = "0.1.45"
 # The subscriber the application owns: the format, the level and the
 # destination. `env-filter` reads `RUST_LOG`, so one variable filters the whole
 # tree and `VV_DEBUG`/`VV_TIMING` stay as aliases of one level each.
-tracing-subscriber = { version = "0.3.23", features = ["fmt", "env-filter"] }
+tracing-subscriber = { version = "0.3.24", features = ["fmt", "env-filter"] }
 # The command line.
 # One derive struct owns the flags, the value parsers, `--help` and
 # `--version`, so no argv loop and no usage string to keep in step.
-clap = { version = "4.6.8", features = ["derive"] }
+clap = { version = "4.6.10", features = ["derive"] }
 # The window, the event loop and the surface handle the binary owns, so the
 # viewer library never reads a raw winit event.
 winit = { version = "0.30.13", default-features = false, features = [
@@ -40,7 +40,7 @@ vv-view = { path = "../vv-view" }
 # The display list a tool hands over arrives as the JSON fields it states, and
 # this layer is the one that reads them into a scene document: the protocol
 # layer names no geometry, so the value crosses the wall untouched.
-serde_json = "1.0.154"
+serde_json = "1.0.157"
 
 # The swapchain image view the frame hands to `Viewer::render`.
 wgpu = { version = "30.0.2", default-features = false, features = [
@@ -55,18 +55,18 @@ tempfile = "3.27.0"
 x11rb = { version = "0.14.0", default-features = false }
 # The headless paint tests (`tests/gpu_offscreen.rs`) build a device with no
 # window and read the pixels back, so they name pollster themselves.
-pollster = "1.0.2"
+pollster = "1.0.3"
 # Those paints cover the SVG, PDF, converted and book planes, so the test names
 # the surface layer of its own.
 vv-source = { path = "../vv-source" }
 # The paint that stands a display list of its own builds the `kurbo` geometry a
 # `scene::Primitive` carries, so the test names that geometry itself.
-kurbo = "0.13.1"
+kurbo = "0.13.2"
 # The budget of the display-list pass is calibrated against where the renderer
 # itself starts painting nothing, so the test that pins it drives the renderer
 # the pass drives: `vv-gpu` already carries this exact `vello`, and a dev
 # dependency adds no copy to the tree the binary ships.
-vello = { version = "0.12.0", default-features = false, features = ["wgpu"] }
+vello = { version = "0.12.1", default-features = false, features = ["wgpu"] }
 
 [lints]
 workspace = true

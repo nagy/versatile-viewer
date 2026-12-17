@@ -45,7 +45,7 @@ use hayro::hayro_interpret::{
     gradient::SvgGradientKind,
     pattern::{Pattern as PdfPattern, ShadingPattern},
 };
-use kurbo::{Affine, BezPath, Point, Rect, Shape};
+use kurbo::{Affine, BezPath, Point, Rect};
 
 use crate::{
     DecodedImage,
@@ -83,8 +83,8 @@ pub(crate) enum Unsupported {
     /// A shading that a ramp of this list cannot state.
     ///
     /// That covers a function-based or a mesh shading, which paints a function
-    /// over an area rather than along an axis, and a shading that does not cover
-    /// the shape it paints, where a ramp would pad past its last stop.
+    /// over an area rather than along an axis, and a radial shading that cannot
+    /// be approximated as a ramp.
     Shading,
     /// A tiling pattern, which needs a tile drawn once and repeated.
     Pattern,
@@ -106,11 +106,6 @@ impl Unsupported {
 /// One page, walked into the primitives that draw it.
 pub(crate) struct PdfScene {
     out: Vec<Primitive>,
-    /// The page's own box, in render space.
-    ///
-    /// A ramp has to know the area it covers, and `hayro` clips that area to its
-    /// target, which for this walk is the page.
-    page: Rect,
     /// The feature that stopped the walk.
     ///
     /// The walk stops at the first one, because a page that needs it keeps the
@@ -127,7 +122,6 @@ impl PdfScene {
                 rect: page,
                 paint: Paint::Solid(PAPER),
             }],
-            page,
             stop: None,
         }
     }
@@ -150,19 +144,18 @@ impl PdfScene {
         self.stop.is_some()
     }
 
-    /// The paint of a shape of `shape`'s box, and the clip its shading carries.
+    /// The paint of a shape and the clip its shading carries.
     ///
-    /// `shape` is the box the paint has to cover, in surface units.
     /// `None` stops the walk: nothing of this page may enter the list after a
     /// paint it cannot state.
-    fn paint_of(&mut self, paint: &PdfPaint<'_>, shape: Rect) -> Option<(Paint, Option<BezPath>)> {
+    fn paint_of(&mut self, paint: &PdfPaint<'_>) -> Option<(Paint, Option<BezPath>)> {
         match paint {
             PdfPaint::Color(color) => {
                 let [r, g, b, a] = color.to_rgba().to_rgba8();
                 Some((Paint::Solid(Color::new(r, g, b, a)), None))
             }
             PdfPaint::Pattern(pattern) => match pattern.as_ref() {
-                PdfPattern::Shading(shading) => self.ramp(shading, shape),
+                PdfPattern::Shading(shading) => self.ramp(shading),
                 PdfPattern::Tiling(_) => {
                     // A tile has to render once and repeat, which the list
                     // cannot say yet.
@@ -180,7 +173,7 @@ impl PdfScene {
     /// matrix, so the transform the encoded shading carries already lands in the
     /// render space: composing the draw's transform as well would apply it twice
     /// and move every ramp.
-    fn ramp(&mut self, pattern: &ShadingPattern, shape: Rect) -> Option<(Paint, Option<BezPath>)> {
+    fn ramp(&mut self, pattern: &ShadingPattern) -> Option<(Paint, Option<BezPath>)> {
         let encoded = pattern.encode();
         let EncodedShadingType::RadialAxial(gradient) = &encoded.shading_type else {
             // A function-based shading paints a function over an area and a mesh
@@ -188,10 +181,9 @@ impl PdfScene {
             self.stop(Unsupported::Shading);
             return None;
         };
-        let Some(native) = gradient.as_svg_gradient(&encoded, shape, RAMP_TOLERANCE) else {
-            // The shading does not cover the shape it paints — its extend is off,
-            // or it lays its own background down — and a ramp pads past its last
-            // stop, so it would paint where the page paints nothing.
+        let Some(native) = gradient.as_svg_gradient(&encoded, RAMP_TOLERANCE) else {
+            // A radial whose circles cannot pad to a ramp, or one that lays its
+            // own background down, keeps the page on the raster path.
             self.stop(Unsupported::Shading);
             return None;
         };
@@ -234,27 +226,6 @@ impl PdfScene {
         };
         let clip = pattern.shading.clip_path.clone();
         Some((paint, clip))
-    }
-
-    /// The paint of a path drawn by `props`, its own box placed in the page.
-    fn path_paint(
-        &mut self,
-        props: &DrawProps<'_>,
-        path: &BezPath,
-        draw_mode: &DrawMode,
-    ) -> Option<(Paint, Option<BezPath>)> {
-        let mut shape = props.transform.transform_rect_bbox(path.bounding_box());
-        // `hayro` widens the box of a stroke by the width its outline takes, so a
-        // ramp is measured against the ink and not the centre line.
-        let width = match draw_mode {
-            DrawMode::Stroke(stroke) | DrawMode::FillAndStroke(_, stroke) => stroke.line_width,
-            DrawMode::Fill(_) | DrawMode::Invisible => 0.0,
-        };
-        if width > 0.0 {
-            let factor = longest_advance(props.transform) * f64::from(width);
-            shape = shape.inflate(factor, factor);
-        }
-        self.paint_of(&props.paint, shape.intersect(self.page))
     }
 
     /// Open the clip a shading carries, and answer whether it did.
@@ -309,10 +280,7 @@ impl PdfScene {
         if merged.elements().is_empty() {
             return;
         }
-        // The outlines are already in the page, so the paint is measured against
-        // them where they are.
-        let shape = merged.bounding_box().intersect(self.page);
-        let Some((paint, clip)) = self.paint_of(&props.paint, shape) else {
+        let Some((paint, clip)) = self.paint_of(&props.paint) else {
             return;
         };
         let opened = self.open_clip(clip.as_ref());
@@ -349,18 +317,7 @@ impl PdfScene {
         if outlines.is_empty() {
             return;
         }
-        // The box of the ink: every outline of the run, widened by the join the
-        // widest corner of the stroke takes.
-        let extent = f64::from(stroke.line_width) / 2.0
-            * f64::from(stroke.miter_limit).max(std::f64::consts::SQRT_2);
-        let union = outlines.iter().fold(Rect::ZERO, |area, outline| {
-            area.union(outline.bounding_box())
-        });
-        let shape = props
-            .transform
-            .transform_rect_bbox(union.inflate(extent, extent))
-            .intersect(self.page);
-        let Some((paint, clip)) = self.paint_of(&props.paint, shape) else {
+        let Some((paint, clip)) = self.paint_of(&props.paint) else {
             return;
         };
         let opened = self.open_clip(clip.as_ref());
@@ -409,7 +366,7 @@ impl<'a> Device<'a> for PdfScene {
         if matches!(draw_mode, DrawMode::Invisible) {
             return;
         }
-        let Some((paint, clip)) = self.path_paint(&props, path, draw_mode) else {
+        let Some((paint, clip)) = self.paint_of(&props.paint) else {
             return;
         };
         let (fill, stroke) = match draw_mode {
@@ -466,6 +423,8 @@ impl<'a> Device<'a> for PdfScene {
         opacity: f32,
         mask: Option<hayro::hayro_interpret::SoftMask<'a>>,
         blend_mode: BlendMode,
+        _isolated: bool,
+        _knockout: bool,
     ) {
         if self.stopped() || !self.drawable(mask.is_some(), blend_mode) {
             return;
@@ -569,15 +528,6 @@ fn srgb(rgba: [f32; 4]) -> Color {
 fn placed(space: Affine, point: Point) -> (f64, f64) {
     let point = space * point;
     (point.x, point.y)
-}
-
-/// The longest of the two axis advances of `space`.
-///
-/// A stroke of a width named in a shape's own units lands on the page stretched
-/// by the axes of its placement, so the wider axis measures its ink.
-fn longest_advance(space: Affine) -> f64 {
-    let [xx, yx, xy, yy, _, _] = space.as_coeffs();
-    xx.hypot(yx).max(xy.hypot(yy))
 }
 
 /// The outline style of a PDF stroke.
@@ -882,14 +832,24 @@ trailer<</Root 1 0 R/Size 8>>",
         );
     }
 
-    /// A ramp pads past its last stop, so carrying this shading would paint its
-    /// end colour over the whole page where the page paints nothing.
+    /// `hayro` pads non-extended ends with transparent stops, so a ramp whose
+    /// ends are off still paints nothing past them.
     #[test]
-    fn a_shading_that_misses_its_shape_answers_no_list() {
-        let surface = shading_with("/Extend [false false]");
-        assert!(
-            surface.display(0).expect("an answer").is_none(),
-            "a ramp that pads past its ends is not the shading the page names"
+    fn a_non_extended_shading_carries_transparent_ends() {
+        let fill = shaded_fill(&shading_with("/Extend [false false]"));
+        let Paint::Linear { stops, spread, .. } = fill else {
+            panic!("an axial shading is a linear ramp: {fill:?}");
+        };
+        assert_eq!(spread, scene::Spread::Pad, "a ramp pads past its ends");
+        assert_eq!(
+            stops.first().map(|stop| stop.color),
+            Some(Color::new(0, 0, 0, 0)),
+            "the ramp starts transparent where the shading paints nothing"
+        );
+        assert_eq!(
+            stops.last().map(|stop| stop.color),
+            Some(Color::new(0, 0, 0, 0)),
+            "and ends transparent there too"
         );
     }
 

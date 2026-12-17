@@ -25,7 +25,7 @@
 //! image.
 //!
 //! External references never resolve: `resources_dir` stays `None` and the
-//! code passes no custom resolver, so an `<image href="file:///etc/passwd">`
+//! code keeps the default image resolver, so an `<image href="file:///etc/passwd">`
 //! draws nothing.
 use std::{
     io::Read,
@@ -344,13 +344,23 @@ fn load_sans_serif() -> Option<(Arc<[u8]>, u32)> {
 }
 
 /// The parser options.
-fn options() -> usvg::Options<'static> {
+fn options() -> usvg::Options {
     usvg::Options {
-        fontdb: Arc::clone(fontdb()),
         // External files never resolve, so a file cannot make the viewer
         // read an unrelated path.
         resources_dir: None,
         ..usvg::Options::default()
+    }
+}
+
+/// The font resolver, loaded once from the same database the label painter
+/// reads.
+fn resolvers() -> usvg::Resolvers<'static> {
+    static FONTS: OnceLock<usvg::FontdbResolver> = OnceLock::new();
+    let font = FONTS.get_or_init(|| usvg::FontdbResolver::new(|| Arc::clone(fontdb())));
+    usvg::Resolvers {
+        font,
+        ..usvg::Resolvers::default()
     }
 }
 
@@ -404,7 +414,8 @@ const fn is_gzip(bytes: &[u8]) -> bool {
 /// The function errors when usvg rejects the XML, the namespaces or the
 /// document structure.
 pub(crate) fn from_str(text: &str) -> Result<Vector, DecodeError> {
-    let tree = usvg::Tree::from_str(text, &options()).map_err(|e| DecodeError::Svg(Box::new(e)))?;
+    let tree = usvg::Tree::from_str(text, &options(), &resolvers())
+        .map_err(|e| DecodeError::Svg(Box::new(e)))?;
     Ok(Vector::new(tree))
 }
 
@@ -428,8 +439,8 @@ pub fn parse(path: &Path) -> Result<Vector, DecodeError> {
 /// The function errors when the gunzip, the cap or usvg rejects the bytes.
 pub(crate) fn from_bytes(raw: &[u8]) -> Result<Vector, DecodeError> {
     let bytes = decompress(raw)?;
-    let tree =
-        usvg::Tree::from_data(&bytes, &options()).map_err(|e| DecodeError::Svg(Box::new(e)))?;
+    let tree = usvg::Tree::from_data(&bytes, &options(), &resolvers())
+        .map_err(|e| DecodeError::Svg(Box::new(e)))?;
     Ok(Vector::new(tree))
 }
 
@@ -437,21 +448,16 @@ pub(crate) fn from_bytes(raw: &[u8]) -> Result<Vector, DecodeError> {
 ///
 /// The parse answers the root size, which is all a cell and the image-view fit
 /// need before the first paint.
-/// An empty font database skips the glyph work and the system font scan, so a
-/// glyph never moves a root size and the measure stays cheap.
+/// A resolver with no fonts skips the glyph work and the system font scan, so
+/// a glyph never moves a root size and the measure stays cheap.
 ///
 /// # Errors
 ///
 /// The function errors when the file cannot be read, or when usvg rejects it.
 pub(crate) fn measure(path: &Path) -> Result<(ImgW, ImgH), DecodeError> {
     let bytes = read(path)?;
-    let options = usvg::Options {
-        fontdb: Arc::new(fontdb::Database::new()),
-        resources_dir: None,
-        ..usvg::Options::default()
-    };
-    let tree =
-        usvg::Tree::from_data(&bytes, &options).map_err(|e| DecodeError::Svg(Box::new(e)))?;
+    let tree = usvg::Tree::from_data(&bytes, &options(), &usvg::Resolvers::default())
+        .map_err(|e| DecodeError::Svg(Box::new(e)))?;
     Ok(Vector::new(tree).base_size())
 }
 

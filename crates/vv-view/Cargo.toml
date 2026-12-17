@@ -38,10 +38,10 @@ image = { version = "0.25.10", default-features = false }
 # The work pool of the grid prefetch and of the region prefetch of a spread.
 rayon = "1.12.0"
 # The error type of the viewer entry points.
-anyhow = "1.0.104"
+anyhow = "1.0.105"
 # The diagnostics facade. This layer emits events and names no output layer:
 # the binary owns the subscriber and the `RUST_LOG` filter.
-tracing = "0.1.44"
+tracing = "0.1.45"
 derive_more = { version = "2.1.1", default-features = false, features = [
   "display",
   "error",

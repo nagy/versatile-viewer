@@ -14,7 +14,7 @@ publish.workspace = true
 # Picks the best CPU extension at runtime.
 # The `rayon` feature stays off: the project runs one resize per decode
 # worker, and a nested parallel resize fights that pool for cores.
-fast_image_resize = { version = "6.1.0", default-features = false, features = [
+fast_image_resize = { version = "6.2.0", default-features = false, features = [
   "std",
   "bytemuck",
 ] }

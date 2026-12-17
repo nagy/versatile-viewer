@@ -14,9 +14,9 @@ publish.workspace = true
 xdg = "3.0.0"
 # The facade only: a write that fails reports once per run, and the binary owns
 # the subscriber that decides where that line goes.
-tracing = "0.1.44"
+tracing = "0.1.45"
 # The entry file name: SHA-256 of the canonical source path.
-sha2 = "0.11.1"
+sha2 = "0.11.3"
 # The fixed entry header as one packed value, so a header writes and reads in
 # one call instead of a field-by-field loop. `derive` brings the two derive
 # macros; the crate is a plain `#[repr(C, packed)]` struct with no padding, so
