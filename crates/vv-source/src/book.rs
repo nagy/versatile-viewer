@@ -38,7 +38,7 @@
 //! The constants at the top of the file hold every book setting, so a
 //! configuration system can lift them later without a code motion.
 
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 use kurbo::Affine;
 
@@ -81,6 +81,9 @@ pub const SLOTS: usize = 2;
 /// at the one scale that fits.
 pub const MAX_RENDER_PIXELS: f32 = 64.0 * 1024.0 * 1024.0;
 
+/// A placed page list keyed by the pages a box reached.
+type BoxSceneEntry = (Box<[usize]>, Option<Arc<[Primitive]>>);
+
 /// A multi-plane source shown as a column of book spreads.
 ///
 /// See the [module documentation](self).
@@ -92,6 +95,12 @@ pub struct BookSurface {
     canvas: Size,
     rows: usize,
     units_per_point: f32,
+    /// The last box list placed, keyed by the pages the box reached.
+    ///
+    /// A page's placement depends only on its slot, so two boxes that reach the
+    /// same pages answer the same list. Keeping it saves placing and deep-copying
+    /// every primitive on the next pan or zoom ask.
+    box_scene: Mutex<Option<BoxSceneEntry>>,
 }
 
 impl std::fmt::Debug for BookSurface {
@@ -102,7 +111,7 @@ impl std::fmt::Debug for BookSurface {
             .field("canvas", &self.canvas)
             .field("rows", &self.rows)
             .field("units_per_point", &self.units_per_point)
-            .finish()
+            .finish_non_exhaustive()
     }
 }
 
@@ -172,6 +181,7 @@ impl BookSurface {
             canvas,
             rows,
             units_per_point,
+            box_scene: Mutex::new(None),
         })
     }
 
@@ -417,17 +427,35 @@ impl Surface for BookSurface {
         if plane != 0 {
             return Err(SurfaceError::Plane(plane));
         }
-        let mut out = Vec::new();
-        for page in 0..self.inner.plane_count() {
-            let Some(slot) = self.page_slot(page) else {
-                return Ok(None);
-            };
-            if !slot.intersects(&part) {
-                continue;
+        let row_h = (self.slot.h + ROW_GAP) * self.units_per_point;
+        let first = ((part.min_y() / row_h).floor().max(0.0) as usize).min(self.rows);
+        let last = ((part.max_y() / row_h).ceil().max(0.0) as usize).min(self.rows);
+        let mut reached = Vec::new();
+        for row in first..last {
+            for page in self.pages(row)?.into_iter().flatten() {
+                let Some(slot) = self.page_slot(page) else {
+                    return Ok(None);
+                };
+                if slot.intersects(&part) {
+                    reached.push((page, slot));
+                }
             }
+        }
+        let pages: Box<[usize]> = reached.iter().map(|(page, _)| *page).collect();
+        if let Ok(held) = self.box_scene.lock()
+            && let Some((built, list)) = held.as_ref()
+            && built.as_ref() == pages.as_ref()
+        {
+            return Ok(list.clone());
+        }
+        let mut out = Vec::new();
+        for (page, slot) in reached {
             let Some(list) = self.inner.display(page)? else {
                 // One page that a list cannot express keeps the whole book on
                 // the raster path, because a list without it is not the book.
+                if let Ok(mut held) = self.box_scene.lock() {
+                    *held = Some((pages, None));
+                }
                 return Ok(None);
             };
             // A page's list is in points and its slot in base units, so the
@@ -438,7 +466,11 @@ impl Surface for BookSurface {
                 * Affine::scale(f64::from(self.units_per_point));
             out.extend(list.iter().map(|primitive| primitive.placed(at)));
         }
-        Ok(Some(Arc::from(out)))
+        let list = Some(Arc::from(out));
+        if let Ok(mut held) = self.box_scene.lock() {
+            *held = Some((pages, list.clone()));
+        }
+        Ok(list)
     }
 
     fn open_box(&self, plane: usize) -> Option<Size> {
@@ -929,6 +961,37 @@ mod tests {
             .collect();
         slots.sort_by(|a, b| a.partial_cmp(b).expect("a slot is a number"));
         assert_eq!(landed, slots, "the spread lands in its own slots");
+    }
+
+    #[test]
+    fn boxes_that_reach_the_same_pages_reuse_the_placed_list() {
+        let pages = vec![(100.0, 150.0); 20];
+        let book = BookSurface::new(Arc::new(Listed(pages))).expect("a book");
+        let spread = book.spread_box(3).expect("a spread");
+        let one = region::crop(
+            spread.min_x() + 1.0,
+            spread.min_y() + 1.0,
+            spread.width() - 2.0,
+            spread.height() - 2.0,
+        );
+        let two = region::crop(
+            spread.min_x() + 2.0,
+            spread.min_y() + 2.0,
+            spread.width() - 4.0,
+            spread.height() - 4.0,
+        );
+        let first = book
+            .display_box(0, one)
+            .expect("a list")
+            .expect("the spread lists");
+        let again = book
+            .display_box(0, two)
+            .expect("a list")
+            .expect("the spread lists");
+        assert!(
+            Arc::ptr_eq(&first, &again),
+            "the same pages reuse the placed list"
+        );
     }
 
     #[test]

@@ -18,7 +18,11 @@
 //! Every render runs in `catch_unwind` and degrades to an ordinary render
 //! error, so the viewer never crashes on a bad file.
 
-use std::{path::Path, sync::Arc};
+use std::{
+    collections::VecDeque,
+    path::Path,
+    sync::{Arc, Mutex},
+};
 
 use derive_more::{Display, Error};
 use hayro::{
@@ -31,7 +35,7 @@ use hayro::{
     render_into,
     vello_cpu::{
         Pixmap, RasterizerSettings, RenderContext, Resources, TargetInit,
-        color::palette::css::WHITE,
+        color::palette::css::WHITE, peniko::ImageAlphaType,
     },
 };
 
@@ -51,6 +55,16 @@ const MAX_RENDER_PIXELS: f64 = 4096.0 * 4096.0 * 1.5;
 /// The largest pixmap side the backend accepts (its pixel dimensions are
 /// `u16`).
 const MAX_RENDER_SIDE: f64 = 65535.0;
+/// The page lists the display cache keeps.
+///
+/// A book asks for both pages of a spread and the spreads a step can reach, so
+/// one entry evicts the other page before the next ask. Eight covers the
+/// current spread and its neighbours without keeping a whole manual.
+const SCENE_CACHE_PAGES: usize = 8;
+
+/// One cached page answer: the page index and its list, or `None` when the
+/// page cannot list.
+type SceneEntry = (usize, Option<Arc<[Primitive]>>);
 
 /// A minimal single-page PDF (8.5x11 in letter, one text object).
 ///
@@ -108,11 +122,11 @@ impl From<PdfError> for SurfaceError {
 pub struct PdfSurface {
     pdf: Pdf,
     dims: Vec<(f32, f32)>,
-    /// The list of the page walked last, and the page it describes.
+    /// The page lists walked lately, newest first.
     ///
-    /// One entry: the view draws one plane at a time, and a book answers no list
-    /// at all, so a second page never asks while the first is on screen.
-    scene: std::sync::Mutex<Option<(usize, Arc<[Primitive]>)>>,
+    /// A `None` answer is cached too, because a page that cannot list can still
+    /// cost a full walk before it finds the feature that keeps it a raster.
+    scene: Mutex<VecDeque<SceneEntry>>,
 }
 impl PdfSurface {
     /// Parse the PDF file at `path` and capture every page size.
@@ -145,7 +159,7 @@ impl PdfSurface {
         Ok(PdfSurface {
             pdf,
             dims,
-            scene: std::sync::Mutex::new(None),
+            scene: Mutex::new(VecDeque::with_capacity(SCENE_CACHE_PAGES)),
         })
     }
 
@@ -268,13 +282,14 @@ impl PdfSurface {
             return Err(SurfaceError::Buffer);
         }
         // The pixmap holds premultiplied RGBA8.
-        // An opaque white background makes every alpha 255, so premultiplied
-        // equals straight and the buffer uploads as is.
+        // The opaque white background makes every alpha 255, so premultiplied
+        // equals straight, and taking the buffer as premultiplied moves it out
+        // without copying or unpremultiplying.
         Ok((
             DecodedImage::from_exact(
                 ImgW::new(u32::from(w)),
                 ImgH::new(u32::from(h)),
-                pixmap.data_as_u8_slice().to_vec(),
+                pixmap.take_rgba8(ImageAlphaType::AlphaPremultiplied),
             ),
             scale,
         ))
@@ -327,20 +342,24 @@ impl Surface for PdfSurface {
     fn display(&self, plane: usize) -> Result<Option<Arc<[Primitive]>>, SurfaceError> {
         // The walk of a text page costs milliseconds, so the answer rides
         // beside the page it describes.
-        if let Ok(held) = self.scene.lock()
-            && let Some((built, list)) = held.as_ref()
-            && *built == plane
+        if let Ok(mut held) = self.scene.lock()
+            && let Some(index) = held.iter().position(|(built, _)| *built == plane)
         {
-            return Ok(Some(Arc::clone(list)));
+            let entry = held.remove(index).expect("the index points into the queue");
+            let list = entry.1.clone();
+            held.push_front(entry);
+            return Ok(list);
         }
-        let Some(list) = self.walk(plane)? else {
-            return Ok(None);
-        };
+        let list = self.walk(plane)?;
         match self.scene.lock() {
-            Ok(mut held) => *held = Some((plane, Arc::clone(&list))),
+            Ok(mut held) => {
+                held.retain(|(built, _)| *built != plane);
+                held.push_front((plane, list.clone()));
+                held.truncate(SCENE_CACHE_PAGES);
+            }
             Err(_) => return Err(SurfaceError::Render("the PDF list lock is poisoned".into())),
         }
-        Ok(Some(list))
+        Ok(list)
     }
 }
 
@@ -460,6 +479,43 @@ pub(crate) mod tests {
         assert_eq!(
             (image.width(), image.height()),
             (ImgW::new(200), ImgH::new(60))
+        );
+    }
+
+    #[test]
+    fn both_pages_of_a_spread_stay_in_the_list_cache() {
+        let surface = PdfSurface::from_bytes(TWO_PAGE_PDF.to_vec()).unwrap();
+        let first = surface.display(0).expect("a list").expect("page 0 lists");
+        let second = surface.display(1).expect("a list").expect("page 1 lists");
+        let again = surface.display(0).expect("a list").expect("page 0 lists");
+        assert!(
+            Arc::ptr_eq(&first, &again),
+            "the second page does not evict the first page's list"
+        );
+        assert!(!Arc::ptr_eq(&first, &second));
+    }
+
+    #[test]
+    fn a_page_that_cannot_list_remembers_its_no() {
+        // A red square under a Multiply blend, which needs the backdrop a list
+        // does not have.
+        const BLENDED: &[u8] = b"%PDF-1.4
+1 0 obj<</Type/Catalog/Pages 2 0 R>>endobj
+2 0 obj<</Type/Pages/Kids[3 0 R]/Count 1>>endobj
+3 0 obj<</Type/Page/Parent 2 0 R/MediaBox[0 0 200 100]/Contents 4 0 R/Resources<</ExtGState<</G1 5 0 R>>>>>>endobj
+4 0 obj<</Length 44>>stream
+q /G1 gs 1 0 0 rg 10 10 50 50 re f Q
+endstream
+endobj
+5 0 obj<</Type/ExtGState/BM/Multiply>>endobj
+trailer<</Root 1 0 R/Size 6>>";
+        let surface = PdfSurface::from_bytes(BLENDED.to_vec()).expect("the fixture parses");
+        assert!(surface.display(0).expect("an answer").is_none());
+        let held = surface.scene.lock().expect("the cache lock");
+        assert!(
+            held.front()
+                .is_some_and(|(page, list)| *page == 0 && list.is_none()),
+            "the no answer stays cached"
         );
     }
 

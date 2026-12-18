@@ -269,6 +269,9 @@ impl PdfScene {
     /// The placement of every glyph is baked into its outline, so a translucent
     /// paint lands once instead of once per glyph.
     fn fill_run(&mut self, glyph_run: &GlyphRun<'_, '_>, props: &DrawProps<'_>, rule: FillRule) {
+        let Some((paint, clip)) = self.paint_of(&props.paint) else {
+            return;
+        };
         let mut merged = BezPath::new();
         for glyph in glyph_run.glyphs() {
             let Glyph::Outline(outline) = &**glyph else {
@@ -280,9 +283,6 @@ impl PdfScene {
         if merged.elements().is_empty() {
             return;
         }
-        let Some((paint, clip)) = self.paint_of(&props.paint) else {
-            return;
-        };
         let opened = self.open_clip(clip.as_ref());
         self.out.push(Primitive::Path {
             path: merged,
@@ -304,6 +304,9 @@ impl PdfScene {
         props: &DrawProps<'_>,
         stroke: &StrokeProps,
     ) {
+        let Some((paint, clip)) = self.paint_of(&props.paint) else {
+            return;
+        };
         let mut outlines = Vec::new();
         for glyph in glyph_run.glyphs() {
             let Glyph::Outline(outline) = &**glyph else {
@@ -317,9 +320,6 @@ impl PdfScene {
         if outlines.is_empty() {
             return;
         }
-        let Some((paint, clip)) = self.paint_of(&props.paint) else {
-            return;
-        };
         let opened = self.open_clip(clip.as_ref());
         let style = outline_style(stroke);
         for placed in outlines {
@@ -564,22 +564,26 @@ fn pixels(
     if width == 0 || height == 0 {
         return None;
     }
-    let count = usize::try_from(width).ok()? * usize::try_from(height).ok()?;
-    let mut out = Vec::with_capacity(count * 4);
-    match data {
+    let alpha_at =
+        |index: usize| alpha.map_or(255, |alpha| alpha.data.get(index).copied().unwrap_or(255));
+    let out = match data {
         ImageData::Rgb(rgb) => {
-            for (index, pixel) in rgb.data.as_chunks::<3>().0.iter().enumerate() {
-                let a = alpha.map_or(255, |alpha| alpha.data.get(index).copied().unwrap_or(255));
-                out.extend_from_slice(&[pixel[0], pixel[1], pixel[2], a]);
+            let pixels = rgb.data.as_chunks::<3>().0;
+            let mut out = vec![0u8; pixels.len() * 4];
+            for (index, (pixel, dst)) in pixels.iter().zip(out.as_chunks_mut::<4>().0).enumerate() {
+                *dst = [pixel[0], pixel[1], pixel[2], alpha_at(index)];
             }
+            out
         }
         ImageData::Luma(luma) => {
-            for (index, gray) in luma.data.iter().enumerate() {
-                let a = alpha.map_or(255, |alpha| alpha.data.get(index).copied().unwrap_or(255));
-                out.extend_from_slice(&[*gray, *gray, *gray, a]);
+            let mut out = vec![0u8; luma.data.len() * 4];
+            for (index, (gray, dst)) in luma.data.iter().zip(out.as_chunks_mut::<4>().0).enumerate()
+            {
+                *dst = [*gray, *gray, *gray, alpha_at(index)];
             }
+            out
         }
-    }
+    };
     DecodedImage::new(ImgW::new(width), ImgH::new(height), out).ok()
 }
 
@@ -588,10 +592,10 @@ fn stencil_pixels(mask: &hayro::hayro_interpret::LumaData, color: Color) -> Opti
     if mask.width == 0 || mask.height == 0 {
         return None;
     }
-    let mut out = Vec::with_capacity(mask.data.len() * 4);
-    for value in &mask.data {
+    let mut out = vec![0u8; mask.data.len() * 4];
+    for (value, dst) in mask.data.iter().zip(out.as_chunks_mut::<4>().0) {
         let alpha = (u32::from(*value) * u32::from(color.a) / 255) as u8;
-        out.extend_from_slice(&[color.r, color.g, color.b, alpha]);
+        *dst = [color.r, color.g, color.b, alpha];
     }
     DecodedImage::new(ImgW::new(mask.width), ImgH::new(mask.height), out).ok()
 }
@@ -990,6 +994,11 @@ trailer<</Root 1 0 R/Size 6>>";
             (pixels.width().raw(), pixels.height().raw()),
             (2, 1),
             "the leaf carries the picture's own pixels"
+        );
+        assert_eq!(
+            pixels.as_rgba(),
+            [255, 0, 0, 255, 0, 255, 0, 255],
+            "the picture keeps its pixel colours"
         );
         // The page's y axis points up and the render space's points down, so the
         // box of 20..70 points from the bottom is 30..80 from the top.
