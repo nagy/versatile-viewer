@@ -96,18 +96,33 @@ fn head_magic(path: &Path) -> Result<[u8; 2], SignError> {
 /// The function errors when the file cannot be read, or when the content
 /// matches no decoder.
 pub fn detect(path: &Path) -> Result<Kind, SignError> {
+    Ok(detect_with_dimensions(path)?.0)
+}
+
+/// Sniff `path` once, keeping the dimensions a common raster header already
+/// carries so [`crate::surface::ImageSurface::bounds`] does not read it again.
+pub(crate) fn detect_with_dimensions(
+    path: &Path,
+) -> Result<(Kind, Option<(ImgW, ImgH)>), SignError> {
     let magic = head_magic(path)?;
-    if crate::svg::sniff(path) {
-        return Ok(Kind::Vector);
+    let common = is_common_magic(magic);
+    let jxl_magic = magic == JXL_MAGIC;
+    // A known raster magic can never open an SVG, so the SVG sniffer's second
+    // look at the file is skipped for it.
+    if !common && !jxl_magic && crate::svg::sniff(path) {
+        return Ok((Kind::Vector, None));
     }
-    if magic == JXL_MAGIC || (!is_common_magic(magic) && has_jxl_extension(path)) {
-        return Ok(Kind::Raster(Format::Jxl));
+    if jxl_magic || (!common && has_jxl_extension(path)) {
+        return Ok((Kind::Raster(Format::Jxl), None));
     }
-    image::ImageReader::open(path)?
+    let (width, height) = image::ImageReader::open(path)?
         .with_guessed_format()?
         .into_dimensions()
         .map_err(|_| SignError::Unknown)?;
-    Ok(Kind::Raster(Format::Common))
+    Ok((
+        Kind::Raster(Format::Common),
+        Some((ImgW::new(width), ImgH::new(height))),
+    ))
 }
 
 /// Sniff a byte slice once and name what its content calls for.

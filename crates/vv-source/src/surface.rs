@@ -18,7 +18,7 @@
 use std::{
     io,
     path::{Path, PathBuf},
-    sync::Arc,
+    sync::{Arc, OnceLock},
 };
 
 use derive_more::{Display, Error, From};
@@ -479,8 +479,8 @@ fn routed_open(path: &Path) -> Result<(Box<dyn Surface>, Route), SurfaceError> {
     }
     // The content decides first, so a rule never takes a file that this viewer
     // can read: only a path whose bytes name no known format falls to its rule.
-    let kind = match sign::detect(path) {
-        Ok(kind) => kind,
+    let (kind, dims) = match sign::detect_with_dimensions(path) {
+        Ok(found) => found,
         Err(_) if crate::convert::claims(path) => {
             return Ok(route(crate::convert::open(path)?, "converter"));
         }
@@ -488,9 +488,10 @@ fn routed_open(path: &Path) -> Result<(Box<dyn Surface>, Route), SurfaceError> {
     };
     Ok(match kind {
         sign::Kind::Vector => route(Box::new(VectorSurface::open(path)?), "svg"),
-        sign::Kind::Raster(format) => {
-            raster_route(Box::new(ImageSurface::new(path, format)), format)
-        }
+        sign::Kind::Raster(format) => raster_route(
+            Box::new(ImageSurface::with_dimensions(path, format, dims)),
+            format,
+        ),
     })
 }
 
@@ -671,11 +672,8 @@ impl Surface for MemorySurface {
             return Err(SurfaceError::Scale(scale));
         }
         if is_native(scale) {
-            return Ok(DecodedImage::from_exact(
-                self.image.width(),
-                self.image.height(),
-                self.image.as_rgba().to_vec(),
-            ));
+            // The pixels are shared, so a native render is a handle clone.
+            return Ok(self.image.clone());
         }
         let whole = self.size();
         resample(&self.image, whole.whole(), scale)
@@ -695,6 +693,9 @@ pub struct ImageSurface {
     /// The decoder that [`open_surface`] sniffed for this file, so a header
     /// read or a progressive open never sniffs the bytes again.
     format: sign::Format,
+    /// The natural dimensions when the detector already read them, so a
+    /// `bounds` call does not parse the header a second time.
+    dims: OnceLock<(ImgW, ImgH)>,
 }
 
 impl ImageSurface {
@@ -702,7 +703,26 @@ impl ImageSurface {
         ImageSurface {
             path: path.to_path_buf(),
             format,
+            dims: OnceLock::new(),
         }
+    }
+
+    fn with_dimensions(path: &Path, format: sign::Format, dims: Option<(ImgW, ImgH)>) -> Self {
+        let surface = Self::new(path, format);
+        if let Some(dims) = dims {
+            let _ = surface.dims.set(dims);
+        }
+        surface
+    }
+
+    /// The natural dimensions, measured once and then remembered.
+    fn natural_size(&self) -> Result<(ImgW, ImgH), SignError> {
+        if let Some(dims) = self.dims.get() {
+            return Ok(*dims);
+        }
+        let dims = sign::dimensions(&self.path, self.format)?;
+        let _ = self.dims.set(dims);
+        Ok(dims)
     }
 
     /// The decoded raster, capped to the uploadable
@@ -721,7 +741,7 @@ impl Surface for ImageSurface {
         if plane != 0 {
             return Err(SurfaceError::Plane(plane));
         }
-        let (width, height) = sign::dimensions(&self.path, self.format)?;
+        let (width, height) = self.natural_size()?;
         // A raster that no GPU upload takes decodes capped, so the plane it
         // renders is the capped one.
         let (w, h) = capped(width, height);
@@ -1137,6 +1157,12 @@ mod tests {
         // render halves the plane.
         let whole = surface.render(View::whole(0, 1.0)).unwrap();
         assert_eq!((whole.width().raw(), whole.height().raw()), (3, 2));
+        let again = surface.render(View::whole(0, 1.0)).unwrap();
+        assert_eq!(
+            whole.as_rgba().as_ptr(),
+            again.as_rgba().as_ptr(),
+            "a native render shares the decoded pixels"
+        );
         let half = surface.render(View::whole(0, 0.5)).unwrap();
         assert_eq!(half.width().raw(), 2);
     }

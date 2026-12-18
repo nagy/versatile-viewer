@@ -28,10 +28,13 @@
 //! code keeps the default image resolver, so an `<image href="file:///etc/passwd">`
 //! draws nothing.
 use std::{
+    borrow::Cow,
     io::Read,
     path::Path,
     sync::{Arc, OnceLock},
 };
+
+use svgtypes::{Length, LengthUnit};
 
 use crate::{
     DecodeError, DecodedImage, MAX_TEXTURE_SIDE, cap_texture_side,
@@ -282,6 +285,17 @@ fn guard(w: f32, h: f32) -> Size {
 /// the upload needs this pass.
 /// A fully transparent pixel becomes all zero.
 fn demultiply(data: &mut [u8]) {
+    // ceil(2^32 / a), so the multiply and shift match floor((c * 255 + a/2) / a)
+    // for every byte pair without a division per channel.
+    const RECIPROCAL: [u64; 256] = {
+        let mut table = [0u64; 256];
+        let mut a = 1u32;
+        while a < 256 {
+            table[a as usize] = (1u64 << 32).div_ceil(a as u64);
+            a += 1;
+        }
+        table
+    };
     for px in data.as_chunks_mut::<4>().0 {
         let a = u32::from(px[3]);
         if a == 0 {
@@ -290,8 +304,11 @@ fn demultiply(data: &mut [u8]) {
             px[2] = 0;
             continue;
         }
+        let reciprocal = RECIPROCAL[a as usize];
+        let half = a / 2;
         for c in &mut px[..3] {
-            *c = ((u32::from(*c) * 255 + a / 2) / a).min(255) as u8;
+            let numerator = u32::from(*c) * 255 + half;
+            *c = (((u64::from(numerator) * reciprocal) >> 32) as u32).min(255) as u8;
         }
     }
 }
@@ -371,31 +388,47 @@ fn resolvers() -> usvg::Resolvers<'static> {
 /// The function errors when the read, the decompression or the size cap
 /// fails.
 fn read(path: &Path) -> Result<Vec<u8>, DecodeError> {
-    decompress(&std::fs::read(path)?)
+    let raw = std::fs::read(path)?;
+    if !is_gzip(&raw) {
+        if raw.len() > MAX_INPUT {
+            return Err(DecodeError::Input);
+        }
+        return Ok(raw);
+    }
+    let mut out = Vec::new();
+    gunzip(&raw, &mut out)?;
+    Ok(out)
 }
 
-/// Apply the gzip rule and the size cap to bytes that came from anywhere:
-/// [`read`] hands it the bytes of a file and [`from_bytes`] those of a memory
-/// source, so one cap and one gunzip serve both.
+/// Decompress a gzip payload into `out`, keeping the input cap.
+fn gunzip(raw: &[u8], out: &mut Vec<u8>) -> Result<(), DecodeError> {
+    flate2::read::GzDecoder::new(raw)
+        .take(MAX_INPUT as u64 + 1)
+        .read_to_end(out)?;
+    if out.len() > MAX_INPUT {
+        return Err(DecodeError::Input);
+    }
+    Ok(())
+}
+
+/// Apply the gzip rule and the size cap to bytes that came from anywhere.
+///
+/// The function borrows an uncompressed input, so the parse reads one buffer
+/// instead of copying the document before handing it to `usvg`.
 ///
 /// # Errors
 ///
 /// The function errors when the answer is too large or the gunzip fails.
-fn decompress(raw: &[u8]) -> Result<Vec<u8>, DecodeError> {
+fn decompress(raw: &[u8]) -> Result<Cow<'_, [u8]>, DecodeError> {
     if !is_gzip(raw) {
         if raw.len() > MAX_INPUT {
             return Err(DecodeError::Input);
         }
-        return Ok(raw.to_vec());
+        return Ok(Cow::Borrowed(raw));
     }
     let mut out = Vec::new();
-    flate2::read::GzDecoder::new(raw)
-        .take(MAX_INPUT as u64 + 1)
-        .read_to_end(&mut out)?;
-    if out.len() > MAX_INPUT {
-        return Err(DecodeError::Input);
-    }
-    Ok(out)
+    gunzip(raw, &mut out)?;
+    Ok(Cow::Owned(out))
 }
 
 /// Whether the bytes start with the gzip magic.
@@ -456,9 +489,167 @@ pub(crate) fn from_bytes(raw: &[u8]) -> Result<Vector, DecodeError> {
 /// The function errors when the file cannot be read, or when usvg rejects it.
 pub(crate) fn measure(path: &Path) -> Result<(ImgW, ImgH), DecodeError> {
     let bytes = read(path)?;
+    if let Ok(text) = std::str::from_utf8(&bytes)
+        && let Some(size) = cheap_root_size(text)
+    {
+        return Ok(scale_to(size, base_side(size.w.max(size.h))));
+    }
     let tree = usvg::Tree::from_data(&bytes, &options(), &usvg::Resolvers::default())
         .map_err(|e| DecodeError::Svg(Box::new(e)))?;
     Ok(Vector::new(tree).base_size())
+}
+
+/// The declared size of a document that states its size in the root tag.
+///
+/// The parser reads only the root attributes, so a grid placeholder does not
+/// build a whole `usvg` tree before the decode worker builds it again. A root
+/// that leaves its size to the content, or that this scan cannot read, answers
+/// `None` and the caller falls back to the full parse.
+fn cheap_root_size(text: &str) -> Option<Size> {
+    let tag = root_tag(text)?;
+    let (width_attr, height_attr, viewbox_attr) = root_attributes(tag)?;
+    let width_attr = width_attr.and_then(|value| value.parse::<Length>().ok());
+    let height_attr = height_attr.and_then(|value| value.parse::<Length>().ok());
+    if [width_attr, height_attr]
+        .into_iter()
+        .flatten()
+        .any(|length| matches!(length.unit, LengthUnit::Em | LengthUnit::Ex))
+    {
+        // `usvg` resolves font-relative units with its font context, so let the
+        // full parse answer this one.
+        return None;
+    }
+    let view_box = viewbox_attr.and_then(|value| value.parse::<svgtypes::ViewBox>().ok());
+    let (w, h) = if let Some(view_box) = view_box {
+        let vb_w = view_box.w as f32;
+        let vb_h = view_box.h as f32;
+        let w = match width_attr {
+            Some(length) if length.unit == LengthUnit::Percent => {
+                vb_w * (length.number as f32 / 100.0)
+            }
+            Some(length) => convert_length(length),
+            None => vb_w,
+        };
+        let h = match height_attr {
+            Some(length) if length.unit == LengthUnit::Percent => {
+                vb_h * (length.number as f32 / 100.0)
+            }
+            Some(length) => convert_length(length),
+            None => vb_h,
+        };
+        match (width_attr.is_some(), height_attr.is_some()) {
+            (true, false) => (w, vb_h * w / vb_w),
+            (false, true) => (vb_w * h / vb_h, h),
+            _ => (w, h),
+        }
+    } else {
+        let width = width_attr?;
+        let height = height_attr?;
+        if width.unit == LengthUnit::Percent || height.unit == LengthUnit::Percent {
+            return None;
+        }
+        (convert_length(width), convert_length(height))
+    };
+    (w.is_finite() && h.is_finite() && w > 0.0 && h > 0.0).then_some(Size { w, h })
+}
+
+/// A root length in user units, with the SVG defaults `usvg` uses.
+fn convert_length(length: Length) -> f32 {
+    const DPI: f32 = 96.0;
+    const FONT_SIZE: f32 = 12.0;
+    let n = length.number as f32;
+    match length.unit {
+        LengthUnit::None | LengthUnit::Px | LengthUnit::Percent => n,
+        LengthUnit::Em => n * FONT_SIZE,
+        LengthUnit::Ex => n * FONT_SIZE / 2.0,
+        LengthUnit::In => n * DPI,
+        LengthUnit::Cm => n * DPI / 2.54,
+        LengthUnit::Mm => n * DPI / 25.4,
+        LengthUnit::Pt => n * DPI / 72.0,
+        LengthUnit::Pc => n * DPI / 6.0,
+    }
+}
+
+/// The root start tag of `text`, quotes respected.
+fn root_tag(text: &str) -> Option<&str> {
+    let rest = after_prolog(text)?;
+    let bytes = rest.as_bytes();
+    if bytes.len() < 5
+        || !rest.starts_with("<svg")
+        || !matches!(bytes[4], b'>' | b'/' | b' ' | b'\t' | b'\r' | b'\n')
+    {
+        return None;
+    }
+    let mut quote = 0u8;
+    for (i, &byte) in bytes.iter().enumerate().skip(4) {
+        if quote != 0 {
+            if byte == quote {
+                quote = 0;
+            }
+        } else if byte == b'\'' || byte == b'"' {
+            quote = byte;
+        } else if byte == b'>' {
+            return Some(&rest[..=i]);
+        }
+    }
+    None
+}
+
+/// The width, height and viewBox attributes of a root start tag.
+fn root_attributes(tag: &str) -> Option<(Option<&str>, Option<&str>, Option<&str>)> {
+    let bytes = tag.as_bytes();
+    let (mut width, mut height, mut view_box) = (None, None, None);
+    let mut i = 4;
+    loop {
+        while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+            i += 1;
+        }
+        if i >= bytes.len() || bytes[i] == b'>' || bytes[i] == b'/' {
+            break;
+        }
+        let name_start = i;
+        while i < bytes.len()
+            && !bytes[i].is_ascii_whitespace()
+            && !matches!(bytes[i], b'=' | b'>' | b'/')
+        {
+            i += 1;
+        }
+        let name = &tag[name_start..i];
+        if name.is_empty() {
+            return None;
+        }
+        while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+            i += 1;
+        }
+        if bytes.get(i) != Some(&b'=') {
+            return None;
+        }
+        i += 1;
+        while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+            i += 1;
+        }
+        let quote = *bytes.get(i)?;
+        if quote != b'\'' && quote != b'"' {
+            return None;
+        }
+        i += 1;
+        let value_start = i;
+        while i < bytes.len() && bytes[i] != quote {
+            i += 1;
+        }
+        if i >= bytes.len() {
+            return None;
+        }
+        let value = &tag[value_start..i];
+        i += 1;
+        match name {
+            "width" => width = Some(value),
+            "height" => height = Some(value),
+            "viewBox" => view_box = Some(value),
+            _ => {}
+        }
+    }
+    Some((width, height, view_box))
 }
 
 /// Whether the file holds SVG content, decided on the head bytes.
@@ -537,36 +728,38 @@ fn head(path: &Path) -> Option<Vec<u8>> {
 #[must_use]
 fn looks_like_svg(bytes: &[u8]) -> bool {
     let text = std::str::from_utf8(bytes).unwrap_or("");
-    let mut rest = text.trim_start_matches('\u{feff}');
-    loop {
-        rest = rest.trim_start();
-        if let Some(tail) = rest.strip_prefix("<!--") {
-            let Some(end) = tail.find("-->") else {
-                return false; // a head cut inside a comment proves nothing
-            };
-            rest = &tail[end + 3..];
-        } else if let Some(tail) = rest.strip_prefix("<?") {
-            let Some(end) = tail.find("?>") else {
-                return false;
-            };
-            rest = &tail[end + 2..];
-        } else if rest.len() >= 9 && rest[..9].eq_ignore_ascii_case("<!doctype") {
-            // The doctype of an SVG carries no internal subset, so the first
-            // `>` ends it.
-            let Some(end) = rest.find('>') else {
-                return false;
-            };
-            rest = &rest[end + 1..];
-        } else {
-            break;
-        }
-    }
+    let Some(rest) = after_prolog(text) else {
+        return false;
+    };
     rest.len() >= 5
         && rest[..4].eq_ignore_ascii_case("<svg")
         && matches!(
             rest.as_bytes()[4],
             b'>' | b'/' | b' ' | b'\t' | b'\r' | b'\n'
         )
+}
+
+/// The document after its BOM, comments, processing instructions and doctype.
+fn after_prolog(text: &str) -> Option<&str> {
+    let mut rest = text.trim_start_matches('\u{feff}');
+    loop {
+        rest = rest.trim_start();
+        if let Some(tail) = rest.strip_prefix("<!--") {
+            let end = tail.find("-->")?;
+            rest = &tail[end + 3..];
+        } else if let Some(tail) = rest.strip_prefix("<?") {
+            let end = tail.find("?>")?;
+            rest = &tail[end + 2..];
+        } else if rest.len() >= 9 && rest[..9].eq_ignore_ascii_case("<!doctype") {
+            // The doctype of an SVG carries no internal subset, so the first
+            // `>` ends it.
+            let end = rest.find('>')?;
+            rest = &rest[end + 1..];
+        } else {
+            break;
+        }
+    }
+    Some(rest)
 }
 
 #[cfg(test)]
@@ -874,6 +1067,55 @@ mod tests {
             (ImgW::new(1024), ImgH::new(682))
         );
         assert_eq!(&patch.as_rgba()[..4], &[0, 0, 255, 255]);
+    }
+
+    #[test]
+    fn demultiply_keeps_the_exact_ratio() {
+        for a in 1u8..=255 {
+            for c in 0u8..=255 {
+                let mut px = [c, c, c, a];
+                demultiply(&mut px);
+                let scaled =
+                    ((u32::from(c) * 255 + u32::from(a) / 2) / u32::from(a)).min(255) as u8;
+                assert_eq!(px, [scaled, scaled, scaled, a]);
+            }
+        }
+        let mut clear = [9, 8, 7, 0];
+        demultiply(&mut clear);
+        assert_eq!(clear, [0, 0, 0, 0]);
+    }
+
+    #[test]
+    fn measure_matches_the_full_parse_on_declared_sizes() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        for (name, document) in [
+            (
+                "viewbox.svg",
+                "<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 300 100\"/> ",
+            ),
+            (
+                "percent.svg",
+                "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"50%\" height=\"100%\" \
+                 viewBox=\"0 0 300 100\"/> ",
+            ),
+            (
+                "units.svg",
+                "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"10cm\" height=\"5cm\"/> ",
+            ),
+            (
+                "em.svg",
+                "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"10em\" height=\"100\" \
+                 font-size=\"20\"/> ",
+            ),
+        ] {
+            let path = dir.path().join(name);
+            std::fs::write(&path, document).expect("write");
+            assert_eq!(
+                measure(&path).expect("measure"),
+                parse(&path).expect("parse").base_size(),
+                "{name}"
+            );
+        }
     }
 
     #[test]

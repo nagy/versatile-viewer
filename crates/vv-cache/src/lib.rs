@@ -39,6 +39,7 @@
 
 use std::{
     fs,
+    io::{self, Read as _},
     path::{Path, PathBuf},
     sync::atomic::{AtomicBool, AtomicU64, Ordering},
     time::{Duration, SystemTime, UNIX_EPOCH},
@@ -332,16 +333,47 @@ impl Cache {
 
     /// The body of [`Self::load`].
     fn read_thumb(&self, path: &Path, long_side: LongSide) -> Result<CachedThumb, CacheError> {
+        use std::os::unix::ffi::OsStrExt as _;
         let canonical = Self::canonical_source(path)?;
         let file = self.entry_file(&canonical, long_side)?;
-        let bytes = fs::read(&file).map_err(|e| {
-            if e.kind() == std::io::ErrorKind::NotFound {
-                CacheError::NotFound(e)
+        let mut file = fs::File::open(&file).map_err(|err| {
+            if err.kind() == io::ErrorKind::NotFound {
+                CacheError::NotFound(err)
             } else {
-                CacheError::Io(e)
+                CacheError::Io(err)
             }
         })?;
-        decode_entry(&bytes, &Stamp::of(&canonical)?, &canonical)
+        let mut header_bytes = [0u8; HEADER];
+        file.read_exact(&mut header_bytes).map_err(read_error)?;
+        let head = parse_head(&header_bytes)?;
+        let mut stored_path = vec![0u8; head.path_len];
+        file.read_exact(&mut stored_path).map_err(read_error)?;
+        if head.stamp != Stamp::of(&canonical)? || stored_path != canonical.as_os_str().as_bytes() {
+            return Err(CacheError::Stale);
+        }
+        let payload_len = payload_len(head.thumb, head.codec)?;
+        let expected_len = HEADER
+            .checked_add(head.path_len)
+            .and_then(|len| len.checked_add(payload_len))
+            .ok_or(CacheError::Corrupt)?;
+        if file.metadata().map_err(CacheError::Io)?.len()
+            != u64::try_from(expected_len).map_err(|_| CacheError::Corrupt)?
+        {
+            return Err(CacheError::Corrupt);
+        }
+        let payload = read_payload(&mut file, payload_len)?;
+        let thumb = match head.codec {
+            Codec::Rgba => DecodedImage::new(head.thumb.0, head.thumb.1, payload)
+                .map_err(|_| CacheError::Corrupt)?,
+            Codec::Rgb => decode_rgb(&payload, head.thumb)?,
+        };
+        if (thumb.width(), thumb.height()) != head.thumb {
+            return Err(CacheError::Corrupt);
+        }
+        Ok(CachedThumb {
+            thumb,
+            image: head.image,
+        })
     }
 
     /// Read the placeholder of `path` at `long_side`, plus the source
@@ -371,7 +403,7 @@ impl Cache {
         path: &Path,
         long_side: LongSide,
     ) -> Result<(Placeholder, (ImgW, ImgH)), CacheError> {
-        use std::{io::Read as _, os::unix::ffi::OsStrExt as _};
+        use std::os::unix::ffi::OsStrExt as _;
         let canonical = Self::canonical_source(path)?;
         let file = self.entry_file(&canonical, long_side)?;
         let mut file = fs::File::open(&file).map_err(|e| {
@@ -669,18 +701,6 @@ fn encode_entry(
     if thumb.width().raw() == 0 || thumb.height().raw() == 0 {
         return Err(CacheError::Corrupt);
     }
-    let payload = match codec {
-        Codec::Rgba => thumb.as_rgba().to_vec(),
-        // The alpha plane of an RGB entry is 255 everywhere, so this writes
-        // the three colour bytes and drops the fourth.
-        Codec::Rgb => thumb
-            .as_rgba()
-            .as_chunks::<4>()
-            .0
-            .iter()
-            .flat_map(|px| [px[0], px[1], px[2]])
-            .collect(),
-    };
     // The placeholder is a hint, so a thumbnail too large for it writes a zero
     // length and the entry still loads.
     let hash = Placeholder::encode(thumb);
@@ -692,10 +712,26 @@ fn encode_entry(
         image,
         hash.as_ref(),
     )?;
-    let mut out = Vec::with_capacity(HEADER + src.len() + payload.len());
+    let payload_len = match codec {
+        Codec::Rgba => thumb.as_rgba().len(),
+        Codec::Rgb => thumb.as_rgba().len() / 4 * 3,
+    };
+    let mut out = Vec::with_capacity(HEADER + src.len() + payload_len);
     out.extend_from_slice(bytemuck::bytes_of(&header));
     out.extend_from_slice(src);
-    out.extend_from_slice(&payload);
+    match codec {
+        Codec::Rgba => out.extend_from_slice(thumb.as_rgba()),
+        // The alpha plane of an RGB entry is 255 everywhere, so this writes
+        // the three colour bytes and drops the fourth.
+        Codec::Rgb => out.extend(
+            thumb
+                .as_rgba()
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .flat_map(|px| [px[0], px[1], px[2]]),
+        ),
+    }
     Ok(out)
 }
 
@@ -849,54 +885,45 @@ fn parse_head(bytes: &[u8]) -> Result<Head, CacheError> {
     bytemuck::pod_read_unaligned::<Header>(head).head()
 }
 
-/// Parse cache file bytes, with the source stamp and path checked.
-fn decode_entry(bytes: &[u8], stamp: &Stamp, path: &Path) -> Result<CachedThumb, CacheError> {
-    use std::os::unix::ffi::OsStrExt;
-    let head = parse_head(bytes)?;
-    let (stored_path, payload) = bytes
-        .get(HEADER..HEADER + head.path_len)
-        .zip(bytes.get(HEADER + head.path_len..))
-        .ok_or(CacheError::Corrupt)?;
-    if head.stamp != *stamp || stored_path != path.as_os_str().as_bytes() {
-        return Err(CacheError::Stale);
+/// A read error, with a short file still a corrupt entry.
+fn read_error(err: io::Error) -> CacheError {
+    if err.kind() == io::ErrorKind::UnexpectedEof {
+        CacheError::Corrupt
+    } else {
+        CacheError::Io(err)
     }
-    let thumb = match head.codec {
-        Codec::Rgba => decode_raw(payload, head.thumb, 4)?,
-        Codec::Rgb => decode_raw(payload, head.thumb, 3)?,
-    };
-    if (thumb.width(), thumb.height()) != head.thumb {
-        return Err(CacheError::Corrupt);
-    }
-    Ok(CachedThumb {
-        thumb,
-        image: head.image,
-    })
 }
 
-/// The pixels of a raw entry of `width` bytes per pixel, which needs no decoder:
-/// the buffer is the pixels.
-fn decode_raw(
-    payload: &[u8],
-    (w, h): (ImgW, ImgH),
-    width: usize,
-) -> Result<DecodedImage, CacheError> {
-    let dims = (w.raw() as usize, h.raw() as usize);
-    // The dimensions come from the header, so a damaged entry can name any
-    // size: the product is checked, never allowed to wrap into a short read.
-    let expect = dims
+/// The payload bytes a header names, checked before allocating or reading.
+fn payload_len((w, h): (ImgW, ImgH), codec: Codec) -> Result<usize, CacheError> {
+    let bytes_per_pixel = match codec {
+        Codec::Rgb => 3,
+        Codec::Rgba => 4,
+    };
+    (w.raw() as usize)
+        .checked_mul(h.raw() as usize)
+        .and_then(|px| px.checked_mul(bytes_per_pixel))
+        .ok_or(CacheError::Corrupt)
+}
+
+/// Read exactly the payload, whose length the header already matched to the
+/// file.
+fn read_payload(file: &mut fs::File, len: usize) -> Result<Vec<u8>, CacheError> {
+    let mut payload = vec![0u8; len];
+    file.read_exact(&mut payload).map_err(read_error)?;
+    Ok(payload)
+}
+
+/// The pixels of a raw RGB entry, with the alpha plane filled to opaque.
+fn decode_rgb(payload: &[u8], (w, h): (ImgW, ImgH)) -> Result<DecodedImage, CacheError> {
+    let mut rgba = vec![0u8; payload.len() / 3 * 4];
+    for (px, dst) in payload
+        .as_chunks::<3>()
         .0
-        .checked_mul(dims.1)
-        .and_then(|px| px.checked_mul(width))
-        .ok_or(CacheError::Corrupt)?;
-    if payload.len() != expect {
-        return Err(CacheError::Corrupt);
-    }
-    if width == 4 {
-        return DecodedImage::new(w, h, payload.to_vec()).map_err(|_| CacheError::Corrupt);
-    }
-    let mut rgba = Vec::with_capacity(dims.0 * dims.1 * 4);
-    for px in payload.as_chunks::<3>().0 {
-        rgba.extend_from_slice(&[px[0], px[1], px[2], 255]);
+        .iter()
+        .zip(rgba.as_chunks_mut::<4>().0)
+    {
+        *dst = [px[0], px[1], px[2], 255];
     }
     DecodedImage::new(w, h, rgba).map_err(|_| CacheError::Corrupt)
 }
@@ -1016,6 +1043,29 @@ mod tests {
             rgba > rgb,
             "a transparent thumb keeps four bytes a pixel: {rgba} against {rgb}"
         );
+    }
+
+    #[test]
+    fn a_corrupt_size_does_not_allocate_the_payload() {
+        let (dir, cache) = temp_cache();
+        let long = LongSide::new(512);
+        let src = dir.path().join("img.png");
+        fs::write(&src, b"bytes").expect("write");
+        let mut bytes = encode_entry(
+            &Stamp::of(&src).expect("stamp"),
+            &src,
+            Codec::Rgba,
+            &varied_thumb(8, 4),
+            (ImgW::new(8), ImgH::new(4)),
+        )
+        .expect("encode");
+        // The header fields stay in the same entry, so only the dimensions lie.
+        bytes[8..12].copy_from_slice(&1_000_000u32.to_le_bytes());
+        bytes[12..16].copy_from_slice(&1_000_000u32.to_le_bytes());
+        let file = cache.file(&src, long).expect("cache on");
+        fs::create_dir_all(file.parent().expect("parent")).expect("mkdir");
+        fs::write(&file, &bytes).expect("write");
+        assert!(matches!(cache.load(&src, long), Err(CacheError::Corrupt)));
     }
 
     #[test]

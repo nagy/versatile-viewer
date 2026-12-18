@@ -73,6 +73,10 @@ usvg = { version = "0.51.0", default-features = false, features = [
   "svgz",
   "text",
 ] }
+# The root length and viewBox syntax of `svg::measure`, so a grid placeholder
+# reads an SVG size without building the full usvg tree. The version usvg
+# already parses with, so both read a root the same way.
+svgtypes = "0.16.2"
 # The rule table of the converters (`src/convert.rs`): TOML, pure Rust
 # (MIT OR Apache-2.0).
 # `parse` and `serde` alone, so the writer half of the crate stays out.

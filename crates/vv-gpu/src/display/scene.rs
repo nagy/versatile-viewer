@@ -46,9 +46,9 @@
 //! would otherwise refuse every zoom that followed.
 //!
 //! A [`Primitive::Image`] carries pixels and not a texture, so the pass uploads
-//! each leaf once, keyed by the leaf's address. The list lives in an
-//! `Arc<[Primitive]>` that the view holds for as long as the plane does, so an
-//! address stays stable, and a different list clears the table.
+//! each leaf once, keyed by the leaf's address. Each table entry keeps the
+//! shared pixel buffer alive, so an address it was keyed on cannot name another
+//! picture while the entry lives, and the table outlives the list that named it.
 
 use std::{collections::HashMap, sync::Arc};
 
@@ -79,6 +79,9 @@ use crate::{
 /// stays small; a session that walks a directory of PDFs would otherwise pin
 /// the fonts of every document it ever showed.
 const FACES: usize = 8;
+
+/// How many image leaves the pass keeps, each holding its shared pixels.
+const IMAGES: usize = 8;
 
 /// The anti-aliasing a scene renders with.
 ///
@@ -530,18 +533,6 @@ impl Encoder {
         scale: f64,
         list_box: Option<region::Crop>,
     ) {
-        if self
-            .encoded
-            .as_ref()
-            .is_some_and(|base| !Arc::ptr_eq(&base.list, list))
-        {
-            // Another list is another set of leaves, so the pictures of the last
-            // one cannot be trusted and the addresses they were keyed on may now
-            // mean something else. The faces stay: a run carries its bytes, so a
-            // face of this tree outlives the list that drew it, and vello caches
-            // the outlines of a face by its bytes.
-            self.images.clear();
-        }
         self.base.reset();
         let (kept, _) = self.survey(list, band);
         let encoded = self.encode(list, plane, &kept, band, scale);
@@ -695,16 +686,27 @@ impl Encoder {
                     );
                 }
                 Primitive::Image { pixels, transform } => {
-                    let key = pixels.as_rgba().as_ptr() as usize;
-                    let brush = self
-                        .images
-                        .entry(key)
-                        .or_insert_with(|| image_brush(pixels));
+                    let brush = self.image_brush_at(pixels);
                     self.base.draw_image(brush.as_ref(), *transform);
                 }
             }
         }
         Encoded { work, clipped }
+    }
+
+    /// The brush of one image leaf, cached by its shared pixel address.
+    ///
+    /// The table clears when another image arrives full, so it never pins the
+    /// pictures of every document the session has shown.
+    fn image_brush_at(&mut self, pixels: &DecodedImage) -> ImageBrush {
+        let key = pixels.as_rgba().as_ptr() as usize;
+        if self.images.len() >= IMAGES && !self.images.contains_key(&key) {
+            self.images.clear();
+        }
+        self.images
+            .entry(key)
+            .or_insert_with(|| image_brush(pixels))
+            .clone()
     }
 
     /// Encode one path as the band's own part of it, and answer what the frame
@@ -2520,8 +2522,9 @@ fn place_paint(drawn_size: (u32, u32), delta: Affine) -> (Rect, Quad) {
 /// over.
 fn image_brush(pixels: &DecodedImage) -> ImageBrush {
     let (width, height) = (pixels.width().raw(), pixels.height().raw());
+    let shared: Arc<dyn AsRef<[u8]> + Send + Sync> = pixels.shared_rgba();
     let data = ImageData {
-        data: Blob::from(pixels.as_rgba().to_vec()),
+        data: Blob::new(shared),
         format: ImageFormat::Rgba8,
         alpha_type: ImageAlphaType::Alpha,
         width,
@@ -2534,6 +2537,42 @@ fn image_brush(pixels: &DecodedImage) -> ImageBrush {
 mod tests {
     use super::*;
     use crate::scene::{PlacedGlyph, Stroke};
+
+    #[test]
+    fn an_image_brush_shares_the_decoded_pixels() {
+        let pixels = DecodedImage::from_exact(dim::ImgW::new(2), dim::ImgH::new(1), vec![1; 8]);
+        let brush = image_brush(&pixels);
+        assert_eq!(
+            brush.image.data.data().as_ptr(),
+            pixels.as_rgba().as_ptr(),
+            "the brush does not copy the pixel buffer"
+        );
+    }
+
+    #[test]
+    fn an_image_cache_clears_when_full() {
+        let first = DecodedImage::from_exact(dim::ImgW::new(1), dim::ImgH::new(1), vec![0; 4]);
+        let first_key = first.as_rgba().as_ptr() as usize;
+        let mut encoder = Encoder::blank();
+        let _ = encoder.image_brush_at(&first);
+        let others: Vec<_> = (1..=IMAGES)
+            .map(|value| {
+                DecodedImage::from_exact(dim::ImgW::new(1), dim::ImgH::new(1), vec![value as u8; 4])
+            })
+            .collect();
+        for pixels in &others {
+            let _ = encoder.image_brush_at(pixels);
+        }
+        let last_key = others.last().expect("one image").as_rgba().as_ptr() as usize;
+        assert!(
+            encoder.images.contains_key(&last_key),
+            "the last image enters after the clear"
+        );
+        assert!(
+            !encoder.images.contains_key(&first_key),
+            "the old image is released when the table clears"
+        );
+    }
 
     /// A solid paint, for the primitives the band tests build.
     fn solid() -> Paint {

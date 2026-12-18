@@ -9,6 +9,8 @@
 //! its image leaf. No decoder lives here: `vv-pixels` holds the resamplers and
 //! the decoders that fill this container, and re-exports both names.
 
+use std::sync::Arc;
+
 use derive_more::{Display, Error};
 
 use crate::dim::{ImgH, ImgW};
@@ -45,8 +47,9 @@ pub struct BufferError;
 pub struct DecodedImage {
     width: ImgW,
     height: ImgH,
-    /// RGBA8, row-major, 4 bytes per pixel.
-    data: Vec<u8>,
+    /// RGBA8, row-major, 4 bytes per pixel, shared so cloning an image leaf
+    /// does not copy its pixels.
+    data: Arc<Vec<u8>>,
 }
 
 impl DecodedImage {
@@ -63,7 +66,7 @@ impl DecodedImage {
         Ok(Self {
             width,
             height,
-            data,
+            data: Arc::new(data),
         })
     }
 
@@ -77,7 +80,7 @@ impl DecodedImage {
         Self {
             width,
             height,
-            data,
+            data: Arc::new(data),
         }
     }
 
@@ -94,17 +97,24 @@ impl DecodedImage {
     /// The RGBA8 pixels, row-major, 4 bytes per pixel.
     #[must_use]
     pub fn as_rgba(&self) -> &[u8] {
-        &self.data
+        self.data.as_slice()
+    }
+
+    /// The pixel buffer shared, for a consumer that keeps it without copying.
+    #[must_use]
+    pub fn shared_rgba(&self) -> Arc<Vec<u8>> {
+        Arc::clone(&self.data)
     }
 
     #[must_use]
     pub fn into_rgba(self) -> Vec<u8> {
-        self.data
+        Arc::try_unwrap(self.data).unwrap_or_else(|data| (*data).clone())
     }
 
     #[must_use]
     pub fn into_parts(self) -> (ImgW, ImgH, Vec<u8>) {
-        (self.width, self.height, self.data)
+        let data = Arc::try_unwrap(self.data).unwrap_or_else(|data| (*data).clone());
+        (self.width, self.height, data)
     }
 }
 
@@ -125,6 +135,13 @@ mod tests {
         assert_eq!(img.width(), ImgW::new(3));
         assert_eq!(img.height(), ImgH::new(2));
         assert_eq!(img.as_rgba().len(), 24);
+    }
+
+    #[test]
+    fn a_clone_shares_its_pixels() {
+        let img = DecodedImage::new(ImgW::new(3), ImgH::new(2), vec![7; 24]).expect("3x2 RGBA8");
+        let copy = img.clone();
+        assert_eq!(img.as_rgba().as_ptr(), copy.as_rgba().as_ptr());
     }
 
     #[test]

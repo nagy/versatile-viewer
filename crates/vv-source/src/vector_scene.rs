@@ -227,7 +227,7 @@ fn image_of(
         tracing::warn!(bytes = bytes.len(), "svg image");
         return Ok(());
     };
-    let rgba = decoded.to_rgba8();
+    let rgba = decoded.into_rgba8();
     let (px_w, px_h) = rgba.dimensions();
     if px_w == 0 || px_h == 0 {
         return Ok(());
