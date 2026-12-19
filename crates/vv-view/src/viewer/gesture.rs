@@ -242,7 +242,7 @@ pub(super) fn run_map(
                 .get_or_insert(gesture.capture.grab_pos);
             let span = win.x.max(win.y) * ZOOM_DRAG_SPAN;
             let factor = (-delta.y * ZOOM_DRAG_SPEED / span).exp();
-            map.zoom_by(f64::from(factor.log2()), anchor);
+            map.zoom_now(f64::from(factor.log2()), anchor);
         }
     }
 

@@ -78,7 +78,8 @@ pub struct Home {
 /// One completed tile decode.
 struct TileMsg {
     key: TileKey,
-    tile: Result<Tile, String>,
+    /// `None` when the archive holds no tile at that coordinate.
+    tile: Result<Option<Tile>, String>,
 }
 
 #[derive(Default)]
@@ -87,6 +88,7 @@ struct Cache {
     order: VecDeque<TileKey>,
     pending: HashSet<TileKey>,
     failed: HashSet<TileKey>,
+    missing: HashSet<TileKey>,
     styled_zoom: Option<u64>,
     styled: HashMap<TileKey, Arc<Styled>>,
 }
@@ -227,29 +229,44 @@ impl Map {
         (world0_to_lat(point.1), world0_to_lon(point.0))
     }
 
-    /// Ask for the tiles the frame needs.
+    /// Ask for the tiles the frame needs, and their ancestors down to the
+    /// archive's shallowest level.
     ///
-    /// A tile already cached, pending or failed is not asked for again.
+    /// The ancestors are what a frame draws while a new zoom level's tiles
+    /// decode, so a zoom or a pan never leaves a tile-shaped hole. A tile already
+    /// cached, pending or failed is not asked for again.
     pub fn request(&self, keys: &[TileKey]) {
+        let min_zoom = self.inner.min_zoom;
         let mut ready = Vec::new();
         if let Ok(mut cache) = self.inner.cache.lock() {
             for key in keys {
-                if cache.tiles.contains_key(key)
-                    || cache.pending.contains(key)
-                    || cache.failed.contains(key)
-                {
-                    continue;
+                let mut current = *key;
+                loop {
+                    if !cache.tiles.contains_key(&current)
+                        && !cache.pending.contains(&current)
+                        && !cache.failed.contains(&current)
+                        && !cache.missing.contains(&current)
+                    {
+                        cache.pending.insert(current);
+                        ready.push(current);
+                    }
+                    if current.z <= min_zoom {
+                        break;
+                    }
+                    current = TileKey {
+                        z: current.z - 1,
+                        x: current.x / 2,
+                        y: current.y / 2,
+                    };
                 }
-                cache.pending.insert(*key);
-                ready.push(*key);
             }
         }
         for key in ready {
             let inner = Arc::clone(&self.inner);
             rayon::spawn(move || {
                 let tile = match inner.archive.tile(key.z, key.x, key.y) {
-                    Ok(Some(bytes)) => mvt::decode(&bytes).map_err(|err| err.to_string()),
-                    Ok(None) => Ok(Tile::default()),
+                    Ok(Some(bytes)) => mvt::decode(&bytes).map(Some).map_err(|err| err.to_string()),
+                    Ok(None) => Ok(None),
                     Err(err) => Err(err.to_string()),
                 };
                 let _ = inner.tx.send(TileMsg { key, tile });
@@ -276,7 +293,7 @@ impl Map {
         for TileMsg { key, tile } in messages {
             cache.pending.remove(&key);
             match tile {
-                Ok(tile) => {
+                Ok(Some(tile)) => {
                     let tile = Arc::new(tile);
                     cache.tiles.insert(key, tile);
                     cache.order.push_back(key);
@@ -290,6 +307,9 @@ impl Map {
                     }
                     changed = true;
                 }
+                Ok(None) => {
+                    cache.missing.insert(key);
+                }
                 Err(err) => {
                     tracing::warn!(tile = ?key, err = %err, "map tile");
                     cache.failed.insert(key);
@@ -301,11 +321,13 @@ impl Map {
 
     /// Combine the styled primitives of `keys` into one list local to `origin`.
     ///
-    /// Style layers run in style order across every ready tile, and each tile's
-    /// ink is clipped to its own extent so buffer strips of neighbouring tiles
-    /// never overlap or double their alpha. A tile that is not ready contributes
-    /// nothing, so a partial map paints what has landed and fills the background
-    /// in.
+    /// Style layers run in style order across every ready tile, and each requested
+    /// tile's ink is clipped to its own extent so buffer strips of neighbouring
+    /// tiles never overlap or double their alpha. A tile that is not ready yet
+    /// paints its nearest cached ancestor at the current zoom, so a zoom level
+    /// change keeps the old level on screen until the new tiles land. Several
+    /// requested tiles that share one ancestor emit that ancestor once, clipped
+    /// to the union of their extents.
     ///
     /// Paths are rebased into coordinates local to `origin` instead of carrying
     /// a world-zero translation in their transform: `vello` casts path points to
@@ -313,15 +335,39 @@ impl Map {
     /// several screen pixels at a deep zoom.
     #[must_use]
     pub fn scene(&self, keys: &[TileKey], zoom: f64, origin: (f64, f64)) -> Arc<[Primitive]> {
-        let mut tiles = Vec::new();
+        let mut groups: Vec<(TileKey, BezPath)> = Vec::new();
+        let mut by_source: HashMap<TileKey, usize> = HashMap::new();
         for key in keys {
-            if let Some(styled) = self.styled_layers(*key, zoom) {
-                tiles.push((*key, styled));
+            let Some(source) = self.resolve(*key) else {
+                continue;
+            };
+            let slot = if let Some(&slot) = by_source.get(&source) {
+                slot
+            } else {
+                let slot = groups.len();
+                groups.push((source, BezPath::new()));
+                by_source.insert(source, slot);
+                slot
+            };
+            let span = 256.0 / 2_f64.powi(i32::from(key.z));
+            let x0 = f64::from(key.x) * span - origin.0;
+            let y0 = f64::from(key.y) * span - origin.1;
+            let clip = &mut groups[slot].1;
+            clip.move_to((x0, y0));
+            clip.line_to((x0 + span, y0));
+            clip.line_to((x0 + span, y0 + span));
+            clip.line_to((x0, y0 + span));
+            clip.close_path();
+        }
+        let mut tiles = Vec::new();
+        for (source, clip) in groups {
+            if let Some(styled) = self.styled_layers(source, zoom) {
+                tiles.push((clip, styled));
             }
         }
         let mut out = Vec::new();
         for layer_index in 0..self.inner.style.layer_count() {
-            for (key, styled) in &tiles {
+            for (clip, styled) in &tiles {
                 let Some((_, primitives)) = styled
                     .layers
                     .iter()
@@ -329,17 +375,8 @@ impl Map {
                 else {
                     continue;
                 };
-                let span = 256.0 / 2_f64.powi(i32::from(key.z));
-                let x0 = f64::from(key.x) * span - origin.0;
-                let y0 = f64::from(key.y) * span - origin.1;
-                let mut clip = BezPath::new();
-                clip.move_to((x0, y0));
-                clip.line_to((x0 + span, y0));
-                clip.line_to((x0 + span, y0 + span));
-                clip.line_to((x0, y0 + span));
-                clip.close_path();
                 out.push(Primitive::PushClip {
-                    path: clip,
+                    path: clip.clone(),
                     transform: Affine::IDENTITY,
                     fill_rule: FillRule::NonZero,
                 });
@@ -350,6 +387,28 @@ impl Map {
             }
         }
         Arc::from(out)
+    }
+
+    /// The tile whose geometry stands in for `key`: the tile itself when cached,
+    /// otherwise its nearest cached ancestor down to the archive's floor.
+    fn resolve(&self, key: TileKey) -> Option<TileKey> {
+        let cache = self.inner.cache.lock().ok()?;
+        if cache.tiles.contains_key(&key) {
+            return Some(key);
+        }
+        let mut z = key.z;
+        let mut x = key.x;
+        let mut y = key.y;
+        while z > self.inner.min_zoom {
+            z -= 1;
+            x /= 2;
+            y /= 2;
+            let ancestor = TileKey { z, x, y };
+            if cache.tiles.contains_key(&ancestor) {
+                return Some(ancestor);
+            }
+        }
+        None
     }
 
     fn styled_layers(&self, key: TileKey, zoom: f64) -> Option<Arc<Styled>> {
@@ -509,8 +568,62 @@ pub fn world0_to_lat(y: f64) -> f64 {
 #[cfg(test)]
 #[allow(clippy::float_cmp)]
 mod tests {
+    use std::{fs, io::Write as _};
+
     use super::*;
-    use crate::scene::{Paint, Spread, Stop};
+    use crate::{
+        mvt::{Feature, Geometry, Layer as MvtLayer},
+        scene::{Paint, Spread, Stop},
+    };
+
+    fn test_map() -> (tempfile::TempDir, Map) {
+        fn varint(out: &mut Vec<u8>, mut value: u64) {
+            while value >= 0x80 {
+                out.push((value as u8 & 0x7f) | 0x80);
+                value >>= 7;
+            }
+            out.push(value as u8);
+        }
+
+        let dir = tempfile::tempdir().expect("temp dir");
+        let mut root = Vec::new();
+        varint(&mut root, 1);
+        varint(&mut root, 0);
+        varint(&mut root, 1);
+        varint(&mut root, 0);
+        varint(&mut root, 1);
+        let mut header = [0_u8; 127];
+        header[..7].copy_from_slice(b"PMTiles");
+        header[7] = 3;
+        header[8..16].copy_from_slice(&127_u64.to_le_bytes());
+        header[16..24].copy_from_slice(&(root.len() as u64).to_le_bytes());
+        header[56..64].copy_from_slice(&((127 + root.len()) as u64).to_le_bytes());
+        header[64..72].copy_from_slice(&0_u64.to_le_bytes());
+        header[96] = 1;
+        header[97] = 1;
+        header[98] = 1;
+        header[99] = 1;
+        header[100] = 0;
+        header[101] = 2;
+        header[102..106].copy_from_slice(&(-1_800_000_000_i32).to_le_bytes());
+        header[106..110].copy_from_slice(&(-850_000_000_i32).to_le_bytes());
+        header[110..114].copy_from_slice(&1_800_000_000_i32.to_le_bytes());
+        header[114..118].copy_from_slice(&850_000_000_i32.to_le_bytes());
+        header[118] = 1;
+        let mut archive = header.to_vec();
+        archive.extend_from_slice(&root);
+        let path = dir.path().join("test.pmtiles");
+        let mut file = fs::File::create(&path).expect("create archive");
+        file.write_all(&archive).expect("write archive");
+        let style = dir.path().join("test.style.json");
+        fs::write(
+            &style,
+            r##"{"layers":[{"id":"land","type":"fill","source-layer":"land","paint":{"fill-color":"#00ff00"}}]}"##,
+        )
+        .expect("write style");
+        let map = Map::open(&path, Some(&style)).expect("map opens");
+        (dir, map)
+    }
 
     fn gradient(from: (f64, f64), to: (f64, f64)) -> Paint {
         let stops: Arc<[Stop]> = Arc::from([
@@ -567,6 +680,88 @@ mod tests {
         assert_eq!(lon_to_world0(-180.0), 0.0);
         assert_eq!(lon_to_world0(180.0), WORLD);
         assert_eq!(lat_to_world0(0.0), WORLD / 2.0);
+    }
+
+    #[test]
+    fn request_asks_for_the_ancestor_chain() {
+        let (_dir, map) = test_map();
+        map.request(&[TileKey { z: 2, x: 1, y: 1 }]);
+        let cache = map.inner.cache.lock().expect("cache");
+        for key in [
+            TileKey { z: 2, x: 1, y: 1 },
+            TileKey { z: 1, x: 0, y: 0 },
+            TileKey { z: 0, x: 0, y: 0 },
+        ] {
+            assert!(cache.pending.contains(&key), "pending {key:?}");
+        }
+    }
+
+    #[test]
+    fn a_missing_tile_draws_its_cached_ancestor() {
+        let (_dir, map) = test_map();
+        let ancestor = TileKey { z: 0, x: 0, y: 0 };
+        let tile = Tile {
+            layers: vec![MvtLayer {
+                name: "land".to_owned(),
+                extent: 4096,
+                keys: Vec::new(),
+                values: Vec::new(),
+                features: vec![Feature {
+                    tags: Vec::new(),
+                    geometry: Geometry::Polygons(vec![vec![
+                        [0.0, 0.0],
+                        [4096.0, 0.0],
+                        [0.0, 4096.0],
+                    ]]),
+                }],
+            }],
+        };
+        map.inner
+            .cache
+            .lock()
+            .expect("cache")
+            .tiles
+            .insert(ancestor, Arc::new(tile));
+        let children = [TileKey { z: 2, x: 0, y: 0 }, TileKey { z: 2, x: 1, y: 0 }];
+        assert_eq!(map.resolve(children[0]), Some(ancestor));
+        let list = map.scene(&children, 2.0, (0.0, 0.0));
+        assert!(!list.is_empty(), "the ancestor paints the child's hole");
+        let clips = list
+            .iter()
+            .filter(|primitive| matches!(primitive, Primitive::PushClip { .. }))
+            .count();
+        assert_eq!(clips, 1, "two children share one ancestor clip");
+    }
+
+    #[test]
+    fn an_absent_tile_is_not_requested_again() {
+        let (_dir, map) = test_map();
+        let key = TileKey { z: 1, x: 1, y: 1 };
+        map.inner
+            .tx
+            .send(TileMsg {
+                key,
+                tile: Ok(None),
+            })
+            .expect("send tile message");
+        assert!(!map.poll(), "an absent tile changes nothing");
+        assert!(
+            map.inner
+                .cache
+                .lock()
+                .expect("cache")
+                .missing
+                .contains(&key)
+        );
+        map.request(&[key]);
+        assert!(
+            !map.inner
+                .cache
+                .lock()
+                .expect("cache")
+                .pending
+                .contains(&key)
+        );
     }
 
     #[test]

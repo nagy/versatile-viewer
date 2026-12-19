@@ -1,11 +1,18 @@
 //! The file-backed vector map view: an `f64` camera over a `PMTiles` [`Map`],
 //! drawing styled vectors through the display-list pass.
 //!
-//! The view keeps a local window around the camera: a tile-aligned box of
-//! world-zero units with its own origin. The scene list holds the tiles the
-//! window actually shows, while the stored box adds one tile of margin so a
-//! small pan reuses decoded tiles. Panning inside that box changes only the
-//! frame's `f32` pan; leaving the tile range or changing zoom rebuilds the list.
+//! The view keeps a local coordinate box around the camera: world-zero units
+//! with an origin near the camera, so path points stay small enough for
+//! `vello`'s `f32` conversion at a deep zoom. The box keeps one fixed size and
+//! moves its origin only when the camera leaves the precision radius, so the
+//! display pass holds one plane across pans, zooms and tile loads and paints its
+//! last encode while the next list is written. The requested tile range keeps
+//! one tile of margin around the window, so a small pan reuses decoded tiles.
+//! The scene list holds the tiles the window reaches plus a small lead, so a pan
+//! enters a tile that is already painted; a missing tile falls back to a cached
+//! ancestor tile until the exact one lands. A discrete zoom eases toward its
+//! target with the anchored point held under the cursor, builds one list at the
+//! target level and scales that list through the frame transform until it lands.
 //! No texture per tile exists.
 
 use std::sync::Arc;
@@ -30,8 +37,26 @@ use crate::{
 /// The pan speed, as a share of the window's long side per second.
 const PAN_RATE: f64 = 1.8;
 
-/// How many extra tiles around the visible ones the stored box preloads.
+/// How many extra tiles around the visible ones the view preloads.
 const TILE_MARGIN: i64 = 1;
+
+/// How far past the window edge, as a share of each window axis, the visible
+/// list reaches so a pan or zoom enters a tile that is already painted.
+const LIST_LEAD: f64 = 0.25;
+
+/// The largest lead into a neighbouring tile, in tile spans, so the list stays
+/// inside the one-tile preload margin.
+const LIST_LEAD_TILES: f64 = 0.5;
+
+/// The side of the local coordinate plane, in world-zero units.
+///
+/// The frame's pan places the camera wherever it is, so the box only has to be a
+/// stable plane handle for the display pass; the origin keeps it near the camera.
+const LOCAL_SIZE: f64 = 1.0;
+
+/// How much `f32` rounding a local coordinate may cost at the current scale, in
+/// screen pixels, before the origin moves with the camera.
+const ANCHOR_SLACK_PX: f64 = 0.25;
 
 /// One tile-aligned range.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -61,25 +86,51 @@ impl Range {
             && self.y0 <= other.y0
             && self.y1 >= other.y1
     }
+
+    /// This range with `margin` extra tiles on every side, clamped to the
+    /// zoom's tile grid.
+    fn expanded(self, margin: i64) -> Self {
+        let last = i64::from((1_u32 << self.z) - 1);
+        let clamp = |value: i64| u32::try_from(value.clamp(0, last)).unwrap_or(0);
+        Self {
+            z: self.z,
+            x0: clamp(i64::from(self.x0) - margin),
+            x1: clamp(i64::from(self.x1) + margin),
+            y0: clamp(i64::from(self.y0) - margin),
+            y1: clamp(i64::from(self.y1) + margin),
+        }
+    }
 }
 
-/// A tile-aligned local box around the camera.
+/// The local coordinate box every scene list is rebased into.
 #[derive(Debug, Clone, Copy)]
-struct Stored {
-    range: Range,
+struct Anchor {
     origin: (f64, f64),
     size: (f64, f64),
 }
 
-/// One live map: camera, local tile box and the display list it built.
+/// The world point a zoom ease holds under its window offset.
+#[derive(Debug, Clone, Copy)]
+struct ZoomAnchor {
+    offset: (f64, f64),
+    point: (f64, f64),
+}
+
+type Bounds = (f64, f64, f64, f64);
+
+/// One live map: camera, local anchor and the display list it built.
 pub struct MapView {
     map: Map,
     camera: Camera,
     quit: bool,
-    stored: Option<Stored>,
+    anchor: Anchor,
+    zoom_anchor: Option<ZoomAnchor>,
+    ease_bounds: Option<Bounds>,
+    loaded: Option<Range>,
     visible: Option<Range>,
     list: Option<Arc<[Primitive]>>,
     built_zoom: Option<f64>,
+    built_range: Option<Range>,
     dirty: bool,
     reset_pass: bool,
     last_size: (u32, u32),
@@ -100,10 +151,17 @@ impl MapView {
             map,
             camera,
             quit: false,
-            stored: None,
+            anchor: Anchor {
+                origin: home.center,
+                size: (LOCAL_SIZE, LOCAL_SIZE),
+            },
+            zoom_anchor: None,
+            ease_bounds: None,
+            loaded: None,
             visible: None,
             list: None,
             built_zoom: None,
+            built_range: None,
             dirty: true,
             reset_pass: true,
             last_size: (1024, 768),
@@ -127,6 +185,12 @@ impl MapView {
         self.camera.scale.log2() - 1.0
     }
 
+    /// The zoom an ease is walking toward, which picks the style scale and tile
+    /// level for the whole glide.
+    fn target_zoom(&self) -> f64 {
+        self.camera.target_scale.log2() - 1.0
+    }
+
     /// The window title: zoom and geographic center, because the viewer carries
     /// no text layer.
     #[must_use]
@@ -143,23 +207,54 @@ impl MapView {
         self.camera.target_center = home.center;
         self.camera.scale = scale;
         self.camera.target_scale = scale;
-        self.stored = None;
+        self.anchor.origin = home.center;
+        self.zoom_anchor = None;
+        self.ease_bounds = None;
+        self.loaded = None;
         self.visible = None;
+        self.built_range = None;
         self.dirty = true;
         self.reset_pass = true;
     }
 
-    /// Zoom by `delta` levels around a window point.
-    pub(super) fn zoom_by(&mut self, delta: f64, cursor: Vec2) {
+    /// A window point relative to the window center, in pixels.
+    fn anchor_point(&self, cursor: Vec2) -> (f64, f64) {
         let (win_w, win_h) = (f64::from(self.last_size.0), f64::from(self.last_size.1));
+        (
+            f64::from(cursor.x) - win_w / 2.0,
+            f64::from(cursor.y) - win_h / 2.0,
+        )
+    }
+
+    /// Aim the camera at `scale` around a window point, leaving the ease to walk
+    /// the live scale there while the world point stays under the cursor.
+    fn zoom_aim(&mut self, scale: f64, cursor: Vec2) {
+        let offset = self.anchor_point(cursor);
+        let point = (
+            self.camera.center.0 + offset.0 / self.camera.scale,
+            self.camera.center.1 + offset.1 / self.camera.scale,
+        );
+        self.camera.zoom_to(scale, offset);
+        self.zoom_anchor = Some(ZoomAnchor { offset, point });
+        self.ease_bounds = Some(self.frozen_bounds(self.last_size));
+        self.dirty = true;
+    }
+
+    /// Zoom by `delta` levels around a window point, easing toward the target.
+    pub(super) fn zoom_by(&mut self, delta: f64, cursor: Vec2) {
+        let (min_zoom, max_zoom) = self.map.zoom_range();
+        let target_zoom = (self.camera.target_scale.log2() - 1.0 + delta).clamp(min_zoom, max_zoom);
+        self.zoom_aim(2_f64.powf(target_zoom + 1.0), cursor);
+    }
+
+    /// Zoom by `delta` levels around a window point at once, for a continuous
+    /// pointer hold whose target moves every frame.
+    pub(super) fn zoom_now(&mut self, delta: f64, cursor: Vec2) {
         let (min_zoom, max_zoom) = self.map.zoom_range();
         let zoom = (self.zoom() + delta).clamp(min_zoom, max_zoom);
         let old_scale = self.camera.scale;
         let new_scale = 2_f64.powf(zoom + 1.0);
-        let anchor = (
-            f64::from(cursor.x) - win_w / 2.0,
-            f64::from(cursor.y) - win_h / 2.0,
-        );
+        let anchor = self.anchor_point(cursor);
         let point = (
             self.camera.center.0 + anchor.0 / old_scale,
             self.camera.center.1 + anchor.1 / old_scale,
@@ -171,14 +266,23 @@ impl MapView {
         self.camera.target_center = self.camera.center;
         self.camera.scale = new_scale;
         self.camera.target_scale = new_scale;
+        self.zoom_anchor = None;
+        self.ease_bounds = None;
         self.dirty = true;
     }
 
     /// Pan by a window-pixel delta, keeping the map under the pointer.
     pub(super) fn pan_by_screen(&mut self, dx: f32, dy: f32) {
-        self.camera.center.0 -= f64::from(dx) / self.camera.scale;
-        self.camera.center.1 -= f64::from(dy) / self.camera.scale;
-        self.camera.target_center = self.camera.center;
+        let step = (
+            f64::from(dx) / self.camera.scale,
+            f64::from(dy) / self.camera.scale,
+        );
+        self.camera.center.0 -= step.0;
+        self.camera.center.1 -= step.1;
+        self.camera.target_center.0 -= step.0;
+        self.camera.target_center.1 -= step.1;
+        self.zoom_anchor = None;
+        self.ease_bounds = None;
     }
 
     /// `f` tap: fill the window at `cursor`, or fit the archive when it covers
@@ -191,19 +295,18 @@ impl MapView {
         let fill_scale = (win_w / bounds_w).max(win_h / bounds_h);
         let covered =
             bounds_w * self.camera.scale >= win_w && bounds_h * self.camera.scale >= win_h;
+        let (min_zoom, max_zoom) = self.map.zoom_range();
         if covered {
-            let (min_zoom, max_zoom) = self.map.zoom_range();
             let zoom = (fit_scale.log2() - 1.0).clamp(min_zoom, max_zoom);
             let scale = 2_f64.powf(zoom + 1.0);
-            self.camera.center = (f64::midpoint(x0, x1), f64::midpoint(y0, y1));
-            self.camera.target_center = self.camera.center;
-            self.camera.scale = scale;
+            self.zoom_anchor = None;
+            self.camera.target_center = (f64::midpoint(x0, x1), f64::midpoint(y0, y1));
             self.camera.target_scale = scale;
+            self.ease_bounds = Some(self.frozen_bounds(self.last_size));
             self.dirty = true;
         } else {
-            let (min_zoom, max_zoom) = self.map.zoom_range();
             let zoom = (fill_scale.log2() - 1.0).clamp(min_zoom, max_zoom);
-            self.zoom_by(zoom - self.zoom(), cursor);
+            self.zoom_aim(2_f64.powf(zoom + 1.0), cursor);
         }
     }
 
@@ -254,7 +357,7 @@ impl MapView {
         }
     }
 
-    /// Drain decoded tiles, pan, and choose the local tile box.
+    /// Drain decoded tiles, pan, ease and choose the tile range to load.
     pub fn update(&mut self, input: &Input, size: (u32, u32), dt: f64) {
         self.last_size = size;
         if self.map.poll() {
@@ -281,91 +384,146 @@ impl MapView {
         if held(input, &[KeyCode::KeyJ, KeyCode::ArrowDown]) {
             step.1 += speed;
         }
+        if step.0 != 0.0 || step.1 != 0.0 {
+            self.zoom_anchor = None;
+            self.ease_bounds = None;
+        }
         self.camera.pan_by(-step.0, -step.1);
         self.camera.ease(dt);
-        self.ensure_stored(size);
+        self.hold_zoom_anchor();
+        self.recenter_if_needed(size);
+        self.ensure_tiles(size);
     }
 
-    /// Compute the visible tile range at the current camera.
-    fn visible_range(&self, size: (u32, u32)) -> Range {
-        let tile_zoom = self.map.tile_zoom(self.zoom());
+    /// Keep the anchored world point under its cursor offset through the ease,
+    /// and drop the ease's frozen ranges when the camera lands.
+    fn hold_zoom_anchor(&mut self) {
+        if let Some(anchor) = self.zoom_anchor {
+            let scale = self.camera.scale;
+            let target = self.camera.target_scale;
+            if (scale - target).abs() <= f64::EPSILON * target.abs().max(1.0) {
+                self.camera.center = self.camera.target_center;
+                self.zoom_anchor = None;
+                self.ease_bounds = None;
+            } else {
+                self.camera.center = (
+                    anchor.point.0 - anchor.offset.0 / scale,
+                    anchor.point.1 - anchor.offset.1 / scale,
+                );
+            }
+        } else if self.camera.settled() {
+            self.ease_bounds = None;
+        }
+    }
+
+    /// Move the local origin back to the camera when its coordinates would cost
+    /// more than a fraction of a pixel in `f32`.
+    fn recenter_if_needed(&mut self, size: (u32, u32)) {
+        let scale = self.camera.scale;
+        if !(scale.is_finite() && scale > 0.0) {
+            return;
+        }
+        let half_w = f64::from(size.0) / (2.0 * scale);
+        let half_h = f64::from(size.1) / (2.0 * scale);
+        let reach_x = (self.camera.center.0 - self.anchor.origin.0).abs() + half_w;
+        let reach_y = (self.camera.center.1 - self.anchor.origin.1).abs() + half_h;
+        let error_px = reach_x.max(reach_y) * scale * f64::from(f32::EPSILON);
+        if error_px > ANCHOR_SLACK_PX {
+            self.anchor.origin = self.camera.center;
+            self.dirty = true;
+            self.reset_pass = true;
+        }
+    }
+
+    /// The world rectangle a view at `center` and `scale` reaches.
+    fn view_bounds(center: (f64, f64), scale: f64, size: (u32, u32)) -> Bounds {
+        let half_w = f64::from(size.0) / (2.0 * scale);
+        let half_h = f64::from(size.1) / (2.0 * scale);
+        (
+            center.0 - half_w,
+            center.1 - half_h,
+            center.0 + half_w,
+            center.1 + half_h,
+        )
+    }
+
+    /// The world rectangle the live camera and the ease's target reach together.
+    fn frozen_bounds(&self, size: (u32, u32)) -> Bounds {
+        let live = Self::view_bounds(self.camera.center, self.camera.scale, size);
+        let target = Self::view_bounds(self.camera.target_center, self.camera.target_scale, size);
+        (
+            live.0.min(target.0),
+            live.1.min(target.1),
+            live.2.max(target.2),
+            live.3.max(target.3),
+        )
+    }
+
+    /// The world rectangle the frame works over: frozen for a zoom glide, live
+    /// otherwise.
+    fn active_bounds(&self, size: (u32, u32)) -> Bounds {
+        self.ease_bounds
+            .unwrap_or_else(|| Self::view_bounds(self.camera.center, self.camera.scale, size))
+    }
+
+    /// Compute the tile range the window reaches, plus an optional lead past
+    /// each window edge.
+    fn range_at(&self, size: (u32, u32), lead: f64) -> Range {
+        let tile_zoom = self.map.tile_zoom(self.target_zoom());
         let n = 1_u32 << tile_zoom;
         let tile_span = 256.0 / 2_f64.powi(i32::from(tile_zoom));
         let (win_w, win_h) = (f64::from(size.0), f64::from(size.1));
-        let scale = self.camera.scale;
-        let x0_world = self.camera.center.0 - win_w / (2.0 * scale);
-        let x1_world = self.camera.center.0 + win_w / (2.0 * scale);
-        let y0_world = self.camera.center.1 - win_h / (2.0 * scale);
-        let y1_world = self.camera.center.1 + win_h / (2.0 * scale);
+        let scale = self.camera.target_scale;
+        let pad_x = (lead * win_w / scale).min(LIST_LEAD_TILES * tile_span);
+        let pad_y = (lead * win_h / scale).min(LIST_LEAD_TILES * tile_span);
+        let bounds = self.active_bounds(size);
         let to_tile =
             |value: f64| -> i64 { (value / tile_span).floor().clamp(0.0, f64::from(n - 1)) as i64 };
         Range {
             z: tile_zoom,
-            x0: u32::try_from(to_tile(x0_world)).unwrap_or(0),
-            x1: u32::try_from(to_tile(x1_world)).unwrap_or(n - 1),
-            y0: u32::try_from(to_tile(y0_world)).unwrap_or(0),
-            y1: u32::try_from(to_tile(y1_world)).unwrap_or(n - 1),
+            x0: u32::try_from(to_tile(bounds.0 - pad_x)).unwrap_or(0),
+            x1: u32::try_from(to_tile(bounds.2 + pad_x)).unwrap_or(n - 1),
+            y0: u32::try_from(to_tile(bounds.1 - pad_y)).unwrap_or(0),
+            y1: u32::try_from(to_tile(bounds.3 + pad_y)).unwrap_or(n - 1),
         }
     }
 
-    /// Choose the stored tile box and request its tiles when the visible range
-    /// leaves it or the tile zoom changes.
-    fn ensure_stored(&mut self, size: (u32, u32)) {
+    /// Compute the visible tile range at the current camera.
+    fn visible_range(&self, size: (u32, u32)) -> Range {
+        self.range_at(size, 0.0)
+    }
+
+    /// Choose the loaded tile range and request its tiles when the visible
+    /// range leaves it or the tile zoom changes.
+    fn ensure_tiles(&mut self, size: (u32, u32)) {
         let visible = self.visible_range(size);
         if self.visible != Some(visible) {
             self.visible = Some(visible);
             self.dirty = true;
         }
-        if self
-            .stored
-            .is_some_and(|stored| stored.range.contains(visible))
-        {
+        if self.loaded.is_some_and(|loaded| loaded.contains(visible)) {
             return;
         }
-        let tile_zoom = visible.z;
-        let n = 1_u32 << tile_zoom;
-        let tile_span = 256.0 / 2_f64.powi(i32::from(tile_zoom));
-        let last = i64::from(n - 1);
-        let px0 = u32::try_from((i64::from(visible.x0) - TILE_MARGIN).clamp(0, last)).unwrap_or(0);
-        let px1 = u32::try_from((i64::from(visible.x1) + TILE_MARGIN).clamp(0, last)).unwrap_or(0);
-        let py0 = u32::try_from((i64::from(visible.y0) - TILE_MARGIN).clamp(0, last)).unwrap_or(0);
-        let py1 = u32::try_from((i64::from(visible.y1) + TILE_MARGIN).clamp(0, last)).unwrap_or(0);
-        let stored = Stored {
-            range: Range {
-                z: tile_zoom,
-                x0: px0,
-                x1: px1,
-                y0: py0,
-                y1: py1,
-            },
-            origin: (f64::from(px0) * tile_span, f64::from(py0) * tile_span),
-            size: (
-                f64::from(px1 - px0 + 1) * tile_span,
-                f64::from(py1 - py0 + 1) * tile_span,
-            ),
-        };
-        self.map.request(&stored.range.keys());
-        self.stored = Some(stored);
-        self.dirty = true;
-        self.reset_pass = true;
+        let loaded = visible.expanded(TILE_MARGIN);
+        self.map.request(&loaded.keys());
+        self.loaded = Some(loaded);
     }
 
-    /// Rebuild the local display list when the visible range, zoom or a tile
-    /// changed.
+    /// Rebuild the local display list when the visible range, zoom, anchor or a
+    /// tile changed.
+    ///
+    /// The style and tile level follow the ease's target, so one glide builds
+    /// one list; the frame transform moves and scales it until the camera lands.
     fn rebuild(&mut self) {
-        let Some(stored) = self.stored else {
-            return;
-        };
-        let Some(visible) = self.visible else {
-            return;
-        };
-        let zoom = self.zoom();
-        if !self.dirty && self.built_zoom == Some(zoom) {
+        let zoom = self.target_zoom();
+        let range = self.range_at(self.last_size, LIST_LEAD);
+        if !self.dirty && self.built_zoom == Some(zoom) && self.built_range == Some(range) {
             return;
         }
-        let keys = visible.keys();
-        self.list = Some(self.map.scene(&keys, zoom, stored.origin));
+        let keys = range.keys();
+        self.list = Some(self.map.scene(&keys, zoom, self.anchor.origin));
         self.built_zoom = Some(zoom);
+        self.built_range = Some(range);
         self.dirty = false;
     }
 
@@ -384,26 +542,28 @@ impl MapView {
             dim::rect(0.0, 0.0, win_w as f32, win_h as f32),
             self.map.background(zoom),
         );
-        self.ensure_stored(size);
+        self.last_size = size;
+        self.ensure_tiles(size);
         self.rebuild();
         if self.reset_pass {
             scene_pass.forget();
             self.reset_pass = false;
         }
-        let (Some(stored), Some(list)) = (self.stored, self.list.as_ref()) else {
+        let anchor = self.anchor;
+        let Some(list) = self.list.as_ref() else {
             return;
         };
         let scale = self.camera.scale as f32;
         let center_local = (
-            stored.origin.0 + stored.size.0 / 2.0,
-            stored.origin.1 + stored.size.1 / 2.0,
+            anchor.origin.0 + anchor.size.0 / 2.0,
+            anchor.origin.1 + anchor.size.1 / 2.0,
         );
         let pan = (
             ((center_local.0 - self.camera.center.0) * self.camera.scale) as f32,
             ((center_local.1 - self.camera.center.1) * self.camera.scale) as f32,
         );
         let frame = region::Frame {
-            img: SurfaceSize::new(stored.size.0 as f32, stored.size.1 as f32),
+            img: SurfaceSize::new(anchor.size.0 as f32, anchor.size.1 as f32),
             win: WindowSize::new(win_w as f32, win_h as f32),
             pan: WindowVector::new(pan.0, pan.1),
             scale: region::Scale::uniform(scale),
@@ -435,7 +595,142 @@ fn held(input: &Input, keys: &[KeyCode]) -> bool {
 
 #[cfg(test)]
 mod tests {
+    use std::{fs, io::Write as _};
+
     use super::*;
+
+    fn test_map() -> (tempfile::TempDir, Map) {
+        fn varint(out: &mut Vec<u8>, mut value: u64) {
+            while value >= 0x80 {
+                out.push((value as u8 & 0x7f) | 0x80);
+                value >>= 7;
+            }
+            out.push(value as u8);
+        }
+
+        let dir = tempfile::tempdir().expect("temp dir");
+        let mut root = Vec::new();
+        varint(&mut root, 1);
+        varint(&mut root, 0);
+        varint(&mut root, 1);
+        varint(&mut root, 0);
+        varint(&mut root, 1);
+        let mut header = [0_u8; 127];
+        header[..7].copy_from_slice(b"PMTiles");
+        header[7] = 3;
+        header[8..16].copy_from_slice(&127_u64.to_le_bytes());
+        header[16..24].copy_from_slice(&(root.len() as u64).to_le_bytes());
+        header[56..64].copy_from_slice(&((127 + root.len()) as u64).to_le_bytes());
+        header[64..72].copy_from_slice(&0_u64.to_le_bytes());
+        header[96] = 1;
+        header[97] = 1;
+        header[98] = 1;
+        header[99] = 1;
+        header[100] = 0;
+        header[101] = 2;
+        header[102..106].copy_from_slice(&(-1_800_000_000_i32).to_le_bytes());
+        header[106..110].copy_from_slice(&(-850_000_000_i32).to_le_bytes());
+        header[110..114].copy_from_slice(&1_800_000_000_i32.to_le_bytes());
+        header[114..118].copy_from_slice(&850_000_000_i32.to_le_bytes());
+        header[118] = 1;
+        let mut archive = header.to_vec();
+        archive.extend_from_slice(&root);
+        let path = dir.path().join("test.pmtiles");
+        let mut file = fs::File::create(&path).expect("create archive");
+        file.write_all(&archive).expect("write archive");
+        let style = dir.path().join("test.style.json");
+        fs::write(
+            &style,
+            r##"{"layers":[{"id":"bg","type":"background","paint":{"background-color":"#102030"}}]}"##,
+        )
+        .expect("write style");
+        let map = Map::open(&path, Some(&style)).expect("map opens");
+        (dir, map)
+    }
+
+    #[test]
+    fn a_wheel_notch_eases_toward_its_target() {
+        let (_dir, map) = test_map();
+        let mut view = MapView::new(map);
+        view.set_window_size((800, 600));
+        let mut input = Input::default();
+        input.cursor(Vec2::new(400.0, 300.0));
+        input.wheel_lines(1.0);
+        view.handle_input(&input);
+        let before = view.camera.scale;
+        let target = view.camera.target_scale;
+        assert!(target > before);
+        assert_eq!(view.camera.scale, before);
+        let idle = Input::default();
+        view.update(&idle, (800, 600), 0.016);
+        assert!(view.camera.scale > before);
+        assert!(view.camera.scale < target);
+        for _ in 0..300 {
+            view.update(&idle, (800, 600), 0.016);
+        }
+        assert!(view.camera.settled());
+        assert!((view.camera.scale - target).abs() < 1e-9);
+    }
+
+    #[test]
+    fn a_wheel_holds_the_anchor_under_the_cursor() {
+        let (_dir, map) = test_map();
+        let mut view = MapView::new(map);
+        view.set_window_size((800, 600));
+        let cursor = Vec2::new(600.0, 300.0);
+        let point = |view: &MapView| {
+            let anchor = view.anchor_point(cursor);
+            (
+                view.camera.center.0 + anchor.0 / view.camera.scale,
+                view.camera.center.1 + anchor.1 / view.camera.scale,
+            )
+        };
+        let before = point(&view);
+        let mut input = Input::default();
+        input.cursor(cursor);
+        input.wheel_lines(1.0);
+        view.handle_input(&input);
+        let idle = Input::default();
+        view.update(&idle, (800, 600), 0.016);
+        assert!(!view.camera.settled(), "the notch eases over frames");
+        for frame in 0..300 {
+            view.update(&idle, (800, 600), 0.016);
+            let now = point(&view);
+            assert!(
+                (now.0 - before.0).abs() < 1e-9 && (now.1 - before.1).abs() < 1e-9,
+                "frame {frame} moved the anchored point"
+            );
+        }
+        assert!(view.camera.settled());
+    }
+
+    #[test]
+    fn a_wheel_notch_keeps_one_list_range_through_the_ease() {
+        let (_dir, map) = test_map();
+        let mut view = MapView::new(map);
+        view.set_window_size((800, 600));
+        let idle = Input::default();
+        view.update(&idle, (800, 600), 0.016);
+        view.rebuild();
+        let mut input = Input::default();
+        input.cursor(Vec2::new(400.0, 300.0));
+        input.wheel_lines(1.0);
+        view.handle_input(&input);
+        view.update(&idle, (800, 600), 0.016);
+        view.rebuild();
+        let frozen = view.built_range.expect("a built range");
+        let mut frames = 0;
+        loop {
+            view.update(&idle, (800, 600), 0.016);
+            if view.camera.settled() {
+                break;
+            }
+            view.rebuild();
+            assert_eq!(view.built_range, Some(frozen), "frame {frames}");
+            frames += 1;
+        }
+        assert!(frames > 1, "the ease spans frames");
+    }
 
     #[test]
     fn a_range_contains_itself_and_rejects_another_zoom() {

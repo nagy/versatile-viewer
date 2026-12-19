@@ -159,9 +159,12 @@ paints vectors off it too. The map paints through that pass, so zooming past the
 archive's deepest tile level stays sharp and no texture is kept per tile. `h j k l` or the arrows pan, a left
 drag or a held `f` pans with the captured pointer, an `f` tap toggles fill at the
 cursor, `Shift+f` and the right button free-zoom, the wheel, `+`, `-`, `Space`
-and `Shift+Space` zoom, `g` returns to the archive home, and `q` quits. The map
-pans freely past its archive bounds like a picture. The window title shows the
-zoom and the geographic center. There is no tilt, bearing or rotation.
+and `Shift+Space` zoom, `g` returns to the archive home, and `q` quits. A
+discrete zoom eases toward its target like the image wheel zoom, and a tile
+that has not decoded yet draws its cached ancestor, so the last map stays on
+screen while new tiles land. The map pans freely past its archive bounds like a
+picture. The window title shows the zoom and the geographic center. There is no
+tilt, bearing or rotation.
 
 ## Directory grid and thumbnails
 
