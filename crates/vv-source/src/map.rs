@@ -413,16 +413,21 @@ impl Map {
     /// coordinates and kept upright against a map rotated by `angle_deg`.
     ///
     /// Labels are resolved across all requested tiles before collision runs, so
-    /// two labels from neighbouring tiles reject each other. Later style layers
-    /// win placement, and glyphs get an inverse map rotation around their own
-    /// anchor so the map turns under upright text.
+    /// two labels from neighbouring tiles reject each other. Only labels whose
+    /// screen box meets `visible`, the world-zero box the window reaches, are
+    /// kept, so the overscan of the requested tile range never bills the label
+    /// pass past the display budget. Later style layers win placement, and
+    /// glyphs get an inverse map rotation around their own anchor so the map
+    /// turns under upright text.
     #[must_use]
+    #[allow(clippy::too_many_arguments)]
     pub fn labels(
         &self,
         keys: &[TileKey],
         zoom: f64,
         origin: (f64, f64),
         angle_deg: f32,
+        visible: (f64, f64, f64, f64),
     ) -> Arc<[Primitive]> {
         let mut groups: Vec<SourceLabels> = Vec::new();
         let mut by_source: HashMap<TileKey, usize> = HashMap::new();
@@ -449,32 +454,41 @@ impl Map {
                 sources.push((styled, extents));
             }
         }
-        let candidates: Vec<&Label> = sources
-            .iter()
-            .flat_map(|(styled, extents)| {
-                styled.labels.iter().filter(move |label| {
-                    let anchor = label.anchor;
-                    extents.iter().any(|rect| {
-                        anchor.0 >= rect.0
-                            && anchor.0 <= rect.2
-                            && anchor.1 >= rect.1
-                            && anchor.1 <= rect.3
-                    })
-                })
-            })
-            .collect();
-        if candidates.is_empty() {
-            return Arc::from(Vec::new());
-        }
         let scale = 2_f64.powf(zoom + 1.0);
         if !(scale.is_finite() && scale > 0.0) {
             return Arc::from(Vec::new());
         }
         let angle_rad = f64::from(angle_deg).to_radians();
+        let visible = world_rect_to_screen(visible, origin, scale, angle_rad);
+        let mut candidates: Vec<(&Label, TileRect)> = Vec::new();
+        for (styled, extents) in &sources {
+            for label in styled.labels.iter() {
+                let anchor = label.anchor;
+                if !extents.iter().any(|rect| {
+                    anchor.0 >= rect.0
+                        && anchor.0 <= rect.2
+                        && anchor.1 >= rect.1
+                        && anchor.1 <= rect.3
+                }) {
+                    continue;
+                }
+                let rect = label_screen_rect(label, origin, scale, angle_rad);
+                if rect.0 <= visible.2
+                    && visible.0 <= rect.2
+                    && rect.1 <= visible.3
+                    && visible.1 <= rect.3
+                {
+                    candidates.push((label, rect));
+                }
+            }
+        }
+        if candidates.is_empty() {
+            return Arc::from(Vec::new());
+        }
         let mut order: Vec<usize> = (0..candidates.len()).collect();
         order.sort_by(|&a, &b| {
-            let left = candidates[a];
-            let right = candidates[b];
+            let left = candidates[a].0;
+            let right = candidates[b].0;
             right
                 .layer_order
                 .total_cmp(&left.layer_order)
@@ -485,7 +499,7 @@ impl Map {
         let mut rects: Vec<TileRect> = Vec::new();
         let mut dedupe = HashSet::new();
         for index in order {
-            let label = candidates[index];
+            let (label, rect) = candidates[index];
             let key = (
                 label.text.clone(),
                 (label.anchor.0 * 1e5).round() as i64,
@@ -495,7 +509,6 @@ impl Map {
             if !dedupe.insert(key) {
                 continue;
             }
-            let rect = label_screen_rect(label, origin, scale, angle_rad);
             if rects.iter().any(|other| {
                 other.0 <= rect.2 && rect.0 <= other.2 && other.1 <= rect.3 && rect.1 <= other.3
             }) {
@@ -603,6 +616,36 @@ fn label_screen_angle(label: &Label, map_angle: f64) -> f64 {
     } else {
         0.0
     }
+}
+
+fn world_rect_to_screen(
+    rect: TileRect,
+    origin: (f64, f64),
+    scale: f64,
+    map_angle: f64,
+) -> TileRect {
+    let (sin, cos) = map_angle.sin_cos();
+    let corners = [
+        (rect.0, rect.1),
+        (rect.2, rect.1),
+        (rect.2, rect.3),
+        (rect.0, rect.3),
+    ];
+    let mut min_x = f64::INFINITY;
+    let mut min_y = f64::INFINITY;
+    let mut max_x = f64::NEG_INFINITY;
+    let mut max_y = f64::NEG_INFINITY;
+    for (x, y) in corners {
+        let local_x = x - origin.0;
+        let local_y = y - origin.1;
+        let px = (local_x * cos - local_y * sin) * scale;
+        let py = (local_x * sin + local_y * cos) * scale;
+        min_x = min_x.min(px);
+        min_y = min_y.min(py);
+        max_x = max_x.max(px);
+        max_y = max_y.max(py);
+    }
+    (min_x, min_y, max_x, max_y)
 }
 
 fn label_screen_rect(label: &Label, origin: (f64, f64), scale: f64, map_angle: f64) -> TileRect {
@@ -1152,9 +1195,10 @@ mod tests {
             .expect("cache")
             .tiles
             .insert(key, Arc::new(tile));
-        let flat = map.labels(&[key], 4.0, (0.0, 0.0), 0.0);
+        let visible = (0.0, 0.0, 256.0, 256.0);
+        let flat = map.labels(&[key], 4.0, (0.0, 0.0), 0.0, visible);
         assert_eq!(flat.len(), 1, "one label run lands");
-        let turned = map.labels(&[key], 4.0, (0.0, 0.0), 90.0);
+        let turned = map.labels(&[key], 4.0, (0.0, 0.0), 90.0, visible);
         assert_eq!(turned.len(), flat.len());
         let transform = |list: &Arc<[Primitive]>| {
             let Primitive::Glyphs { transform, .. } = &list[0] else {
@@ -1208,7 +1252,7 @@ mod tests {
             .tiles
             .insert(ancestor, Arc::new(tile));
         let child = TileKey { z: 1, x: 0, y: 0 };
-        let list = map.labels(&[child], 4.0, (0.0, 0.0), 0.0);
+        let list = map.labels(&[child], 4.0, (0.0, 0.0), 0.0, (0.0, 0.0, 128.0, 128.0));
         assert_eq!(
             list.len(),
             1,
@@ -1248,7 +1292,7 @@ mod tests {
             .expect("cache")
             .tiles
             .insert(key, Arc::new(tile));
-        let turned = map.labels(&[key], 4.0, (0.0, 0.0), 90.0);
+        let turned = map.labels(&[key], 4.0, (0.0, 0.0), 90.0, (0.0, 0.0, 256.0, 256.0));
         assert!(!turned.is_empty(), "the road carries labels");
         let Primitive::Glyphs { transform, .. } = &turned[0] else {
             panic!("a line label stays a glyph run");
@@ -1297,12 +1341,49 @@ mod tests {
             .expect("cache")
             .tiles
             .insert(key, Arc::new(tile));
-        let list = map.labels(&[key], 4.0, (0.0, 0.0), 0.0);
+        let list = map.labels(&[key], 4.0, (0.0, 0.0), 0.0, (0.0, 0.0, 256.0, 256.0));
         assert_eq!(
             list.len(),
             9,
             "one of two overlapping labels survives with eight halo copies and its fill"
         );
         assert!(matches!(list[0], Primitive::Glyphs { .. }));
+    }
+
+    #[test]
+    fn map_labels_cull_to_the_visible_box() {
+        if crate::svg::sans_serif_face().is_none() {
+            eprintln!("no font resolves, so map label culling is skipped");
+            return;
+        }
+        let style = r##"{"layers":[{"id":"place","type":"symbol","source-layer":"place","layout":{"text-field":"{name}","text-size":16},"paint":{"text-color":"#000000"}}]}"##;
+        let (_dir, map) = test_map_with_style(style);
+        let key = TileKey { z: 0, x: 0, y: 0 };
+        let tile = Tile {
+            layers: vec![MvtLayer {
+                name: "place".into(),
+                extent: 4096,
+                keys: vec!["name".into()],
+                values: vec![MvtValue::String("A".into()), MvtValue::String("B".into())],
+                features: vec![
+                    Feature {
+                        tags: vec![0, 0],
+                        geometry: Geometry::Points(vec![[1024.0, 1024.0]]),
+                    },
+                    Feature {
+                        tags: vec![0, 1],
+                        geometry: Geometry::Points(vec![[3072.0, 3072.0]]),
+                    },
+                ],
+            }],
+        };
+        map.inner
+            .cache
+            .lock()
+            .expect("cache")
+            .tiles
+            .insert(key, Arc::new(tile));
+        let visible = map.labels(&[key], 4.0, (0.0, 0.0), 0.0, (0.0, 0.0, 128.0, 128.0));
+        assert_eq!(visible.len(), 1, "only the label in the visible box lands");
     }
 }

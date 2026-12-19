@@ -142,15 +142,22 @@ struct SceneKey {
     zoom: u64,
     origin: (u64, u64),
     angle: u32,
+    visible: (u64, u64, u64, u64),
 }
 
 impl SceneKey {
-    fn new(range: Range, zoom: f64, origin: (f64, f64), angle: f32) -> Self {
+    fn new(range: Range, zoom: f64, origin: (f64, f64), angle: f32, visible: Bounds) -> Self {
         Self {
             range,
             zoom: zoom.to_bits(),
             origin: (origin.0.to_bits(), origin.1.to_bits()),
             angle: angle.to_bits(),
+            visible: (
+                visible.0.to_bits(),
+                visible.1.to_bits(),
+                visible.2.to_bits(),
+                visible.3.to_bits(),
+            ),
         }
     }
 }
@@ -182,6 +189,7 @@ struct SceneAsk {
     origin: (f64, f64),
     tiles: u64,
     angle: f32,
+    visible: Bounds,
 }
 
 struct SceneAnswer {
@@ -724,7 +732,8 @@ impl MapView {
         self.poll_scene();
         let zoom = self.target_zoom();
         let range = self.range_at(self.last_size, LIST_LEAD);
-        let key = SceneKey::new(range, zoom, self.anchor.origin, self.angle);
+        let visible = self.active_bounds(self.last_size);
+        let key = SceneKey::new(range, zoom, self.anchor.origin, self.angle, visible);
         if !self.dirty && self.asked == Some(key) {
             return;
         }
@@ -737,6 +746,7 @@ impl MapView {
                 origin: self.anchor.origin,
                 tiles: self.tiles_rev,
                 angle: self.angle,
+                visible,
             };
             if worker.asks.send(ask).is_ok() {
                 self.asked = Some(key);
@@ -748,7 +758,9 @@ impl MapView {
         }
         let keys = range.keys();
         let list = self.map.scene(&keys, zoom, self.anchor.origin);
-        let labels = self.map.labels(&keys, zoom, self.anchor.origin, self.angle);
+        let labels = self
+            .map
+            .labels(&keys, zoom, self.anchor.origin, self.angle, visible);
         self.install_scene(list, labels, self.anchor.origin);
         self.asked = Some(key);
         self.dirty = false;
@@ -895,7 +907,7 @@ fn spawn_scene_worker(map: Map) -> Option<SceneWorker> {
                 } else {
                     map.scene(&ask.keys, ask.zoom, ask.origin)
                 };
-                let labels = map.labels(&ask.keys, ask.zoom, ask.origin, ask.angle);
+                let labels = map.labels(&ask.keys, ask.zoom, ask.origin, ask.angle, ask.visible);
                 held_key = Some(key);
                 held_list = Some(Arc::clone(&list));
                 let answer = SceneAnswer {
@@ -1151,6 +1163,21 @@ mod tests {
             .expect("send fresh answer");
         view.poll_scene();
         assert_eq!(view.list.as_ref().expect("installed").list.len(), 2);
+    }
+
+    #[test]
+    fn a_pan_asks_for_labels_for_the_new_view() {
+        let (_dir, map) = test_map();
+        let mut view = MapView::new(map);
+        view.set_window_size((800, 600));
+        let idle = Input::default();
+        view.update(&idle, (800, 600), 0.016);
+        view.rebuild();
+        let first = view.asked.expect("the opening view asks for labels");
+        view.pan_by_screen(120.0, 0.0);
+        view.update(&idle, (800, 600), 0.016);
+        view.rebuild();
+        assert_ne!(view.asked, Some(first), "a pan re-asks the label view");
     }
 
     #[test]
