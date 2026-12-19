@@ -58,6 +58,13 @@
             pkgs.stdenv.cc.cc.lib
           ];
 
+          # The fallback style is its own store file; the build bakes its path in
+          # through `option_env!`, so an explicit `--style` or archive sidecar still
+          # wins and the binary reads the style without embedding its bytes.
+          defaultStyle = pkgs.writeText "vv-default-style.json" (
+            builtins.readFile ./nix/vv-default-style.json
+          );
+
           # The environment every derivation and the devshell reads.
           #
           # No CMake, no clang and no pkg-config: nothing here compiles C. mold
@@ -76,6 +83,7 @@
             LD_LIBRARY_PATH = lib.makeLibraryPath libInputs;
             VK_DRIVER_FILES = "${pkgs.mesa}/share/vulkan/icd.d/lvp_icd.x86_64.json";
             VV_GPU_REQUIRED = "1";
+            VV_DEFAULT_STYLE = "${defaultStyle}";
             FONTCONFIG_FILE = "${pkgs.makeFontsConf {
               fontDirectories = [ pkgs.dejavu_fonts ];
             }}";

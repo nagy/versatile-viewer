@@ -728,7 +728,6 @@ fn paint_symbol_layer(
             font,
             text,
             size_px,
-            scale,
             max_width,
             line_height,
             letter_spacing,
@@ -737,8 +736,8 @@ fn paint_symbol_layer(
         ) else {
             continue;
         };
-        let size_surface = f64::from(layout.size);
-        let offset_surface = (offset[0] * size_surface, offset[1] * size_surface);
+        let size_px = f64::from(layout.size);
+        let offset_px = (offset[0] * size_px, offset[1] * size_px);
         let make_label = |anchor: (f64, f64), angle: f64, follow_line: bool| MapLabel {
             layer_order: layer.order,
             sort_key,
@@ -750,7 +749,7 @@ fn paint_symbol_layer(
             font: std::sync::Arc::clone(&font.bytes),
             face: font.face,
             bounds: layout.bounds,
-            offset: offset_surface,
+            offset: offset_px,
             color,
             halo,
             halo_width_px,
@@ -769,7 +768,7 @@ fn paint_symbol_layer(
                 .filter(|value| value.is_finite() && *value > 0.0)
                 .unwrap_or(250.0);
             let spacing_surface = spacing_px / scale;
-            let width = (layout.bounds.2 - layout.bounds.0).max(0.0);
+            let width = (layout.bounds.2 - layout.bounds.0).max(0.0) / scale;
             for line in lines {
                 if line.len() < 2 {
                     continue;
@@ -1909,6 +1908,25 @@ fn parse_alpha(part: &str) -> Option<u8> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_default_style_parses_with_labels() {
+        let path = std::env::var_os("VV_DEFAULT_STYLE")
+            .map(std::path::PathBuf::from)
+            .filter(|path| path.is_file())
+            .or_else(|| {
+                let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+                    .join("../../nix/vv-default-style.json");
+                path.is_file().then_some(path)
+            });
+        let Some(path) = path else {
+            eprintln!("no default style file, so its parse is skipped");
+            return;
+        };
+        let style = Style::open(&path).expect("the default style parses");
+        assert!(style.layer_count() >= 8, "geometry layers land");
+        assert!(!style.symbols.is_empty(), "symbol labels land");
+    }
 
     #[test]
     fn colors_parse_the_style_forms() {

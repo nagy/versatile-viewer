@@ -106,12 +106,13 @@ impl TextCase {
     }
 }
 
-/// One laid-out label in surface units, relative to its anchor.
+/// One laid-out label in screen pixels at the target zoom, relative to its
+/// anchor.
 #[derive(Debug, Clone)]
 pub(crate) struct Layout {
     pub glyphs: Arc<[PlacedGlyph]>,
     pub size: f32,
-    /// `(min_x, min_y, max_x, max_y)` in surface units.
+    /// `(min_x, min_y, max_x, max_y)` in pixels.
     pub bounds: (f64, f64, f64, f64),
 }
 
@@ -131,9 +132,9 @@ pub(crate) struct Label {
     pub size: f32,
     pub font: Arc<[u8]>,
     pub face: u32,
-    /// Glyph box in surface units, in the label's baseline axes.
+    /// Glyph box in pixels, in the label's baseline axes.
     pub bounds: (f64, f64, f64, f64),
-    /// Screen-oriented offset from the anchor, in surface units.
+    /// Screen-oriented offset from the anchor, in pixels.
     pub offset: (f64, f64),
     pub color: Color,
     pub halo: Option<Color>,
@@ -264,21 +265,19 @@ fn warn_missing_font(font: &str) {
     }
 }
 
-/// Lay out one label at `size_px` screen pixels for a frame whose world scale is
-/// `scale` screen pixels per map unit.
+/// Lay out one label at `size_px` screen pixels for its target zoom.
 #[allow(clippy::too_many_arguments, clippy::too_many_lines)]
 pub(crate) fn layout_text(
     font: &MapFont,
     text: &str,
     size_px: f64,
-    scale: f64,
     max_width_em: f64,
     line_height: f64,
     letter_spacing: f64,
     anchor: Anchor,
     case: TextCase,
 ) -> Option<Layout> {
-    if !(size_px.is_finite() && size_px > 0.0 && scale.is_finite() && scale > 0.0) {
+    if !(size_px.is_finite() && size_px > 0.0) {
         return None;
     }
     let size_px = size_px.min(512.0);
@@ -352,7 +351,7 @@ pub(crate) fn layout_text(
     if paragraphs.is_empty() {
         return None;
     }
-    let size_surface = size_px / scale;
+    let size_surface = size_px;
     let line_height = if line_height.is_finite() {
         line_height.clamp(0.5, 4.0)
     } else {
@@ -421,7 +420,6 @@ mod tests {
             &font,
             "a very long label",
             12.0,
-            8.0,
             4.0,
             1.2,
             0.0,
@@ -432,7 +430,7 @@ mod tests {
         assert!(!layout.glyphs.is_empty());
         assert!(layout.bounds.0 < 0.0 && layout.bounds.2 > 0.0);
         assert!(layout.bounds.1 < 0.0 && layout.bounds.3 > 0.0);
-        assert!(layout.bounds.2 - layout.bounds.0 < 4.0 * 12.0 / 8.0);
+        assert!(layout.bounds.2 - layout.bounds.0 <= 4.0 * 12.0);
     }
 
     #[test]

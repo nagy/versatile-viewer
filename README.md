@@ -149,10 +149,12 @@ tiles rearranging and never as a jump of the whole map.
 
 A `.pmtiles` file opens as a local vector map: one PMTiles v3 archive holds
 every tile, and no server, network worker or on-disk tile cache sits behind it.
-The archive carries no style, so the viewer reads a sidecar `style.json` next to
-it, or the file named by `--style`. The sidecar gives the opening center and
-zoom, background, the fill and line layers, and symbol text layers. Glyph PBFs,
-sprites and fill patterns are skipped; icons are not drawn in this cut. Text
+The archive carries no style, so `--style` wins when given; otherwise the viewer
+reads `<archive-stem>.style.json`, then `style.json`, beside the archive, and
+falls back to a small bundled OpenMapTiles-schema style when neither exists. A
+style gives the opening center and zoom, background, fill and line layers, and
+symbol text layers. Glyph PBFs, sprites and fill patterns are skipped; icons are
+not drawn in this cut. Text
 labels take the host font stack through the system font database, fall back to
 the host sans-serif, and warn once on stderr when Noto Sans is missing. Point and
 line labels get halo and collision placement. Point labels stay screen-upright

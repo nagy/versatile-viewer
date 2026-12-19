@@ -135,18 +135,31 @@ impl Map {
     /// Open a `PMTiles` archive and its sidecar style.
     ///
     /// The style is the explicit `style` when given; otherwise the reader looks
-    /// for `<archive-stem>.style.json`, then `style.json`, beside the archive.
+    /// for `<archive-stem>.style.json`, then `style.json`, beside the archive,
+    /// and falls back to the bundled `OpenMapTiles` style when neither exists.
     ///
     /// # Errors
     ///
     /// The function errors when the archive is not a vector `PMTiles` v3 file, no
     /// style exists, or the style JSON is malformed.
     pub fn open(path: &Path, style: Option<&Path>) -> Result<Self, MapError> {
+        let sidecar = if style.is_none() {
+            find_style(path)
+        } else {
+            None
+        };
+        let using_default = style.is_none() && sidecar.is_none();
         let style_path = match style {
             Some(style) => style.to_path_buf(),
-            None => find_style(path)
-                .ok_or_else(|| MapError::MissingStyle(path.display().to_string()))?,
+            None => match sidecar {
+                Some(sidecar) => sidecar,
+                None => default_style_path()
+                    .ok_or_else(|| MapError::MissingStyle(path.display().to_string()))?,
+            },
         };
+        if using_default {
+            tracing::info!(style = %style_path.display(), "map default style");
+        }
         let archive = Archive::open(path)?;
         let style = Style::open(&style_path)?;
         let header = *archive.header();
@@ -608,8 +621,8 @@ fn label_screen_rect(label: &Label, origin: (f64, f64), scale: f64, map_angle: f
     for (x, y) in corners {
         let rotated_x = x * cos_t - y * sin_t;
         let rotated_y = x * sin_t + y * cos_t;
-        let px = anchor_x + (label.offset.0 + rotated_x) * scale;
-        let py = anchor_y + (label.offset.1 + rotated_y) * scale;
+        let px = anchor_x + label.offset.0 + rotated_x;
+        let py = anchor_y + label.offset.1 + rotated_y;
         min_x = min_x.min(px);
         min_y = min_y.min(py);
         max_x = max_x.max(px);
@@ -639,13 +652,11 @@ fn emit_label(
         glyphs: Arc::clone(&label.glyphs),
     };
     let transform = |dx_px: f64, dy_px: f64| {
-        let offset = (
-            label.offset.0 + dx_px / scale,
-            label.offset.1 + dy_px / scale,
-        );
+        let offset = (label.offset.0 + dx_px, label.offset.1 + dy_px);
         let screen_angle = label_screen_angle(label, map_angle);
         Affine::translate(anchor)
             * Affine::rotate(-map_angle)
+            * Affine::scale(1.0 / scale)
             * Affine::translate(offset)
             * Affine::rotate(screen_angle)
     };
@@ -740,6 +751,23 @@ fn translated_path(path: &BezPath, dx: f64, dy: f64) -> BezPath {
         }
     }
     out
+}
+
+const DEFAULT_STYLE: Option<&str> = option_env!("VV_DEFAULT_STYLE");
+
+/// The style the viewer falls back to when the archive carries none.
+///
+/// The packaged build bakes the store path in through `VV_DEFAULT_STYLE`; a
+/// direct build reads the repository copy beside the workspace.
+fn default_style_path() -> Option<PathBuf> {
+    if let Some(path) = DEFAULT_STYLE {
+        let path = PathBuf::from(path);
+        if path.is_file() {
+            return Some(path);
+        }
+    }
+    let dev = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../nix/vv-default-style.json");
+    dev.is_file().then_some(dev)
 }
 
 fn find_style(path: &Path) -> Option<PathBuf> {
@@ -990,6 +1018,18 @@ mod tests {
     }
 
     #[test]
+    fn map_open_falls_back_to_the_default_style() {
+        if default_style_path().is_none() {
+            eprintln!("no default style file, so the fallback is skipped");
+            return;
+        }
+        let (dir, _map) = test_map();
+        std::fs::remove_file(dir.path().join("test.style.json")).expect("remove sidecar");
+        let map = Map::open(&dir.path().join("test.pmtiles"), None).expect("default style opens");
+        assert!(map.inner.style.layer_count() >= 8);
+    }
+
+    #[test]
     fn a_primitive_rebases_into_origin_local_coordinates() {
         let origin = (133.031_25, 87.656_25);
         let point = (133.061_25, 87.676_625);
@@ -1122,12 +1162,15 @@ mod tests {
             };
             *transform
         };
+        let inv_scale = 1.0 / 2_f64.powf(4.0 + 1.0);
         let [xx, yx, xy, yy, _, _] = transform(&flat).as_coeffs();
-        assert!((xx - 1.0).abs() < 1e-9 && yy == xx && yx.abs() < 1e-9 && xy.abs() < 1e-9);
+        assert!((xx - inv_scale).abs() < 1e-9);
+        assert!((yy - inv_scale).abs() < 1e-9);
+        assert!(yx.abs() < 1e-9 && xy.abs() < 1e-9);
         let cancel = Affine::rotate(90_f64.to_radians()) * transform(&turned);
         let [xx, yx, xy, yy, _, _] = cancel.as_coeffs();
-        assert!((xx - 1.0).abs() < 1e-9);
-        assert!((yy - 1.0).abs() < 1e-9);
+        assert!((xx - inv_scale).abs() < 1e-9);
+        assert!((yy - inv_scale).abs() < 1e-9);
         assert!(yx.abs() < 1e-9 && xy.abs() < 1e-9);
     }
 
@@ -1210,9 +1253,13 @@ mod tests {
         let Primitive::Glyphs { transform, .. } = &turned[0] else {
             panic!("a line label stays a glyph run");
         };
+        let inv_scale = 1.0 / 2_f64.powf(4.0 + 1.0);
         let [xx, yx, xy, yy, _, _] = transform.as_coeffs();
         assert!(
-            (xx - 1.0).abs() < 1e-9 && yy == xx && yx.abs() < 1e-9 && xy.abs() < 1e-9,
+            (xx - inv_scale).abs() < 1e-9
+                && (yy - inv_scale).abs() < 1e-9
+                && yx.abs() < 1e-9
+                && xy.abs() < 1e-9,
             "a horizontal road turned 90 degrees keeps its screen orientation with the line"
         );
     }

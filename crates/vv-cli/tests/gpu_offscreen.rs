@@ -6240,7 +6240,7 @@ fn a_pmtiles_map_draws_labels_and_rotates_them_upright() {
     let mut feature = Vec::new();
     packed(&mut feature, 2, &[0, 0]);
     varint_field(&mut feature, 3, 1);
-    packed(&mut feature, 4, &[9, zigzag(2048), zigzag(3072)]);
+    packed(&mut feature, 4, &[9, zigzag(2050), zigzag(2048)]);
     let mut value = Vec::new();
     field(&mut value, 1, b"Label");
     let mut layer = Vec::new();
@@ -6275,7 +6275,7 @@ fn a_pmtiles_map_draws_labels_and_rotates_them_upright() {
     header[98] = 1;
     header[99] = 1;
     header[100] = 0;
-    header[101] = 0;
+    header[101] = 19;
     header[102..106].copy_from_slice(&(-1_800_000_000_i32).to_le_bytes());
     header[106..110].copy_from_slice(&(-850_000_000_i32).to_le_bytes());
     header[110..114].copy_from_slice(&1_800_000_000_i32.to_le_bytes());
@@ -6287,7 +6287,7 @@ fn a_pmtiles_map_draws_labels_and_rotates_them_upright() {
     let dir = tempfile::tempdir().expect("a temp dir");
     let path = dir.path().join("labels.pmtiles");
     std::fs::write(&path, archive).expect("write archive");
-    let style = r##"{"layers":[
+    let style = r##"{"zoom":9,"layers":[
       {"id":"bg","type":"background","paint":{"background-color":"#102030"}},
       {"id":"place","type":"symbol","source-layer":"place",
        "layout":{"text-field":"{name}","text-size":18,"text-font":["Noto Sans Regular"]},
@@ -6322,7 +6322,7 @@ fn a_pmtiles_map_draws_labels_and_rotates_them_upright() {
     let mut last = None;
     for _ in 0..600 {
         let frame = shot_frame_at(&canvas, &mut viewer, &mut host, 0.016);
-        if yellow_near(&frame, 400, 428, 30) {
+        if yellow_near(&frame, 528, 300, 40) {
             labelled = true;
             break;
         }
@@ -6332,7 +6332,7 @@ fn a_pmtiles_map_draws_labels_and_rotates_them_upright() {
     assert!(
         labelled,
         "the label paints near its anchor; last sample {:?}",
-        last.map(|frame| frame.at(400, 428))
+        last.map(|frame| frame.at(528, 300))
     );
 
     viewer.handle_event(
@@ -6368,7 +6368,7 @@ fn a_pmtiles_map_draws_labels_and_rotates_them_upright() {
     let mut turned = false;
     for _ in 0..600 {
         let frame = shot_frame_at(&canvas, &mut viewer, &mut host, 0.016);
-        if yellow_near(&frame, 272, 300, 30) {
+        if yellow_near(&frame, 400, 428, 40) {
             turned = true;
             break;
         }
