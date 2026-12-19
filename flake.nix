@@ -127,7 +127,11 @@
                 ];
               };
               config = evaluated.config.environment.etc."xdg/vv/converters.toml".source;
+              hasNoto = lib.any (
+                package: lib.hasPrefix "noto-fonts" (package.name or "")
+              ) evaluated.config.fonts.packages;
             in
+            assert hasNoto;
             pkgs.runCommand "vv-nixos-module-check" { } ''
               grep -F 'slots = 2' ${config}
               grep -F 'background = "#ffffff"' ${config}

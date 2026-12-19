@@ -1,10 +1,11 @@
 //! The `MapLibre` style subset the vector map draws.
 //!
-//! Only background, fill and line layers are read. Symbol layers, glyphs,
-//! sprites and fill patterns are skipped; the geometry painter stays small and
-//! file-only. The parser keeps the filters and zoom expressions the `OpenMapTiles`
-//! style uses, including legacy `["in", "class", ...]` filters and
-//! `{ "stops": [...] }` property functions.
+//! Background, fill and line layers are read as geometry, and symbol layers are
+//! read for their text runs. Glyph PBFs, sprites and fill patterns stay skipped;
+//! font faces come from the host through [`crate::map_label`]. The parser keeps
+//! the filters and zoom expressions the `OpenMapTiles` style uses, including
+//! legacy `["in", "class", ...]` filters and `{ "stops": [...] }` property
+//! functions.
 
 use derive_more::{Display, Error, From};
 use kurbo::{Affine, BezPath, Cap, Join};
@@ -12,6 +13,7 @@ use serde_json::Value as Json;
 
 use crate::{
     draw::Color,
+    map_label::{self, Anchor, Label as MapLabel, MapFont, TextCase},
     mvt::{Feature, Geometry, Layer as SourceLayer, Tile, Value as SourceValue},
     scene::{FillRule, Paint, Primitive},
 };
@@ -35,6 +37,7 @@ pub enum StyleError {
 pub struct Style {
     background: Option<Expr>,
     layers: Vec<Layer>,
+    symbols: Vec<SymbolLayer>,
     center: Option<(f64, f64)>,
     zoom: Option<f64>,
 }
@@ -60,6 +63,33 @@ struct Layer {
 enum Kind {
     Fill,
     Line,
+}
+
+/// One symbol layer reduced to the text run its features place.
+#[derive(Debug, Clone)]
+struct SymbolLayer {
+    source: String,
+    filter: Option<Filter>,
+    min_zoom: f64,
+    max_zoom: f64,
+    order: f64,
+    text_field: Expr,
+    font: Option<MapFont>,
+    size: Expr,
+    color: Expr,
+    opacity: Expr,
+    halo_color: Option<Expr>,
+    halo_width: Expr,
+    anchor: Expr,
+    offset: Expr,
+    max_width: Expr,
+    line_height: Expr,
+    letter_spacing: Expr,
+    transform: Expr,
+    placement: Expr,
+    spacing: Expr,
+    sort_key: Option<Expr>,
+    padding: Expr,
 }
 
 impl Style {
@@ -93,6 +123,7 @@ impl Style {
         let mut parsed = Self {
             background: None,
             layers: Vec::new(),
+            symbols: Vec::new(),
             center,
             zoom,
         };
@@ -119,6 +150,10 @@ impl Style {
             {
                 self.background = Some(expr);
             }
+            return;
+        }
+        if kind_name == "symbol" {
+            self.add_symbol_layer(layer);
             return;
         }
         let kind = match kind_name {
@@ -224,6 +259,186 @@ impl Style {
             dash,
             cap,
             join,
+        });
+    }
+
+    #[allow(clippy::too_many_lines)]
+    fn add_symbol_layer(&mut self, layer: &Json) {
+        let id = layer
+            .get("id")
+            .and_then(Json::as_str)
+            .unwrap_or("<unnamed>");
+        if layer
+            .get("layout")
+            .and_then(|l| l.get("visibility"))
+            .and_then(Json::as_str)
+            == Some("none")
+        {
+            return;
+        }
+        let Some(source_layer) = layer.get("source-layer").and_then(Json::as_str) else {
+            return;
+        };
+        let Some(layout) = layer.get("layout").and_then(Json::as_object) else {
+            return;
+        };
+        let Some(text_field) = layout.get("text-field").and_then(Expr::parse) else {
+            return;
+        };
+        let filter = match layer.get("filter") {
+            Some(value) => {
+                let Some(filter) = Filter::parse(value) else {
+                    tracing::debug!(layer = id, "style layer skipped: unsupported filter");
+                    return;
+                };
+                Some(filter)
+            }
+            None => None,
+        };
+        let paint = layer.get("paint").and_then(Json::as_object);
+        let Some(size) = property_expr(Some(layout), "text-size", Expr::Lit(Data::Number(16.0)))
+        else {
+            tracing::debug!(layer = id, "style layer skipped: bad text-size");
+            return;
+        };
+        let Some(color) = property_expr(
+            paint,
+            "text-color",
+            Expr::Lit(Data::String("#000000".to_owned())),
+        ) else {
+            tracing::debug!(layer = id, "style layer skipped: bad text-color");
+            return;
+        };
+        let Some(opacity) = property_expr(paint, "text-opacity", Expr::Lit(Data::Number(1.0)))
+        else {
+            tracing::debug!(layer = id, "style layer skipped: bad text-opacity");
+            return;
+        };
+        let Some(halo_color) = optional_property_expr(paint, "text-halo-color") else {
+            tracing::debug!(layer = id, "style layer skipped: bad text-halo-color");
+            return;
+        };
+        let Some(halo_width) =
+            property_expr(paint, "text-halo-width", Expr::Lit(Data::Number(0.0)))
+        else {
+            tracing::debug!(layer = id, "style layer skipped: bad text-halo-width");
+            return;
+        };
+        let Some(anchor) = property_expr(
+            Some(layout),
+            "text-anchor",
+            Expr::Lit(Data::String("center".to_owned())),
+        ) else {
+            tracing::debug!(layer = id, "style layer skipped: bad text-anchor");
+            return;
+        };
+        let Some(offset) = property_expr(
+            Some(layout),
+            "text-offset",
+            Expr::Lit(Data::Array(vec![Data::Number(0.0), Data::Number(0.0)])),
+        ) else {
+            tracing::debug!(layer = id, "style layer skipped: bad text-offset");
+            return;
+        };
+        let Some(max_width) = property_expr(
+            Some(layout),
+            "text-max-width",
+            Expr::Lit(Data::Number(10.0)),
+        ) else {
+            tracing::debug!(layer = id, "style layer skipped: bad text-max-width");
+            return;
+        };
+        let Some(line_height) = property_expr(
+            Some(layout),
+            "text-line-height",
+            Expr::Lit(Data::Number(1.2)),
+        ) else {
+            tracing::debug!(layer = id, "style layer skipped: bad text-line-height");
+            return;
+        };
+        let Some(letter_spacing) = property_expr(
+            Some(layout),
+            "text-letter-spacing",
+            Expr::Lit(Data::Number(0.0)),
+        ) else {
+            tracing::debug!(layer = id, "style layer skipped: bad text-letter-spacing");
+            return;
+        };
+        let Some(transform) = property_expr(
+            Some(layout),
+            "text-transform",
+            Expr::Lit(Data::String("none".to_owned())),
+        ) else {
+            tracing::debug!(layer = id, "style layer skipped: bad text-transform");
+            return;
+        };
+        let Some(placement) = property_expr(
+            Some(layout),
+            "symbol-placement",
+            Expr::Lit(Data::String("point".to_owned())),
+        ) else {
+            tracing::debug!(layer = id, "style layer skipped: bad symbol-placement");
+            return;
+        };
+        let Some(spacing) = property_expr(
+            Some(layout),
+            "symbol-spacing",
+            Expr::Lit(Data::Number(250.0)),
+        ) else {
+            tracing::debug!(layer = id, "style layer skipped: bad symbol-spacing");
+            return;
+        };
+        let Some(sort_key) = optional_property_expr(Some(layout), "symbol-sort-key") else {
+            tracing::debug!(layer = id, "style layer skipped: bad symbol-sort-key");
+            return;
+        };
+        let Some(padding) =
+            property_expr(Some(layout), "text-padding", Expr::Lit(Data::Number(2.0)))
+        else {
+            tracing::debug!(layer = id, "style layer skipped: bad text-padding");
+            return;
+        };
+        let font_names = layout
+            .get("text-font")
+            .and_then(Json::as_array)
+            .map(|values| {
+                values
+                    .iter()
+                    .filter_map(Json::as_str)
+                    .map(str::to_owned)
+                    .collect::<Vec<_>>()
+            })
+            .unwrap_or_default();
+        let font = map_label::resolve_font_stack(&font_names);
+        let order = layer
+            .get("order")
+            .and_then(Json::as_f64)
+            .unwrap_or(self.symbols.len() as f64);
+        let min_zoom = layer.get("minzoom").and_then(Json::as_f64).unwrap_or(0.0);
+        let max_zoom = layer.get("maxzoom").and_then(Json::as_f64).unwrap_or(24.0);
+        self.symbols.push(SymbolLayer {
+            source: source_layer.to_owned(),
+            filter,
+            min_zoom,
+            max_zoom,
+            order,
+            text_field,
+            font,
+            size,
+            color,
+            opacity,
+            halo_color,
+            halo_width,
+            anchor,
+            offset,
+            max_width,
+            line_height,
+            letter_spacing,
+            transform,
+            placement,
+            spacing,
+            sort_key,
+            padding,
         });
     }
 
@@ -341,6 +556,52 @@ impl Style {
             }
         }
     }
+
+    /// Collect the text-label candidates of one decoded tile.
+    ///
+    /// Coordinates land in world-zero units and sizes in surface units at the
+    /// frame's `scale`, so the map can place the candidates upright and reject
+    /// overlaps across the tile boundaries.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn paint_symbols(
+        &self,
+        tile: &Tile,
+        tile_zoom: u8,
+        x: u32,
+        y: u32,
+        zoom: f64,
+        scale: f64,
+        out: &mut Vec<MapLabel>,
+    ) {
+        for layer in &self.symbols {
+            paint_symbol_layer(layer, tile, tile_zoom, x, y, zoom, scale, out);
+        }
+    }
+}
+
+fn property_expr(
+    object: Option<&serde_json::Map<String, Json>>,
+    key: &str,
+    default: Expr,
+) -> Option<Expr> {
+    match object.and_then(|object| object.get(key)) {
+        None => Some(default),
+        Some(value) => Expr::parse(value),
+    }
+}
+
+#[allow(
+    clippy::option_option,
+    reason = "the outer None refuses a bad expression and the inner None names a missing key"
+)]
+fn optional_property_expr(
+    object: Option<&serde_json::Map<String, Json>>,
+    key: &str,
+) -> Option<Option<Expr>> {
+    match object.and_then(|object| object.get(key)) {
+        None => Some(None),
+        Some(value) => Expr::parse(value).map(Some),
+    }
 }
 
 fn parse_cap(value: Option<&Json>) -> Cap {
@@ -359,6 +620,244 @@ fn parse_join(value: Option<&Json>) -> Join {
     }
 }
 
+#[allow(clippy::too_many_arguments, clippy::too_many_lines)]
+fn paint_symbol_layer(
+    layer: &SymbolLayer,
+    tile: &Tile,
+    tile_zoom: u8,
+    x: u32,
+    y: u32,
+    zoom: f64,
+    scale: f64,
+    out: &mut Vec<MapLabel>,
+) {
+    if scale <= 0.0 || zoom < layer.min_zoom || zoom >= layer.max_zoom {
+        return;
+    }
+    let Some(font) = layer.font.as_ref() else {
+        return;
+    };
+    let Some(source_layer) = tile.layer(&layer.source) else {
+        return;
+    };
+    let tile_span = 256.0 / 2_f64.powi(i32::from(tile_zoom));
+    let place = (
+        f64::from(x) * tile_span,
+        f64::from(y) * tile_span,
+        tile_span,
+    );
+    let extent = f64::from(source_layer.extent);
+    for feature in &source_layer.features {
+        if !layer.accepts(source_layer, feature, zoom) {
+            continue;
+        }
+        let ctx = Eval {
+            zoom,
+            layer: Some(source_layer),
+            feature: Some(feature),
+        };
+        let text = layer.text_field.eval(&ctx).text();
+        let text = text.trim();
+        if text.is_empty() {
+            continue;
+        }
+        let Some(color) = layer
+            .color
+            .eval(&ctx)
+            .as_text()
+            .and_then(|text| parse_color(&text))
+        else {
+            continue;
+        };
+        let opacity = layer.opacity.eval(&ctx).as_f64().unwrap_or(1.0);
+        let color = apply_opacity(color, opacity);
+        if color.a == 0 {
+            continue;
+        }
+        let halo_width = layer.halo_width.eval(&ctx).as_f64().unwrap_or(0.0);
+        let halo_width_px = if halo_width.is_finite() && halo_width > 0.0 {
+            halo_width.min(32.0) as f32
+        } else {
+            0.0
+        };
+        let halo = layer
+            .halo_color
+            .as_ref()
+            .and_then(|expr| {
+                expr.eval(&ctx)
+                    .as_text()
+                    .and_then(|text| parse_color(&text))
+            })
+            .map(|color| apply_opacity(color, opacity))
+            .filter(|color| color.a != 0);
+        let halo = if halo_width_px > 0.0 { halo } else { None };
+        let size_px = layer.size.eval(&ctx).as_f64().unwrap_or(16.0);
+        let max_width = layer.max_width.eval(&ctx).as_f64().unwrap_or(10.0);
+        let line_height = layer.line_height.eval(&ctx).as_f64().unwrap_or(1.2);
+        let letter_spacing = layer.letter_spacing.eval(&ctx).as_f64().unwrap_or(0.0);
+        let anchor = layer
+            .anchor
+            .eval(&ctx)
+            .as_text()
+            .and_then(|text| Anchor::parse(&text))
+            .unwrap_or(Anchor::Center);
+        let case = layer
+            .transform
+            .eval(&ctx)
+            .as_text()
+            .and_then(|text| TextCase::parse(&text))
+            .unwrap_or(TextCase::None);
+        let offset = layer
+            .offset
+            .eval(&ctx)
+            .as_numbers()
+            .map_or([0.0, 0.0], |values| {
+                if values.len() >= 2 {
+                    [values[0], values[1]]
+                } else {
+                    [0.0, 0.0]
+                }
+            });
+        let padding_px = layer.padding.eval(&ctx).as_f64().unwrap_or(2.0).max(0.0);
+        let sort_key = layer
+            .sort_key
+            .as_ref()
+            .and_then(|expr| expr.eval(&ctx).as_f64())
+            .unwrap_or(0.0);
+        let Some(layout) = map_label::layout_text(
+            font,
+            text,
+            size_px,
+            scale,
+            max_width,
+            line_height,
+            letter_spacing,
+            anchor,
+            case,
+        ) else {
+            continue;
+        };
+        let size_surface = f64::from(layout.size);
+        let offset_surface = (offset[0] * size_surface, offset[1] * size_surface);
+        let make_label = |anchor: (f64, f64), angle: f64, follow_line: bool| MapLabel {
+            layer_order: layer.order,
+            sort_key,
+            anchor,
+            angle,
+            follow_line,
+            glyphs: std::sync::Arc::clone(&layout.glyphs),
+            size: layout.size,
+            font: std::sync::Arc::clone(&font.bytes),
+            face: font.face,
+            bounds: layout.bounds,
+            offset: offset_surface,
+            color,
+            halo,
+            halo_width_px,
+            padding_px,
+            text: text.to_owned(),
+        };
+        let placement = layer.placement.eval(&ctx).text();
+        if placement == "line" {
+            let Geometry::Lines(lines) = &feature.geometry else {
+                continue;
+            };
+            let spacing_px = layer
+                .spacing
+                .eval(&ctx)
+                .as_f64()
+                .filter(|value| value.is_finite() && *value > 0.0)
+                .unwrap_or(250.0);
+            let spacing_surface = spacing_px / scale;
+            let width = (layout.bounds.2 - layout.bounds.0).max(0.0);
+            for line in lines {
+                if line.len() < 2 {
+                    continue;
+                }
+                let points: Vec<(f64, f64)> = line
+                    .iter()
+                    .map(|point| point_in_world(*point, extent, place))
+                    .collect();
+                let mut lengths = Vec::with_capacity(points.len() - 1);
+                let mut total = 0.0;
+                for pair in points.windows(2) {
+                    let dx = pair[1].0 - pair[0].0;
+                    let dy = pair[1].1 - pair[0].1;
+                    let len = dx.hypot(dy);
+                    lengths.push(len);
+                    total += len;
+                }
+                if total <= 0.0 || total < width {
+                    continue;
+                }
+                let count = ((total / spacing_surface).floor() as usize).clamp(1, 64);
+                for index in 0..count {
+                    let t = if count == 1 {
+                        0.5
+                    } else {
+                        (index as f64 + 0.5) / count as f64
+                    };
+                    let Some((point, mut angle)) = sample_line(&points, &lengths, t * total) else {
+                        continue;
+                    };
+                    if angle > std::f64::consts::FRAC_PI_2 || angle <= -std::f64::consts::FRAC_PI_2
+                    {
+                        angle -= std::f64::consts::PI;
+                    }
+                    out.push(make_label(point, angle, true));
+                }
+            }
+        } else {
+            match &feature.geometry {
+                Geometry::Points(points) => {
+                    for point in points {
+                        let world = point_in_world(*point, extent, place);
+                        out.push(make_label(world, 0.0, false));
+                    }
+                }
+                Geometry::Polygons(rings) => {
+                    let Some(ring) = rings.first() else {
+                        continue;
+                    };
+                    if ring.is_empty() {
+                        continue;
+                    }
+                    let mut center = (0.0, 0.0);
+                    for point in ring {
+                        let world = point_in_world(*point, extent, place);
+                        center.0 += world.0;
+                        center.1 += world.1;
+                    }
+                    let n = ring.len() as f64;
+                    out.push(make_label((center.0 / n, center.1 / n), 0.0, false));
+                }
+                Geometry::Lines(_) => {}
+            }
+        }
+    }
+}
+
+fn sample_line(points: &[(f64, f64)], lengths: &[f64], dist: f64) -> Option<((f64, f64), f64)> {
+    let mut remaining = dist.max(0.0);
+    for (index, &len) in lengths.iter().enumerate() {
+        if remaining <= len || index + 1 == lengths.len() {
+            let t = if len > 0.0 {
+                (remaining / len).clamp(0.0, 1.0)
+            } else {
+                0.0
+            };
+            let a = points[index];
+            let b = points[index + 1];
+            return Some((
+                (a.0 + (b.0 - a.0) * t, a.1 + (b.1 - a.1) * t),
+                (b.1 - a.1).atan2(b.0 - a.0),
+            ));
+        }
+        remaining -= len;
+    }
+    None
+}
+
 impl Layer {
     fn accepts(&self, source: &SourceLayer, feature: &Feature, zoom: f64) -> bool {
         let geometry_ok = match self.kind {
@@ -368,6 +867,18 @@ impl Layer {
         if !geometry_ok {
             return false;
         }
+        self.filter.as_ref().is_none_or(|filter| {
+            filter.matches(Eval {
+                zoom,
+                layer: Some(source),
+                feature: Some(feature),
+            })
+        })
+    }
+}
+
+impl SymbolLayer {
+    fn accepts(&self, source: &SourceLayer, feature: &Feature, zoom: f64) -> bool {
         self.filter.as_ref().is_none_or(|filter| {
             filter.matches(Eval {
                 zoom,
@@ -611,6 +1122,23 @@ impl Data {
         }
     }
 
+    fn as_text(&self) -> Option<String> {
+        match self {
+            Self::String(value) => Some(value.clone()),
+            Self::Null | Self::Bool(_) | Self::Number(_) | Self::Array(_) => None,
+        }
+    }
+
+    fn text(&self) -> String {
+        match self {
+            Self::String(value) => value.clone(),
+            Self::Number(value) => format!("{value}"),
+            Self::Bool(value) => value.to_string(),
+            Self::Null => String::new(),
+            Self::Array(values) => values.iter().map(Self::text).collect(),
+        }
+    }
+
     fn truthy(&self) -> bool {
         match self {
             Self::Null => false,
@@ -682,6 +1210,9 @@ enum Expr {
         fallback: Box<Self>,
     },
     Coalesce(Vec<Self>),
+    Concat(Vec<Self>),
+    ToStr(Box<Self>),
+    Format(Vec<Self>),
     ToNumber(Box<Self>),
     Legacy {
         base: f64,
@@ -700,12 +1231,50 @@ enum Compare {
     Ge,
 }
 
+fn parse_template(text: &str) -> Expr {
+    if !(text.contains('{') && text.contains('}')) {
+        return Expr::Lit(Data::String(text.to_owned()));
+    }
+    let mut parts = Vec::new();
+    let mut literal = String::new();
+    let mut rest = text;
+    let mut found = false;
+    while let Some(open) = rest.find('{') {
+        let Some(close_rel) = rest[open + 1..].find('}') else {
+            break;
+        };
+        let close = open + 1 + close_rel;
+        let key = &rest[open + 1..close];
+        if key.is_empty() || key.contains('{') || key.contains('}') {
+            break;
+        }
+        literal.push_str(&rest[..open]);
+        if !literal.is_empty() {
+            parts.push(Expr::Lit(Data::String(std::mem::take(&mut literal))));
+        }
+        parts.push(Expr::Get(key.to_owned()));
+        rest = &rest[close + 1..];
+        found = true;
+    }
+    if !found {
+        return Expr::Lit(Data::String(text.to_owned()));
+    }
+    literal.push_str(rest);
+    if !literal.is_empty() {
+        parts.push(Expr::Lit(Data::String(std::mem::take(&mut literal))));
+    }
+    match parts.len() {
+        0 => Expr::Lit(Data::String(text.to_owned())),
+        1 => parts.remove(0),
+        _ => Expr::Concat(parts),
+    }
+}
+
 impl Expr {
     fn parse(value: &Json) -> Option<Self> {
         match value {
-            Json::Null | Json::Bool(_) | Json::Number(_) | Json::String(_) => {
-                Some(Self::Lit(Data::from_json(value)))
-            }
+            Json::Null | Json::Bool(_) | Json::Number(_) => Some(Self::Lit(Data::from_json(value))),
+            Json::String(text) => Some(parse_template(text)),
             Json::Object(object) => {
                 let stops = object.get("stops")?.as_array()?;
                 let base = object.get("base").and_then(Json::as_f64).unwrap_or(1.0);
@@ -846,6 +1415,24 @@ impl Expr {
             "coalesce" => Some(Self::Coalesce(
                 args.iter().map(Self::parse).collect::<Option<_>>()?,
             )),
+            "concat" => Some(Self::Concat(
+                args.iter().map(Self::parse).collect::<Option<_>>()?,
+            )),
+            "to-string" | "string" => Some(Self::ToStr(Box::new(arg(0)?))),
+            "format" => {
+                let mut parts = Vec::new();
+                for arg in args {
+                    if arg.is_object() {
+                        continue;
+                    }
+                    parts.push(Self::parse(arg)?);
+                }
+                Some(match parts.len() {
+                    0 => Self::Lit(Data::String(String::new())),
+                    1 => parts.remove(0),
+                    _ => Self::Format(parts),
+                })
+            }
             "to-number" => Some(Self::ToNumber(Box::new(arg(0)?))),
             _ => None,
         }
@@ -959,6 +1546,10 @@ impl Expr {
                 }
                 Data::Null
             }
+            Self::Concat(values) | Self::Format(values) => {
+                Data::String(values.iter().map(|value| value.eval(ctx).text()).collect())
+            }
+            Self::ToStr(value) => Data::String(value.eval(ctx).text()),
             Self::ToNumber(value) => match value.eval(ctx) {
                 Data::Number(number) => Data::Number(number),
                 Data::String(text) => text.parse::<f64>().map_or(Data::Null, Data::Number),
@@ -1488,5 +2079,94 @@ mod tests {
             }
         ));
         assert_eq!(style.background(0.0), Color::new(0x1a, 0x1a, 0x1a, 255));
+    }
+
+    #[test]
+    fn a_symbol_layer_places_point_text_with_style_properties() {
+        if crate::svg::sans_serif_face().is_none() {
+            eprintln!("no font resolves, so the label layout is skipped");
+            return;
+        }
+        let style = Style::parse(
+            r##"{"layers":[
+                {"id":"place","type":"symbol","source-layer":"place",
+                 "minzoom":3,
+                 "layout":{"text-field":["coalesce",["get","name:en"],["get","name"]],
+                   "text-size":{"base":1.2,"stops":[[0,10],[4,20]]},
+                   "text-anchor":"bottom","text-offset":[1,-1],"text-max-width":6,
+                   "text-transform":"uppercase"},
+                 "paint":{"text-color":"#ff0000","text-halo-color":"#ffffff",
+                   "text-halo-width":1.5}}
+            ]}"##,
+        )
+        .expect("style parses");
+        let tile = Tile {
+            layers: vec![SourceLayer {
+                name: "place".into(),
+                extent: 4096,
+                keys: vec!["name".into()],
+                values: vec![SourceValue::String("Paris".into())],
+                features: vec![Feature {
+                    tags: vec![0, 0],
+                    geometry: Geometry::Points(vec![[2048.0, 2048.0]]),
+                }],
+            }],
+        };
+        let mut out = Vec::new();
+        style.paint_symbols(&tile, 0, 0, 0, 4.0, 32.0, &mut out);
+        assert_eq!(out.len(), 1, "one point label lands");
+        let label = &out[0];
+        assert_eq!(label.text, "Paris");
+        assert!((label.anchor.0 - 128.0).abs() < 1e-9);
+        assert!((label.anchor.1 - 128.0).abs() < 1e-9);
+        assert!(!label.glyphs.is_empty());
+        assert_eq!(label.color, Color::new(255, 0, 0, 255));
+        assert_eq!(label.halo, Some(Color::new(255, 255, 255, 255)));
+        assert!(label.halo_width_px > 0.0);
+        assert!(label.size > 0.0);
+        assert!(label.offset.0 > 0.0 && label.offset.1 < 0.0);
+    }
+
+    #[test]
+    fn a_line_symbol_layer_places_spaced_labels_with_an_angle() {
+        if crate::svg::sans_serif_face().is_none() {
+            eprintln!("no font resolves, so the line label layout is skipped");
+            return;
+        }
+        let style = Style::parse(
+            r##"{"layers":[
+                {"id":"road","type":"symbol","source-layer":"road",
+                 "layout":{"symbol-placement":"line","symbol-spacing":80,
+                   "text-field":"{name}","text-size":12,"text-anchor":"center"},
+                 "paint":{"text-color":"#000000"}}
+            ]}"##,
+        )
+        .expect("style parses");
+        let tile = Tile {
+            layers: vec![SourceLayer {
+                name: "road".into(),
+                extent: 4096,
+                keys: vec!["name".into()],
+                values: vec![SourceValue::String("Main".into())],
+                features: vec![Feature {
+                    tags: vec![0, 0],
+                    geometry: Geometry::Lines(vec![vec![[0.0, 2048.0], [4096.0, 2048.0]]]),
+                }],
+            }],
+        };
+        let mut out = Vec::new();
+        style.paint_symbols(&tile, 12, 0, 0, 12.0, 8192.0, &mut out);
+        assert!(
+            out.len() >= 2,
+            "a 512 px road repeats labels every 80 px, got {}",
+            out.len()
+        );
+        for label in &out {
+            assert_eq!(label.text, "Main");
+            assert!(
+                label.angle.abs() < 1e-9,
+                "a horizontal road overflows no turn"
+            );
+        }
     }
 }

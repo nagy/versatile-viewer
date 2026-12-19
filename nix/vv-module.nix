@@ -133,6 +133,8 @@ in
 
   config = lib.mkIf cfg.enable {
     environment.systemPackages = [ cfg.package ];
+    # Map labels resolve the OpenMapTiles style's Noto Sans stack from the host.
+    fonts.packages = [ pkgs.noto-fonts ];
 
     environment.etc."xdg/vv/converters.toml".source = format.generate "vv-converters.toml" settings;
   };

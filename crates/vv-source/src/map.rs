@@ -9,7 +9,9 @@
 //! in `f64`. Map zoom follows the `MapLibre` convention, where one tile spans 512
 //! pixels at its own level, so the camera scale is `2^(zoom + 1)`. Tile levels
 //! are chosen from that zoom, clamped to the archive range, and vectors overzoom
-//! cleanly past the archive's deepest level.
+//! cleanly past the archive's deepest level. Geometry and text labels answer
+//! separate display lists: [`Map::scene`] draws the styled vectors and
+//! [`Map::labels`] places the symbol text across the requested tiles.
 
 use std::{
     collections::{HashMap, HashSet, VecDeque},
@@ -25,9 +27,10 @@ use kurbo::{Affine, BezPath, PathEl};
 
 use crate::{
     draw::Color,
+    map_label::Label,
     mvt::{self, Tile},
     pmtiles::{Archive, PmTilesError},
-    scene::{FillRule, Primitive, Stroke},
+    scene::{FillRule, GlyphRun, Paint, Primitive, Stroke},
     style::{Style, StyleError},
 };
 
@@ -93,8 +96,12 @@ struct Cache {
     styled: HashMap<TileKey, Arc<Styled>>,
 }
 
+type TileRect = (f64, f64, f64, f64);
+type SourceLabels = (TileKey, Vec<TileRect>);
+
 struct Styled {
     layers: Vec<(usize, Arc<[Primitive]>)>,
+    labels: Arc<[Label]>,
 }
 
 struct Inner {
@@ -389,6 +396,108 @@ impl Map {
         Arc::from(out)
     }
 
+    /// Place and emit the text labels of `keys`, rebased into `origin`-local
+    /// coordinates and kept upright against a map rotated by `angle_deg`.
+    ///
+    /// Labels are resolved across all requested tiles before collision runs, so
+    /// two labels from neighbouring tiles reject each other. Later style layers
+    /// win placement, and glyphs get an inverse map rotation around their own
+    /// anchor so the map turns under upright text.
+    #[must_use]
+    pub fn labels(
+        &self,
+        keys: &[TileKey],
+        zoom: f64,
+        origin: (f64, f64),
+        angle_deg: f32,
+    ) -> Arc<[Primitive]> {
+        let mut groups: Vec<SourceLabels> = Vec::new();
+        let mut by_source: HashMap<TileKey, usize> = HashMap::new();
+        for key in keys {
+            let Some(source) = self.resolve(*key) else {
+                continue;
+            };
+            let span = 256.0 / 2_f64.powi(i32::from(key.z));
+            let x0 = f64::from(key.x) * span;
+            let y0 = f64::from(key.y) * span;
+            let slot = if let Some(&slot) = by_source.get(&source) {
+                slot
+            } else {
+                let slot = groups.len();
+                groups.push((source, Vec::new()));
+                by_source.insert(source, slot);
+                slot
+            };
+            groups[slot].1.push((x0, y0, x0 + span, y0 + span));
+        }
+        let mut sources = Vec::new();
+        for (source, extents) in groups {
+            if let Some(styled) = self.styled_layers(source, zoom) {
+                sources.push((styled, extents));
+            }
+        }
+        let candidates: Vec<&Label> = sources
+            .iter()
+            .flat_map(|(styled, extents)| {
+                styled.labels.iter().filter(move |label| {
+                    let anchor = label.anchor;
+                    extents.iter().any(|rect| {
+                        anchor.0 >= rect.0
+                            && anchor.0 <= rect.2
+                            && anchor.1 >= rect.1
+                            && anchor.1 <= rect.3
+                    })
+                })
+            })
+            .collect();
+        if candidates.is_empty() {
+            return Arc::from(Vec::new());
+        }
+        let scale = 2_f64.powf(zoom + 1.0);
+        if !(scale.is_finite() && scale > 0.0) {
+            return Arc::from(Vec::new());
+        }
+        let angle_rad = f64::from(angle_deg).to_radians();
+        let mut order: Vec<usize> = (0..candidates.len()).collect();
+        order.sort_by(|&a, &b| {
+            let left = candidates[a];
+            let right = candidates[b];
+            right
+                .layer_order
+                .total_cmp(&left.layer_order)
+                .then_with(|| left.sort_key.total_cmp(&right.sort_key))
+                .then_with(|| a.cmp(&b))
+        });
+        let mut placed: Vec<&Label> = Vec::new();
+        let mut rects: Vec<TileRect> = Vec::new();
+        let mut dedupe = HashSet::new();
+        for index in order {
+            let label = candidates[index];
+            let key = (
+                label.text.clone(),
+                (label.anchor.0 * 1e5).round() as i64,
+                (label.anchor.1 * 1e5).round() as i64,
+                label.layer_order.to_bits(),
+            );
+            if !dedupe.insert(key) {
+                continue;
+            }
+            let rect = label_screen_rect(label, origin, scale, angle_rad);
+            if rects.iter().any(|other| {
+                other.0 <= rect.2 && rect.0 <= other.2 && other.1 <= rect.3 && rect.1 <= other.3
+            }) {
+                continue;
+            }
+            rects.push(rect);
+            placed.push(label);
+        }
+        let mut out = Vec::with_capacity(placed.len() * 2);
+        for label in placed.into_iter().rev() {
+            emit_label(label, origin, scale, angle_rad, &mut out);
+        }
+        Arc::from(out)
+    }
+
     /// The tile whose geometry stands in for `key`: the tile itself when cached,
     /// otherwise its nearest cached ancestor down to the archive's floor.
     fn resolve(&self, key: TileKey) -> Option<TileKey> {
@@ -443,7 +552,14 @@ impl Map {
                 layers.push((index, Arc::from(primitives)));
             }
         }
-        let styled = Arc::new(Styled { layers });
+        let mut labels = Vec::new();
+        self.inner
+            .style
+            .paint_symbols(&tile, key.z, key.x, key.y, zoom, scale, &mut labels);
+        let styled = Arc::new(Styled {
+            layers,
+            labels: Arc::from(labels),
+        });
         let mut cache = self.inner.cache.lock().ok()?;
         if cache.styled_zoom != Some(zoom_bits) {
             cache.styled_zoom = Some(zoom_bits);
@@ -452,6 +568,113 @@ impl Map {
         cache.styled.insert(key, Arc::clone(&styled));
         Some(styled)
     }
+}
+
+fn upright_angle(mut angle: f64) -> f64 {
+    let turn = std::f64::consts::TAU;
+    angle = angle.rem_euclid(turn);
+    if angle > std::f64::consts::PI {
+        angle -= turn;
+    }
+    if angle > std::f64::consts::FRAC_PI_2 {
+        angle -= std::f64::consts::PI;
+    } else if angle <= -std::f64::consts::FRAC_PI_2 {
+        angle += std::f64::consts::PI;
+    }
+    angle
+}
+
+fn label_screen_angle(label: &Label, map_angle: f64) -> f64 {
+    if label.follow_line {
+        upright_angle(label.angle + map_angle)
+    } else {
+        0.0
+    }
+}
+
+fn label_screen_rect(label: &Label, origin: (f64, f64), scale: f64, map_angle: f64) -> TileRect {
+    let (sin, cos) = map_angle.sin_cos();
+    let local_x = label.anchor.0 - origin.0;
+    let local_y = label.anchor.1 - origin.1;
+    let anchor_x = (local_x * cos - local_y * sin) * scale;
+    let anchor_y = (local_x * sin + local_y * cos) * scale;
+    let (sin_t, cos_t) = label_screen_angle(label, map_angle).sin_cos();
+    let (x0, y0, x1, y1) = label.bounds;
+    let corners = [(x0, y0), (x1, y0), (x1, y1), (x0, y1)];
+    let mut min_x = f64::INFINITY;
+    let mut min_y = f64::INFINITY;
+    let mut max_x = f64::NEG_INFINITY;
+    let mut max_y = f64::NEG_INFINITY;
+    for (x, y) in corners {
+        let rotated_x = x * cos_t - y * sin_t;
+        let rotated_y = x * sin_t + y * cos_t;
+        let px = anchor_x + (label.offset.0 + rotated_x) * scale;
+        let py = anchor_y + (label.offset.1 + rotated_y) * scale;
+        min_x = min_x.min(px);
+        min_y = min_y.min(py);
+        max_x = max_x.max(px);
+        max_y = max_y.max(py);
+    }
+    let halo = if label.halo.is_some() {
+        f64::from(label.halo_width_px)
+    } else {
+        0.0
+    };
+    let pad = label.padding_px + halo;
+    (min_x - pad, min_y - pad, max_x + pad, max_y + pad)
+}
+
+fn emit_label(
+    label: &Label,
+    origin: (f64, f64),
+    scale: f64,
+    map_angle: f64,
+    out: &mut Vec<Primitive>,
+) {
+    let anchor = (label.anchor.0 - origin.0, label.anchor.1 - origin.1);
+    let run = || GlyphRun {
+        font: Arc::clone(&label.font),
+        face: label.face,
+        size: label.size,
+        glyphs: Arc::clone(&label.glyphs),
+    };
+    let transform = |dx_px: f64, dy_px: f64| {
+        let offset = (
+            label.offset.0 + dx_px / scale,
+            label.offset.1 + dy_px / scale,
+        );
+        let screen_angle = label_screen_angle(label, map_angle);
+        Affine::translate(anchor)
+            * Affine::rotate(-map_angle)
+            * Affine::translate(offset)
+            * Affine::rotate(screen_angle)
+    };
+    if let Some(halo) = label.halo {
+        let radius = f64::from(label.halo_width_px);
+        let diagonal = std::f64::consts::FRAC_1_SQRT_2 * radius;
+        let directions = [
+            (radius, 0.0),
+            (-radius, 0.0),
+            (0.0, radius),
+            (0.0, -radius),
+            (diagonal, diagonal),
+            (-diagonal, diagonal),
+            (diagonal, -diagonal),
+            (-diagonal, -diagonal),
+        ];
+        for (dx, dy) in directions {
+            out.push(Primitive::Glyphs {
+                run: run(),
+                transform: transform(dx, dy),
+                paint: Paint::Solid(halo),
+            });
+        }
+    }
+    out.push(Primitive::Glyphs {
+        run: run(),
+        transform: transform(0.0, 0.0),
+        paint: Paint::Solid(label.color),
+    });
 }
 
 /// Rebase one styled primitive from world-zero units into `origin`-local ones.
@@ -572,11 +795,17 @@ mod tests {
 
     use super::*;
     use crate::{
-        mvt::{Feature, Geometry, Layer as MvtLayer},
+        mvt::{Feature, Geometry, Layer as MvtLayer, Value as MvtValue},
         scene::{Paint, Spread, Stop},
     };
 
     fn test_map() -> (tempfile::TempDir, Map) {
+        test_map_with_style(
+            r##"{"layers":[{"id":"land","type":"fill","source-layer":"land","paint":{"fill-color":"#00ff00"}}]}"##,
+        )
+    }
+
+    fn test_map_with_style(style_text: &str) -> (tempfile::TempDir, Map) {
         fn varint(out: &mut Vec<u8>, mut value: u64) {
             while value >= 0x80 {
                 out.push((value as u8 & 0x7f) | 0x80);
@@ -616,11 +845,7 @@ mod tests {
         let mut file = fs::File::create(&path).expect("create archive");
         file.write_all(&archive).expect("write archive");
         let style = dir.path().join("test.style.json");
-        fs::write(
-            &style,
-            r##"{"layers":[{"id":"land","type":"fill","source-layer":"land","paint":{"fill-color":"#00ff00"}}]}"##,
-        )
-        .expect("write style");
+        fs::write(&style, style_text).expect("write style");
         let map = Map::open(&path, Some(&style)).expect("map opens");
         (dir, map)
     }
@@ -858,5 +1083,179 @@ mod tests {
         };
         assert_close(actual, (point.0 - origin.0, point.1 - origin.1));
         assert_gradient(fill.as_ref(), origin, point, to);
+    }
+
+    #[test]
+    fn map_labels_counter_rotate_the_frame_and_keep_their_text() {
+        if crate::svg::sans_serif_face().is_none() {
+            eprintln!("no font resolves, so map label placement is skipped");
+            return;
+        }
+        let style = r##"{"layers":[{"id":"place","type":"symbol","source-layer":"place","layout":{"text-field":"{name}","text-size":16},"paint":{"text-color":"#000000"}}]}"##;
+        let (_dir, map) = test_map_with_style(style);
+        let key = TileKey { z: 0, x: 0, y: 0 };
+        let tile = Tile {
+            layers: vec![MvtLayer {
+                name: "place".into(),
+                extent: 4096,
+                keys: vec!["name".into()],
+                values: vec![MvtValue::String("Paris".into())],
+                features: vec![Feature {
+                    tags: vec![0, 0],
+                    geometry: Geometry::Points(vec![[2048.0, 2048.0]]),
+                }],
+            }],
+        };
+        map.inner
+            .cache
+            .lock()
+            .expect("cache")
+            .tiles
+            .insert(key, Arc::new(tile));
+        let flat = map.labels(&[key], 4.0, (0.0, 0.0), 0.0);
+        assert_eq!(flat.len(), 1, "one label run lands");
+        let turned = map.labels(&[key], 4.0, (0.0, 0.0), 90.0);
+        assert_eq!(turned.len(), flat.len());
+        let transform = |list: &Arc<[Primitive]>| {
+            let Primitive::Glyphs { transform, .. } = &list[0] else {
+                panic!("a label stays a glyph run");
+            };
+            *transform
+        };
+        let [xx, yx, xy, yy, _, _] = transform(&flat).as_coeffs();
+        assert!((xx - 1.0).abs() < 1e-9 && yy == xx && yx.abs() < 1e-9 && xy.abs() < 1e-9);
+        let cancel = Affine::rotate(90_f64.to_radians()) * transform(&turned);
+        let [xx, yx, xy, yy, _, _] = cancel.as_coeffs();
+        assert!((xx - 1.0).abs() < 1e-9);
+        assert!((yy - 1.0).abs() < 1e-9);
+        assert!(yx.abs() < 1e-9 && xy.abs() < 1e-9);
+    }
+
+    #[test]
+    fn map_labels_filter_an_ancestor_to_the_requested_tile_extent() {
+        if crate::svg::sans_serif_face().is_none() {
+            eprintln!("no font resolves, so the ancestor label filter is skipped");
+            return;
+        }
+        let style = r##"{"layers":[{"id":"place","type":"symbol","source-layer":"place","layout":{"text-field":"{name}","text-size":16},"paint":{"text-color":"#000000"}}]}"##;
+        let (_dir, map) = test_map_with_style(style);
+        let ancestor = TileKey { z: 0, x: 0, y: 0 };
+        let tile = Tile {
+            layers: vec![MvtLayer {
+                name: "place".into(),
+                extent: 4096,
+                keys: vec!["name".into()],
+                values: vec![MvtValue::String("A".into()), MvtValue::String("B".into())],
+                features: vec![
+                    Feature {
+                        tags: vec![0, 0],
+                        geometry: Geometry::Points(vec![[1024.0, 1024.0]]),
+                    },
+                    Feature {
+                        tags: vec![0, 1],
+                        geometry: Geometry::Points(vec![[3072.0, 3072.0]]),
+                    },
+                ],
+            }],
+        };
+        map.inner
+            .cache
+            .lock()
+            .expect("cache")
+            .tiles
+            .insert(ancestor, Arc::new(tile));
+        let child = TileKey { z: 1, x: 0, y: 0 };
+        let list = map.labels(&[child], 4.0, (0.0, 0.0), 0.0);
+        assert_eq!(
+            list.len(),
+            1,
+            "only the label inside the child extent lands"
+        );
+        let Primitive::Glyphs { transform, .. } = &list[0] else {
+            panic!("a label stays a glyph run");
+        };
+        let [_, _, _, _, x, y] = transform.as_coeffs();
+        assert!((x - 64.0).abs() < 1e-6 && (y - 64.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn map_line_labels_turn_with_the_map() {
+        if crate::svg::sans_serif_face().is_none() {
+            eprintln!("no font resolves, so map line orientation is skipped");
+            return;
+        }
+        let style = r##"{"layers":[{"id":"road","type":"symbol","source-layer":"road","layout":{"symbol-placement":"line","symbol-spacing":200,"text-field":"{name}","text-size":12},"paint":{"text-color":"#000000"}}]}"##;
+        let (_dir, map) = test_map_with_style(style);
+        let key = TileKey { z: 0, x: 0, y: 0 };
+        let tile = Tile {
+            layers: vec![MvtLayer {
+                name: "road".into(),
+                extent: 4096,
+                keys: vec!["name".into()],
+                values: vec![MvtValue::String("Main".into())],
+                features: vec![Feature {
+                    tags: vec![0, 0],
+                    geometry: Geometry::Lines(vec![vec![[0.0, 2048.0], [4096.0, 2048.0]]]),
+                }],
+            }],
+        };
+        map.inner
+            .cache
+            .lock()
+            .expect("cache")
+            .tiles
+            .insert(key, Arc::new(tile));
+        let turned = map.labels(&[key], 4.0, (0.0, 0.0), 90.0);
+        assert!(!turned.is_empty(), "the road carries labels");
+        let Primitive::Glyphs { transform, .. } = &turned[0] else {
+            panic!("a line label stays a glyph run");
+        };
+        let [xx, yx, xy, yy, _, _] = transform.as_coeffs();
+        assert!(
+            (xx - 1.0).abs() < 1e-9 && yy == xx && yx.abs() < 1e-9 && xy.abs() < 1e-9,
+            "a horizontal road turned 90 degrees keeps its screen orientation with the line"
+        );
+    }
+
+    #[test]
+    fn map_labels_reject_overlap_and_emit_their_halo() {
+        if crate::svg::sans_serif_face().is_none() {
+            eprintln!("no font resolves, so map label collision is skipped");
+            return;
+        }
+        let style = r##"{"layers":[{"id":"place","type":"symbol","source-layer":"place","layout":{"text-field":"{name}","text-size":16},"paint":{"text-color":"#ffffff","text-halo-color":"#000000","text-halo-width":1}}]}"##;
+        let (_dir, map) = test_map_with_style(style);
+        let key = TileKey { z: 0, x: 0, y: 0 };
+        let tile = Tile {
+            layers: vec![MvtLayer {
+                name: "place".into(),
+                extent: 4096,
+                keys: vec!["name".into()],
+                values: vec![MvtValue::String("A".into()), MvtValue::String("B".into())],
+                features: vec![
+                    Feature {
+                        tags: vec![0, 0],
+                        geometry: Geometry::Points(vec![[2048.0, 2048.0]]),
+                    },
+                    Feature {
+                        tags: vec![0, 1],
+                        geometry: Geometry::Points(vec![[2048.0, 2048.0]]),
+                    },
+                ],
+            }],
+        };
+        map.inner
+            .cache
+            .lock()
+            .expect("cache")
+            .tiles
+            .insert(key, Arc::new(tile));
+        let list = map.labels(&[key], 4.0, (0.0, 0.0), 0.0);
+        assert_eq!(
+            list.len(),
+            9,
+            "one of two overlapping labels survives with eight halo copies and its fill"
+        );
+        assert!(matches!(list[0], Primitive::Glyphs { .. }));
     }
 }

@@ -6186,3 +6186,196 @@ fn a_pmtiles_map_paints_its_vector_tile() {
     }
     assert!(filled, "`f` tap fills the window at the cursor");
 }
+
+/// A `PMTiles` map paints text labels and turns its geometry under upright text.
+#[test]
+#[ignore = "needs a Vulkan device"]
+#[allow(clippy::too_many_lines)]
+fn a_pmtiles_map_draws_labels_and_rotates_them_upright() {
+    fn varint(out: &mut Vec<u8>, mut value: u64) {
+        while value >= 0x80 {
+            out.push((value as u8 & 0x7f) | 0x80);
+            value >>= 7;
+        }
+        out.push(value as u8);
+    }
+    fn field(out: &mut Vec<u8>, number: u64, bytes: &[u8]) {
+        varint(out, (number << 3) | 2);
+        varint(out, bytes.len() as u64);
+        out.extend_from_slice(bytes);
+    }
+    fn varint_field(out: &mut Vec<u8>, number: u64, value: u64) {
+        varint(out, number << 3);
+        varint(out, value);
+    }
+    fn zigzag(value: i64) -> u64 {
+        ((value << 1) ^ (value >> 63)) as u64
+    }
+    fn packed(out: &mut Vec<u8>, number: u64, values: &[u64]) {
+        let mut bytes = Vec::new();
+        for value in values {
+            varint(&mut bytes, *value);
+        }
+        field(out, number, &bytes);
+    }
+    {
+        use vv_source::{
+            scene::Primitive,
+            surface::{Size, Surface},
+            treemap::{TreemapSurface, sample_tree},
+        };
+        let probe = TreemapSurface::from_tree(sample_tree());
+        probe.frame_window(Size { w: 800.0, h: 600.0 });
+        let has_face = probe
+            .display(0)
+            .expect("a probe list")
+            .expect("the probe lists")
+            .iter()
+            .any(|primitive| matches!(primitive, Primitive::Glyphs { .. }));
+        if !has_face {
+            eprintln!("no sans-serif face resolves, so the map label paint is skipped");
+            return;
+        }
+    }
+    let mut feature = Vec::new();
+    packed(&mut feature, 2, &[0, 0]);
+    varint_field(&mut feature, 3, 1);
+    packed(&mut feature, 4, &[9, zigzag(2048), zigzag(3072)]);
+    let mut value = Vec::new();
+    field(&mut value, 1, b"Label");
+    let mut layer = Vec::new();
+    field(&mut layer, 1, b"place");
+    field(&mut layer, 2, &feature);
+    field(&mut layer, 3, b"name");
+    field(&mut layer, 4, &value);
+    varint_field(&mut layer, 5, 4096);
+    let mut tile = Vec::new();
+    field(&mut tile, 3, &layer);
+
+    let mut root = Vec::new();
+    varint(&mut root, 1);
+    varint(&mut root, 0);
+    varint(&mut root, 1);
+    varint(&mut root, tile.len() as u64);
+    varint(&mut root, 1);
+    let root_offset = 127_u64;
+    let data_offset = root_offset + root.len() as u64;
+    let mut header = [0_u8; 127];
+    header[..7].copy_from_slice(b"PMTiles");
+    header[7] = 3;
+    header[8..16].copy_from_slice(&root_offset.to_le_bytes());
+    header[16..24].copy_from_slice(&(root.len() as u64).to_le_bytes());
+    header[56..64].copy_from_slice(&data_offset.to_le_bytes());
+    header[64..72].copy_from_slice(&(tile.len() as u64).to_le_bytes());
+    header[72..80].copy_from_slice(&1_u64.to_le_bytes());
+    header[80..88].copy_from_slice(&1_u64.to_le_bytes());
+    header[88..96].copy_from_slice(&1_u64.to_le_bytes());
+    header[96] = 1;
+    header[97] = 1;
+    header[98] = 1;
+    header[99] = 1;
+    header[100] = 0;
+    header[101] = 0;
+    header[102..106].copy_from_slice(&(-1_800_000_000_i32).to_le_bytes());
+    header[106..110].copy_from_slice(&(-850_000_000_i32).to_le_bytes());
+    header[110..114].copy_from_slice(&1_800_000_000_i32.to_le_bytes());
+    header[114..118].copy_from_slice(&850_000_000_i32.to_le_bytes());
+    let mut archive = header.to_vec();
+    archive.extend_from_slice(&root);
+    archive.extend_from_slice(&tile);
+
+    let dir = tempfile::tempdir().expect("a temp dir");
+    let path = dir.path().join("labels.pmtiles");
+    std::fs::write(&path, archive).expect("write archive");
+    let style = r##"{"layers":[
+      {"id":"bg","type":"background","paint":{"background-color":"#102030"}},
+      {"id":"place","type":"symbol","source-layer":"place",
+       "layout":{"text-field":"{name}","text-size":18,"text-font":["Noto Sans Regular"]},
+       "paint":{"text-color":"#ffff00","text-halo-color":"#000000","text-halo-width":1}}
+    ]}"##;
+    std::fs::write(dir.path().join("labels.style.json"), style).expect("write style");
+
+    let canvas = canvas!(800, 600);
+    let launch = vv_view::viewer::Launch::open(&path, false).expect("map launch opens");
+    let mut viewer = vv_view::viewer::Viewer::new(
+        canvas.device.clone(),
+        canvas.queue.clone(),
+        FORMAT,
+        canvas.device.limits().max_texture_dimension_2d,
+        launch,
+        canvas.size,
+    );
+    let mut host = NullHost;
+    let yellow_near = |pixels: &Pixels, cx: usize, cy: usize, radius: usize| -> bool {
+        let x0 = cx.saturating_sub(radius);
+        let x1 = (cx + radius).min(pixels.width - 1);
+        let y0 = cy.saturating_sub(radius);
+        let y1 = (cy + radius).min(pixels.height - 1);
+        (y0..=y1).any(|y| {
+            (x0..=x1).any(|x| {
+                let [r, g, b, _] = pixels.at(x, y);
+                r > 120 && g > 120 && b < 80
+            })
+        })
+    };
+    let mut labelled = false;
+    let mut last = None;
+    for _ in 0..600 {
+        let frame = shot_frame_at(&canvas, &mut viewer, &mut host, 0.016);
+        if yellow_near(&frame, 400, 428, 30) {
+            labelled = true;
+            break;
+        }
+        last = Some(frame);
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    assert!(
+        labelled,
+        "the label paints near its anchor; last sample {:?}",
+        last.map(|frame| frame.at(400, 428))
+    );
+
+    viewer.handle_event(
+        vv_view::viewer::Event::Pointer(Vec2::new(400.0, 300.0)),
+        &mut host,
+    );
+    viewer.handle_event(
+        vv_view::viewer::Event::Key {
+            key: winit::keyboard::KeyCode::KeyR,
+            state: winit::event::ElementState::Pressed,
+            repeat: false,
+            synthetic: false,
+            text: Some('r'),
+        },
+        &mut host,
+    );
+    let _ = shot_frame_at(&canvas, &mut viewer, &mut host, 0.016);
+    viewer.handle_event(
+        vv_view::viewer::Event::Travel(Vec2::new(0.0, 200.0)),
+        &mut host,
+    );
+    let _ = shot_frame_at(&canvas, &mut viewer, &mut host, 0.016);
+    viewer.handle_event(
+        vv_view::viewer::Event::Key {
+            key: winit::keyboard::KeyCode::KeyR,
+            state: winit::event::ElementState::Released,
+            repeat: false,
+            synthetic: false,
+            text: None,
+        },
+        &mut host,
+    );
+    let mut turned = false;
+    for _ in 0..600 {
+        let frame = shot_frame_at(&canvas, &mut viewer, &mut host, 0.016);
+        if yellow_near(&frame, 272, 300, 30) {
+            turned = true;
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    assert!(
+        turned,
+        "the label rides the map 90 degrees around the center"
+    );
+}

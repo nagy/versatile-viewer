@@ -15,6 +15,8 @@
 //! target level and scales that list through the frame transform until it lands.
 //! The scene list itself is styled and assembled on a worker, so the frame keeps
 //! moving the old list while new tiles decode and the sharper one is written.
+//! Geometry and labels travel as two display lists, so a map turn can rotate the
+//! geometry while the label list counter-rotates its glyphs and paints after it.
 //! No texture per tile exists.
 
 use std::{
@@ -35,7 +37,7 @@ use winit::keyboard::KeyCode;
 
 use crate::{
     dim,
-    display::{Fallback, Request},
+    display::{DisplayPass, Fallback, Request},
     draw::Vec2,
     input::Input,
     render::Renderer,
@@ -124,6 +126,13 @@ struct ZoomAnchor {
     point: (f64, f64),
 }
 
+/// The world point a `Shift+r` hold keeps under its window offset.
+#[derive(Debug, Clone, Copy)]
+struct RotationAnchor {
+    offset: (f64, f64),
+    point: (f64, f64),
+}
+
 type Bounds = (f64, f64, f64, f64);
 
 /// What a scene build was asked for.
@@ -132,29 +141,54 @@ struct SceneKey {
     range: Range,
     zoom: u64,
     origin: (u64, u64),
+    angle: u32,
 }
 
 impl SceneKey {
-    fn new(range: Range, zoom: f64, origin: (f64, f64)) -> Self {
+    fn new(range: Range, zoom: f64, origin: (f64, f64), angle: f32) -> Self {
         Self {
             range,
             zoom: zoom.to_bits(),
             origin: (origin.0.to_bits(), origin.1.to_bits()),
+            angle: angle.to_bits(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct GeometryKey {
+    range: Range,
+    zoom: u64,
+    origin: (u64, u64),
+    tiles: u64,
+}
+
+impl GeometryKey {
+    fn new(ask: &SceneAsk) -> Self {
+        Self {
+            range: ask.range,
+            zoom: ask.zoom.to_bits(),
+            origin: (ask.origin.0.to_bits(), ask.origin.1.to_bits()),
+            tiles: ask.tiles,
         }
     }
 }
 
 struct SceneAsk {
     epoch: u64,
+    range: Range,
     keys: Vec<TileKey>,
     zoom: f64,
     origin: (f64, f64),
+    tiles: u64,
+    angle: f32,
 }
 
 struct SceneAnswer {
     epoch: u64,
     origin: (f64, f64),
     list: Arc<[Primitive]>,
+    labels: Arc<[Primitive]>,
 }
 
 struct SceneWorker {
@@ -178,7 +212,12 @@ pub struct MapView {
     ease_bounds: Option<Bounds>,
     loaded: Option<Range>,
     visible: Option<Range>,
+    tiles_rev: u64,
+    angle: f32,
+    rotation_anchor: Option<RotationAnchor>,
     list: Option<Displayed>,
+    labels: Option<Displayed>,
+    label_pass: DisplayPass,
     scene_worker: Option<SceneWorker>,
     epoch: u64,
     asked: Option<SceneKey>,
@@ -211,7 +250,12 @@ impl MapView {
             ease_bounds: None,
             loaded: None,
             visible: None,
+            tiles_rev: 0,
+            angle: 0.0,
+            rotation_anchor: None,
             list: None,
+            labels: None,
+            label_pass: DisplayPass::default(),
             scene_worker,
             epoch: 0,
             asked: None,
@@ -263,6 +307,10 @@ impl MapView {
         self.anchor.origin = home.center;
         self.zoom_anchor = None;
         self.ease_bounds = None;
+        self.angle = 0.0;
+        self.rotation_anchor = None;
+        self.labels = None;
+        self.label_pass.forget();
         self.invalidate_scene();
         self.loaded = None;
         self.visible = None;
@@ -276,9 +324,14 @@ impl MapView {
         self.asked = None;
     }
 
-    /// Show a scene list built against `origin`, forgetting the display pass
+    /// Show a scene list built against `origin`, forgetting the display passes
     /// when that origin differs from the list on screen.
-    fn install_scene(&mut self, list: Arc<[Primitive]>, origin: (f64, f64)) {
+    fn install_scene(
+        &mut self,
+        list: Arc<[Primitive]>,
+        labels: Arc<[Primitive]>,
+        origin: (f64, f64),
+    ) {
         let origin_changed = self.list.as_ref().is_some_and(|shown| {
             shown.origin.0.to_bits() != origin.0.to_bits()
                 || shown.origin.1.to_bits() != origin.1.to_bits()
@@ -286,7 +339,15 @@ impl MapView {
         if origin_changed {
             self.reset_pass = true;
         }
+        let no_labels = labels.is_empty();
         self.list = Some(Displayed { list, origin });
+        self.labels = Some(Displayed {
+            list: labels,
+            origin,
+        });
+        if no_labels {
+            self.label_pass.forget();
+        }
     }
 
     /// A window point relative to the window center, in pixels.
@@ -298,15 +359,33 @@ impl MapView {
         )
     }
 
+    /// The world point under a window offset at `scale` and the current angle.
+    fn world_at_offset(&self, offset: (f64, f64), scale: f64, angle: f32) -> (f64, f64) {
+        let (dx, dy) = unrotate_vec(offset.0, offset.1, angle);
+        (
+            self.camera.center.0 + dx / scale,
+            self.camera.center.1 + dy / scale,
+        )
+    }
+
+    /// The camera center that puts `point` under `offset` at `scale` and `angle`.
+    fn center_for_offset(
+        point: (f64, f64),
+        offset: (f64, f64),
+        scale: f64,
+        angle: f32,
+    ) -> (f64, f64) {
+        let (dx, dy) = unrotate_vec(offset.0, offset.1, angle);
+        (point.0 - dx / scale, point.1 - dy / scale)
+    }
+
     /// Aim the camera at `scale` around a window point, leaving the ease to walk
     /// the live scale there while the world point stays under the cursor.
     fn zoom_aim(&mut self, scale: f64, cursor: Vec2) {
         let offset = self.anchor_point(cursor);
-        let point = (
-            self.camera.center.0 + offset.0 / self.camera.scale,
-            self.camera.center.1 + offset.1 / self.camera.scale,
-        );
-        self.camera.zoom_to(scale, offset);
+        let point = self.world_at_offset(offset, self.camera.scale, self.angle);
+        self.camera.target_scale = scale;
+        self.camera.target_center = Self::center_for_offset(point, offset, scale, self.angle);
         self.zoom_anchor = Some(ZoomAnchor { offset, point });
         self.ease_bounds = Some(self.frozen_bounds(self.last_size));
         self.dirty = true;
@@ -327,14 +406,8 @@ impl MapView {
         let old_scale = self.camera.scale;
         let new_scale = 2_f64.powf(zoom + 1.0);
         let anchor = self.anchor_point(cursor);
-        let point = (
-            self.camera.center.0 + anchor.0 / old_scale,
-            self.camera.center.1 + anchor.1 / old_scale,
-        );
-        self.camera.center = (
-            point.0 - anchor.0 / new_scale,
-            point.1 - anchor.1 / new_scale,
-        );
+        let point = self.world_at_offset(anchor, old_scale, self.angle);
+        self.camera.center = Self::center_for_offset(point, anchor, new_scale, self.angle);
         self.camera.target_center = self.camera.center;
         self.camera.scale = new_scale;
         self.camera.target_scale = new_scale;
@@ -345,10 +418,8 @@ impl MapView {
 
     /// Pan by a window-pixel delta, keeping the map under the pointer.
     pub(super) fn pan_by_screen(&mut self, dx: f32, dy: f32) {
-        let step = (
-            f64::from(dx) / self.camera.scale,
-            f64::from(dy) / self.camera.scale,
-        );
+        let (dx, dy) = unrotate_vec(f64::from(dx), f64::from(dy), self.angle);
+        let step = (dx / self.camera.scale, dy / self.camera.scale);
         self.camera.center.0 -= step.0;
         self.camera.center.1 -= step.1;
         self.camera.target_center.0 -= step.0;
@@ -357,16 +428,61 @@ impl MapView {
         self.ease_bounds = None;
     }
 
+    /// Start an `r` hold: `pivot` turns around that window point, or around the
+    /// view center when `None`.
+    pub(super) fn begin_rotation(&mut self, pivot: Option<Vec2>) {
+        self.rotation_anchor = pivot.map(|cursor| {
+            let offset = self.anchor_point(cursor);
+            let point = self.world_at_offset(offset, self.camera.scale, self.angle);
+            RotationAnchor { offset, point }
+        });
+        self.zoom_anchor = None;
+        self.ease_bounds = None;
+    }
+
+    fn set_angle(&mut self, angle: f32) {
+        let angle = crate::rotate::normalize_deg(angle);
+        let old_center = self.camera.center;
+        self.angle = angle;
+        if let Some(anchor) = self.rotation_anchor {
+            let center =
+                Self::center_for_offset(anchor.point, anchor.offset, self.camera.scale, self.angle);
+            let delta = (center.0 - old_center.0, center.1 - old_center.1);
+            self.camera.center = center;
+            self.camera.target_center.0 += delta.0;
+            self.camera.target_center.1 += delta.1;
+        }
+        self.zoom_anchor = None;
+        self.ease_bounds = None;
+        self.dirty = true;
+    }
+
+    /// Add `delta_deg` degrees to the map turn.
+    pub(super) fn rotate_by(&mut self, delta_deg: f32) {
+        self.set_angle(self.angle + delta_deg);
+    }
+
+    /// Snap a near quarter turn on `r` release.
+    pub(super) fn snap_rotation(&mut self) {
+        let snapped = crate::rotate::snap_deg(self.angle);
+        if (snapped - self.angle).abs() > f32::EPSILON {
+            self.set_angle(snapped);
+        }
+        self.rotation_anchor = None;
+    }
+
     /// `f` tap: fill the window at `cursor`, or fit the archive when it covers
     /// the window.
     pub(super) fn toggle_fill(&mut self, cursor: Vec2, size: Vec2) {
         let (x0, y0, x1, y1) = self.map.bounds();
         let (bounds_w, bounds_h) = ((x1 - x0).max(1e-9), (y1 - y0).max(1e-9));
         let (win_w, win_h) = (f64::from(size.x).max(1.0), f64::from(size.y).max(1.0));
-        let fit_scale = (win_w / bounds_w).min(win_h / bounds_h);
-        let fill_scale = (win_w / bounds_w).max(win_h / bounds_h);
-        let covered =
-            bounds_w * self.camera.scale >= win_w && bounds_h * self.camera.scale >= win_h;
+        let (sin, cos) = f64::from(self.angle).to_radians().sin_cos();
+        let map_w = bounds_w * cos.abs() + bounds_h * sin.abs();
+        let map_h = bounds_w * sin.abs() + bounds_h * cos.abs();
+        let fit_scale = (win_w / map_w).min(win_h / map_h);
+        let fill_scale = (win_w / map_w).max(win_h / map_h);
+        let covered = map_w * self.camera.scale >= win_w && map_h * self.camera.scale >= win_h;
         let (min_zoom, max_zoom) = self.map.zoom_range();
         if covered {
             let zoom = (fit_scale.log2() - 1.0).clamp(min_zoom, max_zoom);
@@ -433,6 +549,7 @@ impl MapView {
     pub fn update(&mut self, input: &Input, size: (u32, u32), dt: f64) {
         self.last_size = size;
         if self.map.poll() {
+            self.tiles_rev = self.tiles_rev.wrapping_add(1);
             self.dirty = true;
         }
         let (win_w, win_h) = (f64::from(size.0), f64::from(size.1));
@@ -459,8 +576,11 @@ impl MapView {
         if step.0 != 0.0 || step.1 != 0.0 {
             self.zoom_anchor = None;
             self.ease_bounds = None;
+            let (dx, dy) = unrotate_vec(step.0, step.1, self.angle);
+            let scale = self.camera.target_scale;
+            self.camera.target_center.0 += dx / scale;
+            self.camera.target_center.1 += dy / scale;
         }
-        self.camera.pan_by(-step.0, -step.1);
         self.camera.ease(dt);
         self.hold_zoom_anchor();
         self.recenter_if_needed(size);
@@ -478,10 +598,8 @@ impl MapView {
                 self.zoom_anchor = None;
                 self.ease_bounds = None;
             } else {
-                self.camera.center = (
-                    anchor.point.0 - anchor.offset.0 / scale,
-                    anchor.point.1 - anchor.offset.1 / scale,
-                );
+                self.camera.center =
+                    Self::center_for_offset(anchor.point, anchor.offset, scale, self.angle);
             }
         } else if self.camera.settled() {
             self.ease_bounds = None;
@@ -495,10 +613,15 @@ impl MapView {
         if !(scale.is_finite() && scale > 0.0) {
             return;
         }
+        let (sin, cos) = f64::from(self.angle).to_radians().sin_cos();
         let half_w = f64::from(size.0) / (2.0 * scale);
         let half_h = f64::from(size.1) / (2.0 * scale);
-        let reach_x = (self.camera.center.0 - self.anchor.origin.0).abs() + half_w;
-        let reach_y = (self.camera.center.1 - self.anchor.origin.1).abs() + half_h;
+        let reach_x = (self.camera.center.0 - self.anchor.origin.0).abs()
+            + half_w * cos.abs()
+            + half_h * sin.abs();
+        let reach_y = (self.camera.center.1 - self.anchor.origin.1).abs()
+            + half_w * sin.abs()
+            + half_h * cos.abs();
         let error_px = reach_x.max(reach_y) * scale * f64::from(f32::EPSILON);
         if error_px > ANCHOR_SLACK_PX {
             self.anchor.origin = self.camera.center;
@@ -507,22 +630,30 @@ impl MapView {
         }
     }
 
-    /// The world rectangle a view at `center` and `scale` reaches.
-    fn view_bounds(center: (f64, f64), scale: f64, size: (u32, u32)) -> Bounds {
+    /// The world rectangle a view at `center`, `scale` and `angle` reaches.
+    fn view_bounds(center: (f64, f64), scale: f64, size: (u32, u32), angle: f32) -> Bounds {
+        let (sin, cos) = f64::from(angle).to_radians().sin_cos();
         let half_w = f64::from(size.0) / (2.0 * scale);
         let half_h = f64::from(size.1) / (2.0 * scale);
+        let half_x = half_w * cos.abs() + half_h * sin.abs();
+        let half_y = half_w * sin.abs() + half_h * cos.abs();
         (
-            center.0 - half_w,
-            center.1 - half_h,
-            center.0 + half_w,
-            center.1 + half_h,
+            center.0 - half_x,
+            center.1 - half_y,
+            center.0 + half_x,
+            center.1 + half_y,
         )
     }
 
     /// The world rectangle the live camera and the ease's target reach together.
     fn frozen_bounds(&self, size: (u32, u32)) -> Bounds {
-        let live = Self::view_bounds(self.camera.center, self.camera.scale, size);
-        let target = Self::view_bounds(self.camera.target_center, self.camera.target_scale, size);
+        let live = Self::view_bounds(self.camera.center, self.camera.scale, size, self.angle);
+        let target = Self::view_bounds(
+            self.camera.target_center,
+            self.camera.target_scale,
+            size,
+            self.angle,
+        );
         (
             live.0.min(target.0),
             live.1.min(target.1),
@@ -534,8 +665,9 @@ impl MapView {
     /// The world rectangle the frame works over: frozen for a zoom glide, live
     /// otherwise.
     fn active_bounds(&self, size: (u32, u32)) -> Bounds {
-        self.ease_bounds
-            .unwrap_or_else(|| Self::view_bounds(self.camera.center, self.camera.scale, size))
+        self.ease_bounds.unwrap_or_else(|| {
+            Self::view_bounds(self.camera.center, self.camera.scale, size, self.angle)
+        })
     }
 
     /// Compute the tile range the window reaches, plus an optional lead past
@@ -592,16 +724,19 @@ impl MapView {
         self.poll_scene();
         let zoom = self.target_zoom();
         let range = self.range_at(self.last_size, LIST_LEAD);
-        let key = SceneKey::new(range, zoom, self.anchor.origin);
+        let key = SceneKey::new(range, zoom, self.anchor.origin, self.angle);
         if !self.dirty && self.asked == Some(key) {
             return;
         }
         if let Some(worker) = &self.scene_worker {
             let ask = SceneAsk {
                 epoch: self.epoch,
+                range,
                 keys: range.keys(),
                 zoom,
                 origin: self.anchor.origin,
+                tiles: self.tiles_rev,
+                angle: self.angle,
             };
             if worker.asks.send(ask).is_ok() {
                 self.asked = Some(key);
@@ -611,8 +746,10 @@ impl MapView {
             tracing::warn!("map scene worker gone");
             self.scene_worker = None;
         }
-        let list = self.map.scene(&range.keys(), zoom, self.anchor.origin);
-        self.install_scene(list, self.anchor.origin);
+        let keys = range.keys();
+        let list = self.map.scene(&keys, zoom, self.anchor.origin);
+        let labels = self.map.labels(&keys, zoom, self.anchor.origin, self.angle);
+        self.install_scene(list, labels, self.anchor.origin);
         self.asked = Some(key);
         self.dirty = false;
     }
@@ -645,7 +782,7 @@ impl MapView {
             .rev()
             .find(|answer| answer.epoch == self.epoch)
         {
-            self.install_scene(answer.list, answer.origin);
+            self.install_scene(answer.list, answer.labels, answer.origin);
         }
     }
 
@@ -669,35 +806,20 @@ impl MapView {
         self.rebuild();
         if self.reset_pass {
             scene_pass.forget();
+            self.label_pass.forget();
             self.reset_pass = false;
         }
-        let anchor = self.anchor;
         let Some(displayed) = self.list.as_ref() else {
             return;
         };
-        let list = &displayed.list;
+        let list = Arc::clone(&displayed.list);
         let origin = displayed.origin;
-        let scale = self.camera.scale as f32;
-        let center_local = (
-            origin.0 + anchor.size.0 / 2.0,
-            origin.1 + anchor.size.1 / 2.0,
-        );
-        let pan = (
-            ((center_local.0 - self.camera.center.0) * self.camera.scale) as f32,
-            ((center_local.1 - self.camera.center.1) * self.camera.scale) as f32,
-        );
-        let frame = region::Frame {
-            img: SurfaceSize::new(anchor.size.0 as f32, anchor.size.1 as f32),
-            win: WindowSize::new(win_w as f32, win_h as f32),
-            pan: WindowVector::new(pan.0, pan.1),
-            scale: region::Scale::uniform(scale),
-            angle: 0.0,
-        };
+        let frame = self.frame_for(origin, win_w, win_h);
         let _ = scene_pass.draw(
             r,
             device,
             queue,
-            list,
+            &list,
             Request {
                 frame: &frame,
                 size,
@@ -706,6 +828,45 @@ impl MapView {
                 list_box: None,
             },
         );
+        if let Some(displayed) = self.labels.as_ref()
+            && !displayed.list.is_empty()
+        {
+            let labels = Arc::clone(&displayed.list);
+            let labels_frame = self.frame_for(displayed.origin, win_w, win_h);
+            let _ = self.label_pass.draw(
+                r,
+                device,
+                queue,
+                &labels,
+                Request {
+                    frame: &labels_frame,
+                    size,
+                    fallback: Fallback::LastPaint,
+                    ahead: [None, None],
+                    list_box: None,
+                },
+            );
+        }
+    }
+
+    fn frame_for(&self, origin: (f64, f64), win_w: f64, win_h: f64) -> region::Frame {
+        let scale = self.camera.scale;
+        let center_local = (
+            origin.0 + self.anchor.size.0 / 2.0,
+            origin.1 + self.anchor.size.1 / 2.0,
+        );
+        let offset = (
+            center_local.0 - self.camera.center.0,
+            center_local.1 - self.camera.center.1,
+        );
+        let pan = rotate_vec(offset.0, offset.1, self.angle);
+        region::Frame {
+            img: SurfaceSize::new(self.anchor.size.0 as f32, self.anchor.size.1 as f32),
+            win: WindowSize::new(win_w as f32, win_h as f32),
+            pan: WindowVector::new((pan.0 * scale) as f32, (pan.1 * scale) as f32),
+            scale: region::Scale::uniform(scale as f32),
+            angle: self.angle,
+        }
     }
 }
 
@@ -720,15 +881,28 @@ fn spawn_scene_worker(map: Map) -> Option<SceneWorker> {
     let spawned = thread::Builder::new()
         .name("vv-map-scene".to_owned())
         .spawn(move || {
+            let mut held_key: Option<GeometryKey> = None;
+            let mut held_list: Option<Arc<[Primitive]>> = None;
             while let Ok(mut ask) = ask_rx.recv() {
                 while let Ok(newer) = ask_rx.try_recv() {
                     ask = newer;
                 }
-                let list = map.scene(&ask.keys, ask.zoom, ask.origin);
+                let key = GeometryKey::new(&ask);
+                let list = if held_key.as_ref() == Some(&key) {
+                    held_list
+                        .as_ref()
+                        .map_or_else(|| map.scene(&ask.keys, ask.zoom, ask.origin), Arc::clone)
+                } else {
+                    map.scene(&ask.keys, ask.zoom, ask.origin)
+                };
+                let labels = map.labels(&ask.keys, ask.zoom, ask.origin, ask.angle);
+                held_key = Some(key);
+                held_list = Some(Arc::clone(&list));
                 let answer = SceneAnswer {
                     epoch: ask.epoch,
                     origin: ask.origin,
                     list,
+                    labels,
                 };
                 if answer_tx.send(answer).is_err() {
                     break;
@@ -745,6 +919,16 @@ fn spawn_scene_worker(map: Map) -> Option<SceneWorker> {
             None
         }
     }
+}
+
+fn rotate_vec(x: f64, y: f64, angle: f32) -> (f64, f64) {
+    let (sin, cos) = f64::from(angle).to_radians().sin_cos();
+    (x * cos - y * sin, x * sin + y * cos)
+}
+
+fn unrotate_vec(x: f64, y: f64, angle: f32) -> (f64, f64) {
+    let (sin, cos) = f64::from(angle).to_radians().sin_cos();
+    (x * cos + y * sin, -x * sin + y * cos)
 }
 
 fn shift(input: &Input) -> bool {
@@ -933,6 +1117,7 @@ mod tests {
                 epoch: view.epoch,
                 origin: view.anchor.origin,
                 list: Arc::clone(&first),
+                labels: Arc::from(Vec::new()),
             })
             .expect("send current answer");
         view.poll_scene();
@@ -945,6 +1130,7 @@ mod tests {
                 epoch: view.epoch.wrapping_sub(1),
                 origin: view.anchor.origin,
                 list: Arc::clone(&stale),
+                labels: Arc::from(Vec::new()),
             })
             .expect("send stale answer");
         view.poll_scene();
@@ -960,6 +1146,7 @@ mod tests {
                 epoch: view.epoch,
                 origin: view.anchor.origin,
                 list: fresh,
+                labels: Arc::from(vec![Primitive::PopClip]),
             })
             .expect("send fresh answer");
         view.poll_scene();
@@ -978,5 +1165,73 @@ mod tests {
         assert!(range.contains(range));
         assert!(!range.contains(Range { z: 4, ..range }));
         assert!(!range.contains(Range { x0: 0, ..range }));
+    }
+
+    #[test]
+    fn a_shift_r_turn_keeps_the_point_under_the_cursor() {
+        let (_dir, map) = test_map();
+        let mut view = MapView::new(map);
+        view.set_window_size((800, 600));
+        let cursor = Vec2::new(610.0, 420.0);
+        let offset = view.anchor_point(cursor);
+        let before = view.world_at_offset(offset, view.camera.scale, view.angle);
+        view.begin_rotation(Some(cursor));
+        view.rotate_by(90.0);
+        let after = view.world_at_offset(offset, view.camera.scale, view.angle);
+        assert!((before.0 - after.0).abs() < 1e-9);
+        assert!((before.1 - after.1).abs() < 1e-9);
+        assert!((view.angle - 90.0).abs() < 1e-4);
+        view.rotate_by(1.5);
+        view.snap_rotation();
+        assert!((view.angle - 90.0).abs() < 1e-4);
+    }
+
+    #[test]
+    fn the_map_frame_turns_around_the_camera_center() {
+        let (_dir, map) = test_map();
+        let mut view = MapView::new(map);
+        view.set_window_size((800, 600));
+        view.rotate_by(90.0);
+        let frame = view.frame_for(view.anchor.origin, 800.0, 600.0);
+        let local = (
+            view.camera.center.0 - view.anchor.origin.0 + 10.0,
+            view.camera.center.1 - view.anchor.origin.1,
+        );
+        let screen = frame.to_screen(vv_core::dim::SurfacePoint::new(
+            local.0 as f32,
+            local.1 as f32,
+        ));
+        let scale = view.camera.scale as f32;
+        assert!((screen.x - 400.0).abs() < 1e-3, "x was {}", screen.x);
+        assert!(
+            (screen.y - (300.0 + 10.0 * scale)).abs() < 1e-3,
+            "y was {}",
+            screen.y
+        );
+    }
+
+    #[test]
+    fn a_fill_tap_uses_the_rotated_archive_extents() {
+        let (_dir, map) = test_map();
+        let mut view = MapView::new(map);
+        view.set_window_size((800, 600));
+        view.rotate_by(90.0);
+        view.toggle_fill(Vec2::new(400.0, 300.0), Vec2::new(800.0, 600.0));
+        let (x0, y0, x1, y1) = view.map.bounds();
+        let (bounds_w, bounds_h) = (x1 - x0, y1 - y0);
+        let (win_w, win_h) = (800.0, 600.0);
+        let map_w = bounds_h;
+        let map_h = bounds_w;
+        let fit = (win_w / map_w).min(win_h / map_h);
+        let fill = (win_w / map_w).max(win_h / map_h);
+        let covered = map_w * view.camera.scale >= win_w && map_h * view.camera.scale >= win_h;
+        let wanted = if covered { fit } else { fill };
+        let (min_zoom, max_zoom) = view.map.zoom_range();
+        let expected = 2_f64.powf((wanted.log2() - 1.0).clamp(min_zoom, max_zoom) + 1.0);
+        assert!(
+            (view.camera.target_scale - expected).abs() < 1e-6,
+            "target scale {} against rotated extents {expected}",
+            view.camera.target_scale
+        );
     }
 }

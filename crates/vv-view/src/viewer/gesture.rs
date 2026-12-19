@@ -23,7 +23,10 @@ use crate::{
     keyrepeat::{self, RepeatState},
     map_view::MapView,
     region_sel, rotate,
-    view::{Mode, ViewState, ZOOM_DRAG_SPAN, ZOOM_DRAG_SPEED, ZoomMode, read_nav_mouse},
+    view::{
+        Mode, ROTATE_DRAG_SPAN, ROTATE_DRAG_SPEED, ViewState, ZOOM_DRAG_SPAN, ZOOM_DRAG_SPEED,
+        ZoomMode, read_nav_mouse,
+    },
     zoomkeys::TypedKeys,
 };
 
@@ -159,7 +162,9 @@ impl Capture {
 ///
 /// The map reads its keys and wheel in [`MapView::handle_input`]. Its pointer
 /// gestures use the same capture latches as the image view: left or `f` hold
-/// pans, `f` tap toggles fill, and `Shift+f` or the right button free-zooms.
+/// pans, `f` tap toggles fill, `Shift+f` or the right button free-zooms, and `r`
+/// turns the view around the center or the grabbed point with Shift.
+#[allow(clippy::too_many_lines)]
 pub(super) fn run_map(
     map: &mut MapView,
     input: &mut Input,
@@ -170,9 +175,20 @@ pub(super) fn run_map(
     let win = ctx.win;
     map.set_window_size((win.x.max(0.0) as u32, win.y.max(0.0) as u32));
     let mut f_key = false;
+    let mut r_key = false;
+    let mut r_pivot_edge = false;
     for key in input.pressed_keys() {
-        if key == KeyCode::KeyF {
-            f_key = true;
+        #[allow(
+            clippy::wildcard_enum_match_arm,
+            reason = "KeyCode lists 170+ foreign keys and winit adds more"
+        )]
+        match key {
+            KeyCode::KeyF => f_key = true,
+            KeyCode::KeyR => {
+                r_key = true;
+                r_pivot_edge = ctx.shift;
+            }
+            _ => {}
         }
     }
     map.handle_input(input);
@@ -189,12 +205,22 @@ pub(super) fn run_map(
         gesture.capture.pointer_captured = true;
     };
 
-    if f_key && !gesture.capture.pointer_captured && !gesture.capture.f_capture {
+    if (f_key || r_key)
+        && !gesture.capture.pointer_captured
+        && !gesture.capture.f_capture
+        && !gesture.capture.r_capture
+    {
         grab(input, gesture, host);
-        gesture.capture.f_capture = true;
-        gesture.capture.f_zoom_capture = ctx.shift;
-        gesture.capture.f_zoom_tapped = false;
-        gesture.capture.hold_anchor = ctx.shift.then_some(gesture.capture.grab_pos);
+        if r_key {
+            gesture.capture.r_capture = true;
+            let pivot = r_pivot_edge.then_some(gesture.capture.grab_pos);
+            map.begin_rotation(pivot);
+        } else {
+            gesture.capture.f_capture = true;
+            gesture.capture.f_zoom_capture = ctx.shift;
+            gesture.capture.f_zoom_tapped = false;
+            gesture.capture.hold_anchor = ctx.shift.then_some(gesture.capture.grab_pos);
+        }
     }
     if gesture.capture.f_capture && ctx.shift != gesture.capture.f_zoom_capture {
         gesture.capture.f_zoom_capture = ctx.shift;
@@ -206,7 +232,11 @@ pub(super) fn run_map(
 
     let zoom_pressed = input.is_button_pressed(MouseButton::Right);
     let zoom_released = input.is_button_released(MouseButton::Right);
-    if zoom_pressed && !gesture.capture.f_capture && !gesture.capture.zoom_btn_capture {
+    if zoom_pressed
+        && !gesture.capture.f_capture
+        && !gesture.capture.r_capture
+        && !gesture.capture.zoom_btn_capture
+    {
         grab(input, gesture, host);
         gesture.capture.zoom_btn_capture = true;
         gesture.capture.hold_anchor = Some(gesture.capture.drag_virtual);
@@ -218,7 +248,7 @@ pub(super) fn run_map(
 
     let drag_pressed = input.is_button_pressed(MouseButton::Left);
     let drag_released = input.is_button_released(MouseButton::Left);
-    if drag_pressed && !gesture.capture.f_capture {
+    if drag_pressed && !gesture.capture.f_capture && !gesture.capture.r_capture {
         grab(input, gesture, host);
         gesture.capture.left_drag = true;
     }
@@ -244,8 +274,16 @@ pub(super) fn run_map(
             let factor = (-delta.y * ZOOM_DRAG_SPEED / span).exp();
             map.zoom_now(f64::from(factor.log2()), anchor);
         }
+        if gesture.capture.r_capture && delta.y != 0.0 {
+            let span = win.x.max(win.y) * ROTATE_DRAG_SPAN;
+            map.rotate_by(rotate::turn_deg(delta.y * ROTATE_DRAG_SPEED, span));
+        }
     }
 
+    if gesture.capture.r_capture && !input.is_key_down(KeyCode::KeyR) {
+        map.snap_rotation();
+        gesture.capture.r_capture = false;
+    }
     if gesture.capture.f_capture && !input.is_key_down(KeyCode::KeyF) {
         let dragged =
             (gesture.capture.drag_virtual - gesture.capture.grab_pos).length() > TAP_SLACK;

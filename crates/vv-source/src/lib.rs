@@ -44,6 +44,7 @@ pub mod convert;
 mod decode;
 pub mod dot;
 pub mod map;
+mod map_label;
 pub mod mvt;
 pub mod pdf;
 mod pdf_scene;

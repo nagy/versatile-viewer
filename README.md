@@ -151,21 +151,31 @@ A `.pmtiles` file opens as a local vector map: one PMTiles v3 archive holds
 every tile, and no server, network worker or on-disk tile cache sits behind it.
 The archive carries no style, so the viewer reads a sidecar `style.json` next to
 it, or the file named by `--style`. The sidecar gives the opening center and
-zoom, background, and the fill and line layers. Symbol layers, glyphs, sprites
-and fill patterns are skipped; labels and icons are not drawn in this cut.
+zoom, background, the fill and line layers, and symbol text layers. Glyph PBFs,
+sprites and fill patterns are skipped; icons are not drawn in this cut. Text
+labels take the host font stack through the system font database, fall back to
+the host sans-serif, and warn once on stderr when Noto Sans is missing. Point and
+line labels get halo and collision placement. Point labels stay screen-upright
+while the map rotates; line labels follow their line and flip upright to stay
+readable. Label text has the style's pixel size at rest and scales with the map
+during a zoom glide.
 
 Tile decoding, scene-list styling and assembly, and the display-list encode all
 stay off the main thread, so the frame keeps moving the old list while newer
-tiles decode. The map paints through that pass, so zooming past the archive's
-deepest tile level stays sharp and no texture is kept per tile. `h j k l` or the arrows pan, a left
-drag or a held `f` pans with the captured pointer, an `f` tap toggles fill at the
-cursor, `Shift+f` and the right button free-zoom, the wheel, `+`, `-`, `Space`
-and `Shift+Space` zoom, `g` returns to the archive home, and `q` quits. A
-discrete zoom eases toward its target like the image wheel zoom, and a tile
-that has not decoded yet draws its cached ancestor, so the last map stays on
-screen while new tiles land. The map pans freely past its archive bounds like a
-picture. The window title shows the zoom and the geographic center. There is no
-tilt, bearing or rotation.
+tiles decode. The geometry and the labels travel as two display lists, so the
+label list can counter-rotate the glyphs while the map geometry turns. The map
+paints through that pass, so zooming past the archive's deepest tile level stays
+sharp and no texture is kept per tile. `h j k l` or the arrows pan, a left drag
+or a held `f` pans with the captured pointer, an `f` tap toggles fill at the
+cursor, `Shift+f` and the right button free-zoom, `r` held turns the map around
+the view center with a quarter-turn snap on release, `Shift+r` holds the point
+under the pointer, the wheel, `+`, `-`, `Space` and `Shift+Space` zoom, `g`
+returns to the archive home and clears the turn, and `q` quits. A discrete zoom
+eases toward its target like the image wheel zoom, and a tile that has not
+decoded yet draws its cached ancestor, so the last map stays on screen while new
+tiles land. The map pans freely past its archive bounds like a picture. The
+window title shows the zoom and the geographic center. There is no tilt; the
+`r` turn is the only rotation.
 
 ## Directory grid and thumbnails
 
@@ -388,7 +398,8 @@ a stuck program never holds a decode worker.
 
 ### NixOS module
 
-The flake exports `nixosModules.default`, which installs `vv` and writes
+The flake exports `nixosModules.default`, which installs `vv`, adds
+`pkgs.noto-fonts` to `fonts.packages` for map labels, and writes
 `/etc/xdg/vv/converters.toml` from typed options:
 
 ```nix
