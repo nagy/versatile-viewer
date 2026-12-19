@@ -472,8 +472,8 @@ sees a blank window and not a wrong picture.
 
 The extent is in the units the list is written in, not in pixels, so the window
 keeps its default size. There is no raster behind the list: a zoom re-places the
-one encoded list, and a frame the display pass refuses shows the window
-background rather than a fallback picture.
+one encoded list, and a frame past the device buffer limit keeps the last paint
+or shows the window background rather than inventing a fallback picture.
 
 `viewport` names the box of the plane the window shows, and the window shows
 exactly that box: each axis takes its own ratio of the window to the box, so a

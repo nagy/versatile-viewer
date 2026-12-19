@@ -3,8 +3,8 @@
 //!
 //! The pass builds its `vello` renderer lazily when the first list arrives, on a
 //! worker when the host can spare a thread and on the frame thread otherwise.
-//! The same pure state machine drives both adapters, so a refusal, a stale
-//! encode and a lost worker follow one set of rules.
+//! The same pure state machine drives both adapters, so a stale encode and a
+//! lost worker follow one set of rules.
 
 use std::{
     sync::{
@@ -45,21 +45,10 @@ impl AnswersAsk for Prepared {
 /// What a frame that needs an encode asks the coordinator to do.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum FrameNeed {
-    /// This frame repeats a refused ask, so it shows the fallback.
-    Refused,
     /// No encode is in flight, so the ask can go to the worker.
     Schedule,
     /// An encode is already in flight or no worker can take one.
     Wait,
-}
-
-/// What the inline adapter does when the pass has no worker.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum InlineNeed {
-    /// The frame shows the fallback.
-    Refused,
-    /// The ask can be encoded on the calling thread.
-    Encode,
 }
 
 /// The pure coordination state of one display pass.
@@ -71,7 +60,6 @@ struct PassState<V> {
     building: bool,
     worker: bool,
     pending: Option<Ask>,
-    refused: Option<Ask>,
     failed: bool,
 }
 
@@ -82,7 +70,6 @@ impl<V> PassState<V> {
             building: false,
             worker: false,
             pending: None,
-            refused: None,
             failed: false,
         }
     }
@@ -144,21 +131,14 @@ impl<V> PassState<V> {
 
     fn on_scheduled(&mut self, ask: Ask) {
         self.pending = Some(ask);
-        self.refused = None;
     }
 
     fn on_ahead_scheduled(&mut self, ask: Ask) {
         self.pending = Some(ask);
     }
 
-    fn is_refused(&self, ask: &Ask) -> bool {
-        self.refused.as_ref().is_some_and(|won| won.same_frame(ask))
-    }
-
-    fn frame_need(&self, ask: &Ask) -> FrameNeed {
-        if self.is_refused(ask) {
-            FrameNeed::Refused
-        } else if self.can_schedule() {
+    fn frame_need(&self) -> FrameNeed {
+        if self.can_schedule() {
             FrameNeed::Schedule
         } else {
             FrameNeed::Wait
@@ -170,29 +150,8 @@ impl<V> PassState<V> {
         prepared.answers(&asked).then_some(prepared)
     }
 
-    fn on_answer_none(&mut self) {
-        self.refused = self.pending.take();
-    }
-
     fn ahead_allowed(&self, decision: &Decision) -> bool {
         self.is_worker() && !self.has_pending() && matches!(decision, Decision::Fresh)
-    }
-
-    fn inline_needs(&mut self, ask: &Ask) -> InlineNeed {
-        if self.is_refused(ask) {
-            InlineNeed::Refused
-        } else {
-            self.refused = None;
-            InlineNeed::Encode
-        }
-    }
-
-    fn on_inline_refusal(&mut self, ask: Ask) {
-        self.refused = Some(ask);
-    }
-
-    fn on_inline_encoded(&mut self) {
-        self.refused = None;
     }
 }
 
@@ -201,7 +160,7 @@ struct Worker {
     /// The frames to encode, in the order the pass asked for them.
     asks: Sender<Ask>,
     /// The encodes it finished, one per ask.
-    answers: Receiver<Option<Prepared>>,
+    answers: Receiver<Prepared>,
 }
 
 /// One display-list pass: the `vello` target, the worker that encodes its lists,
@@ -210,9 +169,9 @@ struct Worker {
 ///
 /// The pass builds lazily when the first list arrives. A host that can spare a
 /// thread gets a worker for the build and every encode after it; a host that
-/// cannot encodes in place. The caller keeps no encode, refusal or worker-loss
-/// rule of its own: it calls [`Self::draw`] once per frame and paints the raster
-/// behind the list when the call answers `false`.
+/// cannot encodes in place. The caller keeps no encode or worker-loss rule of its
+/// own: it calls [`Self::draw`] once per frame and paints the raster behind the
+/// list when the call answers `false`.
 pub struct DisplayPass {
     state: PassState<SceneView>,
     worker: Option<Worker>,
@@ -246,9 +205,9 @@ impl DisplayPass {
     /// the window, so the primitives render at the zoom and the turn the window
     /// shows. `true` answers a frame the list painted, including the paint on
     /// screen placed where this frame puts the same surface units; `false`
-    /// answers a frame with no pass yet, a frame past the pass's own budget, and
-    /// a frame whose encode is still being written with no picture behind it, so
-    /// the caller paints its raster fallback.
+    /// answers a frame with no pass yet and a frame whose encode is still being
+    /// written with no picture behind it, so the caller paints its raster
+    /// fallback.
     pub fn draw(
         &mut self,
         r: &mut Renderer,
@@ -270,20 +229,9 @@ impl DisplayPass {
         let Some(view) = self.state.view_mut() else {
             return false;
         };
-        let mut decision = match view.frame(device, queue, list, request) {
-            Ok(decision) => decision,
-            Err(err) => {
-                tracing::warn!(err = %err, "display list");
-                return false;
-            }
-        };
+        let decision = view.frame(device, queue, list, request);
         if let Decision::Needs(ask) = decision.clone() {
-            match self.state.frame_need(&ask) {
-                FrameNeed::Refused => {
-                    if let Some(view) = self.state.view_mut() {
-                        decision = view.refusal(list, request.fallback);
-                    }
-                }
+            match self.state.frame_need() {
                 FrameNeed::Schedule => {
                     let sent = self
                         .worker
@@ -389,14 +337,13 @@ impl DisplayPass {
         }
         let received = self.worker.as_ref().map(|worker| worker.answers.try_recv());
         match received {
-            Some(Ok(Some(prepared))) => {
+            Some(Ok(prepared)) => {
                 if let Some(prepared) = self.state.accept_answer(prepared)
                     && let Some(view) = self.state.view_mut()
                 {
                     view.install(prepared);
                 }
             }
-            Some(Ok(None)) => self.state.on_answer_none(),
             Some(Err(mpsc::TryRecvError::Empty)) | None => {}
             Some(Err(mpsc::TryRecvError::Disconnected)) => {
                 tracing::warn!("display list worker gone");
@@ -418,68 +365,46 @@ impl DisplayPass {
     ) -> bool {
         let mut encodes = 0;
         loop {
-            let decided = match self
+            let decided = self
                 .state
                 .view_mut()
                 .expect("a built display pass")
-                .frame(device, queue, list, request)
-            {
-                Ok(decision) => decision,
-                Err(err) => {
-                    tracing::warn!(err = %err, "display list");
-                    return false;
-                }
-            };
+                .frame(device, queue, list, request);
             let decision = match decided {
-                Decision::Needs(ask) => match self.state.inline_needs(&ask) {
-                    InlineNeed::Refused => self
+                Decision::Needs(ask) => {
+                    let encoded = self
                         .state
                         .view_mut()
                         .expect("a built display pass")
-                        .refusal(list, request.fallback),
-                    InlineNeed::Encode => {
-                        let encoded = self
-                            .state
-                            .view_mut()
-                            .expect("a built display pass")
-                            .encode_inline(ask.clone());
-                        match encoded {
-                            InlineEncode::NoEncoder => {
+                        .encode_inline(ask.clone());
+                    match encoded {
+                        InlineEncode::NoEncoder => {
+                            return self
+                                .state
+                                .view()
+                                .expect("a built display pass")
+                                .painted(&Decision::Needs(ask), request.frame)
+                                .is_some_and(|painted| composite(r, painted));
+                        }
+                        InlineEncode::Prepared(prepared) => {
+                            self.state
+                                .view_mut()
+                                .expect("a built display pass")
+                                .install(prepared);
+                            encodes += 1;
+                            if encodes > 2 {
+                                tracing::warn!("display list encode did not land");
                                 return self
                                     .state
                                     .view()
                                     .expect("a built display pass")
-                                    .painted(&Decision::Needs(ask), request.frame)
+                                    .painted(&Decision::Nothing, request.frame)
                                     .is_some_and(|painted| composite(r, painted));
                             }
-                            InlineEncode::Refused => {
-                                self.state.on_inline_refusal(ask);
-                                self.state
-                                    .view_mut()
-                                    .expect("a built display pass")
-                                    .refusal(list, request.fallback)
-                            }
-                            InlineEncode::Prepared(prepared) => {
-                                self.state.on_inline_encoded();
-                                self.state
-                                    .view_mut()
-                                    .expect("a built display pass")
-                                    .install(prepared);
-                                encodes += 1;
-                                if encodes > 2 {
-                                    tracing::warn!("display list encode did not land");
-                                    return self
-                                        .state
-                                        .view()
-                                        .expect("a built display pass")
-                                        .painted(&Decision::Nothing, request.frame)
-                                        .is_some_and(|painted| composite(r, painted));
-                                }
-                                continue;
-                            }
+                            continue;
                         }
                     }
-                },
+                }
                 decision @ (Decision::Fresh | Decision::Stale | Decision::Nothing) => decision,
             };
             return self
@@ -561,7 +486,7 @@ fn serve_pass(
     uploader: Uploader,
     pass_tx: &Sender<Result<SceneView, SceneError>>,
     asks: &Receiver<Ask>,
-    answers: &Sender<Option<Prepared>>,
+    answers: &Sender<Prepared>,
 ) {
     let started = Instant::now();
     let built = SceneView::new(device, uploader);
@@ -588,7 +513,7 @@ fn serve_pass(
 }
 
 /// Encode every frame the pass asks for, until the frame loop drops its end.
-fn serve_encodes(encoder: &mut Encoder, asks: &Receiver<Ask>, answers: &Sender<Option<Prepared>>) {
+fn serve_encodes(encoder: &mut Encoder, asks: &Receiver<Ask>, answers: &Sender<Prepared>) {
     while let Ok(ask) = asks.recv() {
         let started = Instant::now();
         let prepared = ask.prepare(encoder);
@@ -645,7 +570,6 @@ mod tests {
             band: Rect::new(0.0, 0.0, 10.0, 10.0),
             scale,
             list_box: None,
-            holds: false,
         }
     }
 
@@ -687,7 +611,7 @@ mod tests {
     fn a_worker_that_died_while_encoding_latches() {
         let mut state = built(true);
         let ask = ask(1.0);
-        assert_eq!(state.frame_need(&ask), FrameNeed::Schedule);
+        assert_eq!(state.frame_need(), FrameNeed::Schedule);
         state.on_scheduled(ask);
         assert!(state.has_pending());
         state.on_worker_gone();
@@ -697,33 +621,18 @@ mod tests {
     }
 
     #[test]
-    fn a_refusal_latches_only_the_same_ask_and_a_new_ask_clears_it() {
+    fn a_pending_ask_waits_until_its_answer_lands() {
         let mut state = built(true);
-        let first = ask(1.0);
-        let second = ask(2.0);
-        assert_eq!(state.frame_need(&first), FrameNeed::Schedule);
-        state.on_scheduled(first.clone());
-        state.on_answer_none();
-        assert_eq!(state.frame_need(&first), FrameNeed::Refused);
-        assert_eq!(state.frame_need(&second), FrameNeed::Schedule);
-        state.on_scheduled(second.clone());
-        assert!(!state.is_refused(&first));
-        state.on_answer_none();
-        assert_eq!(state.frame_need(&second), FrameNeed::Refused);
-        assert_eq!(state.frame_need(&first), FrameNeed::Schedule);
-    }
-
-    #[test]
-    fn an_ahead_encode_keeps_the_refusal_latch() {
-        let mut state = built(true);
-        let first = ask(1.0);
-        let ahead = ask(2.0);
-        state.on_scheduled(first.clone());
-        state.on_answer_none();
-        assert_eq!(state.frame_need(&first), FrameNeed::Refused);
-        state.on_ahead_scheduled(ahead);
-        assert!(state.has_pending());
-        assert_eq!(state.frame_need(&first), FrameNeed::Refused);
+        let ask = ask(1.0);
+        assert_eq!(state.frame_need(), FrameNeed::Schedule);
+        state.on_scheduled(ask);
+        assert_eq!(state.frame_need(), FrameNeed::Wait);
+        assert!(
+            state
+                .accept_answer(FakePrepared { answers: true })
+                .is_some()
+        );
+        assert_eq!(state.frame_need(), FrameNeed::Schedule);
     }
 
     #[test]
@@ -755,26 +664,14 @@ mod tests {
         let ask = ask(1.0);
         state.on_scheduled(ask);
         assert!(!state.ahead_allowed(&Decision::Fresh));
-        state.on_answer_none();
+        assert!(
+            state
+                .accept_answer(FakePrepared { answers: true })
+                .is_some()
+        );
         assert!(state.ahead_allowed(&Decision::Fresh));
 
         let inline = built(false);
         assert!(!inline.ahead_allowed(&Decision::Fresh));
-    }
-
-    #[test]
-    fn the_inline_adapter_shares_the_refusal_latch() {
-        let mut state = built(false);
-        let first = ask(1.0);
-        let second = ask(2.0);
-        assert_eq!(state.inline_needs(&first), InlineNeed::Encode);
-        state.on_inline_refusal(first.clone());
-        assert_eq!(state.inline_needs(&first), InlineNeed::Refused);
-        assert_eq!(state.inline_needs(&second), InlineNeed::Encode);
-        assert!(!state.is_refused(&first));
-        state.on_inline_refusal(second.clone());
-        assert_eq!(state.inline_needs(&second), InlineNeed::Refused);
-        state.on_inline_encoded();
-        assert_eq!(state.inline_needs(&second), InlineNeed::Encode);
     }
 }

@@ -17,33 +17,26 @@
 //! flattens the curves on the device at the frame's own zoom.
 //!
 //! The encode covers the window and no more (see [`band_of`]), because `vello`
-//! flattens every curve it was given and its bump allocators are fixed sizes
-//! picked for a bench scene: a book zoomed a few times overflows them and paints
-//! *nothing*, with no error to report. A frame therefore keeps the primitives
-//! whose boxes meet the window's box in surface units, padded by
-//! `BAND_MARGIN`, and always keeps a clip, a layer and a marker: the stack must
-//! keep its shape.
+//! flattens every curve it was given and an off-window path still bills the
+//! flatten pass. A frame therefore keeps the primitives whose boxes meet the
+//! window's box in surface units, padded by `BAND_MARGIN`, and always keeps a
+//! clip, a layer and a marker: the stack must keep its shape.
 //!
 //! A band bounds one document's worth of work, not one primitive's. A
-//! page-spanning path of twenty thousand curves starves the same allocators at a
-//! deep zoom, so a path that alone asks for more than [`PRIMITIVE_BUDGET`] is
-//! flattened to the band and clipped to it: a curve whose hull misses the band
-//! becomes the chord between its own ends, and only the curves that reach the
-//! band are flattened. That clip is the one place where a curve stops being
-//! flattened at the frame's own zoom, so a band remembers the scale it was
-//! flattened for and a frame past [`LADDER`] times it re-encodes (see
-//! [`CLIP_PX`]).
+//! page-spanning path of twenty thousand curves asks more lines than one frame
+//! holds whole at a deep zoom, so a path that alone asks for more than
+//! [`PRIMITIVE_BUDGET`] is flattened to the band and clipped to it: a curve whose
+//! hull misses the band becomes the chord between its own ends, and only the
+//! curves that reach the band are flattened. That clip is the one place where a
+//! curve stops being flattened at the frame's own zoom, so a band remembers the
+//! scale it was flattened for and a frame past [`LADDER`] times it re-encodes
+//! (see [`CLIP_PX`]).
 //!
-//! [`Work`] counts the lines a frame would flatten, and it over-reports (see
-//! [`LINE_BUDGET`]), so a frame that will not fit is refused and shown as
-//! whatever the caller keeps behind the list: a raster of the plane, which has no
-//! such limit, or the last paint ([`Fallback::LastPaint`]), stale in sharpness
-//! alone.
-//!
-//! A refusal gives up the band first, when the box this frame shows is worth it
-//! ([`SceneView::tighten`]): a band outlives the frame that made it and [`Work`]
-//! counts a primitive whole, so the bill of the widest frame the window ever held
-//! would otherwise refuse every zoom that followed.
+//! `vello` 0.12's fixed bump buffers are patched in the Nix build to grow and
+//! retry when the counters exceed their capacities, up to the device binding
+//! limit. A frame past that limit falls back to whatever the caller keeps behind
+//! the list: a raster of the plane, which has no such limit, or the last paint
+//! ([`Fallback::LastPaint`]), stale in sharpness alone.
 //!
 //! A [`Primitive::Image`] carries pixels and not a texture, so the pass uploads
 //! each leaf once, keyed by the leaf's address. Each table entry keeps the
@@ -176,6 +169,9 @@ pub struct SceneView {
     /// A taken encoder makes [`Self::frame`] answer [`Decision::Needs`] instead
     /// of encoding (see [`Self::install`]).
     encoder: Option<Encoder>,
+    /// The last frame that failed at the device limit, so later frames do not
+    /// retry the same render every tick.
+    refused: Option<Refused>,
     /// The frame `target` holds: its list, its transform and its size.
     ///
     /// A frame that asks for exactly this one draws the texture again instead of
@@ -213,7 +209,8 @@ struct Base {
     band: kurbo::Rect,
     /// What `vello` has to flatten for the primitives it kept, in surface units.
     ///
-    /// A frame applies its own scale to it instead of walking the paths again.
+    /// A frame applies its own scale instead of walking the paths again, to tell
+    /// when a covering band has become too wide for the window it now shows.
     work: Work,
     /// The box of the plane the encoded list answers, or `None` for a list of
     /// the whole plane.
@@ -269,6 +266,15 @@ struct Encoded {
     clipped: bool,
 }
 
+/// A frame whose encode exceeded the device buffer limit, so it is not retried
+/// until another encode lands or the picture is forgotten.
+#[derive(Clone)]
+struct Refused {
+    list: Arc<[Primitive]>,
+    to_window: Affine,
+    size: (u32, u32),
+}
+
 /// The frame the target holds.
 #[derive(Clone)]
 struct Drawn {
@@ -291,9 +297,9 @@ struct Drawn {
 
 /// What a frame the pass cannot hold answers instead of a paint.
 ///
-/// A frame past the estimate is one `vello` paints *nothing* of, and it says so to
-/// nobody, so the pass refuses it here. What the refusal shows is the caller's to
-/// state, because only the caller knows what it keeps behind the list.
+/// A frame past the device binding limit is one `vello` cannot paint even after
+/// growing its buffers. What the refusal shows is the caller's to state, because
+/// only the caller knows what it keeps behind the list.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Fallback {
     /// Nothing: the frame answers no paint, and a caller that holds a raster of
@@ -311,7 +317,8 @@ pub enum Fallback {
 }
 
 /// What one frame asks the pass for: where the list lands, at what size, what a
-/// frame past the budget answers, and where a page step would take the window.
+/// frame the renderer cannot hold answers, and where a page step would take the
+/// window.
 ///
 /// The four travel together because every one of them is a fact about that frame
 /// alone.
@@ -321,7 +328,7 @@ pub struct Request<'a> {
     pub frame: &'a region::Frame,
     /// The target size, in pixels.
     pub size: (u32, u32),
-    /// What a frame past the budget answers (see [`Fallback`]).
+    /// What a frame past the device buffer limit answers (see [`Fallback`]).
     pub fallback: Fallback,
     /// The frames a page step would land on, one each way, in the same window.
     ///
@@ -375,11 +382,6 @@ pub struct Ask {
     /// The box of the plane the list answers, which bounds the ink of the
     /// encode this ask builds (see [`Request::list_box`]).
     pub(super) list_box: Option<region::Crop>,
-    /// Whether the installed encode already answers this frame.
-    ///
-    /// Then the band outgrew it, and no encode is written before
-    /// [`Encoder::tighten`] decides.
-    pub(super) holds: bool,
 }
 
 #[allow(
@@ -393,42 +395,14 @@ impl std::fmt::Debug for Ask {
             .field("plane", &self.plane)
             .field("band", &self.band)
             .field("scale", &self.scale)
-            .field("holds", &self.holds)
             .finish()
     }
 }
 
 impl Ask {
     /// Encode this ask, and answer what to install.
-    ///
-    /// `None` answers a frame the walk cannot pay for, which
-    /// [`SceneView::refusal`] then answers for its caller.
-    pub fn prepare(self, encoder: &mut Encoder) -> Option<Prepared> {
-        encoder.prepare(
-            &self.list,
-            self.plane,
-            self.band,
-            self.scale,
-            self.holds,
-            self.list_box,
-        )
-    }
-
-    /// Whether this ask is the frame `other` asks for: the same list, the same
-    /// box, the same scale.
-    ///
-    /// A frame that asks for a box an encode already refused asks nothing new,
-    /// so a refusal is not a walk per frame.
-    #[must_use]
-    #[allow(
-        clippy::float_cmp,
-        reason = "the same box is the same bits: an ask repeats only when nothing moved"
-    )]
-    pub fn same_frame(&self, other: &Ask) -> bool {
-        Arc::ptr_eq(&self.list, &other.list)
-            && self.plane == other.plane
-            && self.band == other.band
-            && self.scale == other.scale
+    pub fn prepare(self, encoder: &mut Encoder) -> Prepared {
+        encoder.prepare(&self.list, self.plane, self.band, self.scale, self.list_box)
     }
 }
 
@@ -440,8 +414,6 @@ impl Ask {
 pub enum InlineEncode {
     /// The encode is ready to install.
     Prepared(Prepared),
-    /// The box this frame shows cannot pay for the walk.
-    Refused,
     /// The encoder already left for a worker.
     NoEncoder,
 }
@@ -478,39 +450,16 @@ impl Encoder {
     }
 
     /// Encode `list` for one [`Ask`], and answer the scene to install.
-    ///
-    /// `holds` is the ask's own answer to whether the encode it already has draws
-    /// this frame; then [`Self::tighten`] decides whether the box is worth the walk
-    /// before anything is written.
-    ///
-    /// `None` answers a box the walk cannot pay for, and the caller shows what
-    /// [`SceneView::refusal`] answers for it.
     fn prepare(
         &mut self,
         list: &Arc<[Primitive]>,
         plane: (f32, f32),
         band: kurbo::Rect,
         scale: f64,
-        holds: bool,
         list_box: Option<region::Crop>,
-    ) -> Option<Prepared> {
-        if holds {
-            if !self.tighten(list, band, scale) {
-                return None;
-            }
-            self.keep(list, plane, band, scale, list_box);
-        } else {
-            self.keep(list, plane, band, scale, list_box);
-            if self
-                .encoded
-                .as_ref()
-                .is_some_and(|base| base.work.too_heavy(scale))
-                && self.tighten(list, band, scale)
-            {
-                self.keep(list, plane, band, scale, list_box);
-            }
-        }
-        Some(Prepared {
+    ) -> Prepared {
+        self.keep(list, plane, band, scale, list_box);
+        Prepared {
             // The scene leaves the encoder: the pass that installs it is the
             // one that places it, and the next encode writes a new one.
             scene: std::mem::take(&mut self.base),
@@ -518,7 +467,7 @@ impl Encoder {
                 .encoded
                 .clone()
                 .expect("an encode leaves the base it wrote"),
-        })
+        }
     }
 
     /// Encode `list` for `band` and keep it as the base every frame places.
@@ -558,40 +507,6 @@ impl Encoder {
             room => room.insert(Counts::new(list)),
         };
         counts.survey(band)
-    }
-
-    /// Whether the box this frame shows is a box the pass should encode for.
-    ///
-    /// A base the frame outgrew is still the base of every frame that shrank back
-    /// into it, and [`Work`] counts a primitive whole however little of it the
-    /// window shows, so the bill of the widest frame the window ever held would
-    /// otherwise refuse every zoom that followed. Counting the box of *this* frame
-    /// instead is the way out.
-    ///
-    /// The first count of a primitive walks its path, so it is spent only where it
-    /// can pay: a box whose bound would still run past [`LINE_BUDGET`] is refused
-    /// at once. A primitive the encoder clips asks for the corner the box shows
-    /// instead, so a box the survey calls too heavy is still worth an encode when a
-    /// primitive over [`PRIMITIVE_BUDGET`] has a clip; a dashed stroke is the case
-    /// without one.
-    fn tighten(&mut self, list: &Arc<[Primitive]>, band: kurbo::Rect, scale: f64) -> bool {
-        let Some(base) = self.encoded.as_ref() else {
-            return false;
-        };
-        let (had, wants) = (base.band.area(), band.area());
-        // A band this frame already is, and a box of no area or no bound, hold
-        // nothing a second walk could bound.
-        if base.band == band || !(had.is_finite() && wants > 0.0) {
-            return false;
-        }
-        if base.work.lines_at(scale) / (had / wants) > LINE_BUDGET {
-            return false;
-        }
-        let (kept, work) = self.survey(list, band);
-        !work.too_heavy(scale)
-            || kept.iter().any(|&(index, own)| {
-                own.lines_at(scale) > PRIMITIVE_BUDGET && clippable(&list[index])
-            })
     }
 
     /// Encode the primitives of `list` whose ink reaches `band`, in surface
@@ -917,6 +832,7 @@ impl SceneView {
             size: (1, 1),
             uploader,
             encoder: Some(Encoder::blank()),
+            refused: None,
             drawn: None,
             asked: None,
         })
@@ -933,6 +849,7 @@ impl SceneView {
         let Prepared { scene, base } = prepared;
         self.held.retain(|held| held.base.band != base.band);
         self.held.insert(0, Held { scene, base });
+        self.refused = None;
         // A glide needs the band it is leaving as much as the one it walks into,
         // so the pass keeps the bands nearest the one just installed.
         let new = self.held[0].base.band.center().y;
@@ -955,6 +872,7 @@ impl SceneView {
     /// Only the caller knows that another picture took the window over.
     pub fn forget(&mut self) {
         self.drawn = None;
+        self.refused = None;
         self.held.clear();
     }
 
@@ -969,34 +887,26 @@ impl SceneView {
 
     /// Encode `ask` on the calling thread when the pass still owns its encoder.
     ///
-    /// The caller decides what a refusal shows and when to install the answer;
-    /// this is the encode half of the in-place adapter (see
-    /// [`crate::display::DisplayPass`]).
+    /// The caller decides when to install the answer; this is the encode half of
+    /// the in-place adapter (see [`crate::display::DisplayPass`]).
     pub fn encode_inline(&mut self, ask: Ask) -> InlineEncode {
         let Some(encoder) = self.encoder.as_mut() else {
             return InlineEncode::NoEncoder;
         };
-        match ask.prepare(encoder) {
-            Some(prepared) => InlineEncode::Prepared(prepared),
-            None => InlineEncode::Refused,
-        }
+        InlineEncode::Prepared(ask.prepare(encoder))
     }
 
     /// One frame of the pass, up to the paint.
     ///
     /// `frame` maps surface units onto the window, so a zoom and a pan cost a copy
     /// of the encoded list and not an encode (see [`Self::encode_inline`]).
-    ///
-    /// # Errors
-    ///
-    /// Returns [`SceneError`] when vello refuses the frame.
     pub fn frame(
         &mut self,
         device: &wgpu::Device,
         queue: &wgpu::Queue,
         list: &Arc<[Primitive]>,
         request: Request<'_>,
-    ) -> Result<Decision, SceneError> {
+    ) -> Decision {
         let Request {
             frame,
             size,
@@ -1029,35 +939,39 @@ impl SceneView {
                 && drawn.to_window == to_window
                 && Arc::ptr_eq(&drawn.list, list)
             {
-                return Ok(Decision::Fresh);
+                return Decision::Fresh;
             }
             // A window that moved since the last frame is still moving, so this
             // frame places the paint it has and leaves the paint of the settled
             // size to the frame that finds the size at rest. A list this pass never
             // painted is painted.
             if moved && drawn.size != size && Arc::ptr_eq(&drawn.list, list) {
-                return Ok(Decision::Stale);
+                return Decision::Stale;
             }
+        }
+        if self.refused.as_ref().is_some_and(|refused| {
+            Arc::ptr_eq(&refused.list, list)
+                && refused.to_window == to_window
+                && refused.size == size
+        }) {
+            return self.refusal_decision(list, fallback);
         }
         let plane = (frame.img.width, frame.img.height);
         let visible = window_hull(to_window, size);
         let band = band_of(visible, BAND_MARGIN);
-        // What the frame asks `vello` to flatten is bounded by the largest
-        // factor of the placing transform, which is its largest singular value:
-        // the linear part is a turn composed with the two factors, so its two
-        // column norms are those factors and a turn leaves them alone.
-        // A budget must over-report and never under-report, so the larger one
-        // is the answer even when the window shows more of the coarser axis.
+        // The frame's scale is the largest factor of the placing transform,
+        // which is its largest singular value: the linear part is a turn composed
+        // with the two factors, so its two column norms are those factors and a
+        // turn leaves them alone. The larger one bounds the flattening work even
+        // when the window shows more of the coarser axis.
         let [xx, yx, xy, yy, _, _] = to_window.as_coeffs();
         let scale = xx.hypot(yx).max(xy.hypot(yy));
         // The encode this frame paints from, if the pass holds one: the band the
         // window shows, or a band a worker wrote ahead of a page step.
         let holds = self.holding(list, plane, visible, band, scale);
-        // Every question below is asked of the one encode this frame would paint:
-        // its bill is what the renderer flattens and its band is what bounds it.
         let heavy = holds
             .and_then(|index| self.held.get(index))
-            .is_some_and(|held| held.base.work.too_heavy(scale));
+            .is_some_and(|held| held.base.work.lines_at(scale) > BAND_BUDGET);
         let outgrew = holds.is_none_or(|index| self.held[index].base.band != band);
         if holds.is_none() || (heavy && outgrew) {
             // An encode of a list that does not answer this window would paint a
@@ -1065,32 +979,35 @@ impl SceneView {
             // and the band this window shows may reach past it (see
             // [`Request::list_box`]).
             if !list_holds(list_box, band) {
-                return Ok(Decision::Nothing);
+                return Decision::Nothing;
             }
             // A frame that cannot encode here paints the encode it has: a source
             // whose own zoom lays it out again answers a new list on every frame of
             // a held key, and without this it would paint nothing until the key was
             // released, because every encode it asked for arrives after its list
             // moved on.
-            if !heavy && let Some(index) = self.paints_held(fallback, plane, visible, scale) {
-                self.paint(device, queue, to_window, size, index)?;
+            if !heavy
+                && let Some(index) = self.paints_held(fallback, plane, visible, scale)
+                && let Some(refusal) =
+                    self.paint_or_refusal(device, queue, to_window, size, index, list, fallback)
+            {
+                return refusal;
             }
-            return Ok(Decision::Needs(Ask {
+            return Decision::Needs(Ask {
                 list: Arc::clone(list),
                 plane,
                 band,
                 scale,
-                holds: holds.is_some(),
                 list_box,
-            }));
+            });
         }
-        if heavy {
-            return Ok(self.refusal(list, fallback));
+        if let Some(index) = holds
+            && let Some(refusal) =
+                self.paint_or_refusal(device, queue, to_window, size, index, list, fallback)
+        {
+            return refusal;
         }
-        if let Some(index) = holds {
-            self.paint(device, queue, to_window, size, index)?;
-        }
-        Ok(Decision::Fresh)
+        Decision::Fresh
     }
 
     /// The encode this frame paints from: the first one whose band the window
@@ -1168,7 +1085,6 @@ impl SceneView {
             plane,
             band,
             scale,
-            holds: false,
             list_box,
         })
     }
@@ -1193,6 +1109,7 @@ impl SceneView {
         else {
             return Ok(());
         };
+        let size = (size.0.max(1), size.1.max(1));
         // Every frame that waits on the worker with no answer back finds the same
         // paint under the same transform here: it composites it again and paints
         // nothing, so a hold costs one render per encode that lands.
@@ -1202,30 +1119,84 @@ impl SceneView {
         if holds_this {
             return Ok(());
         }
-        self.resize(device, size);
+        // A resize keeps the old target until the render lands: a frame that
+        // fails must still place the paint it had rather than an empty texture
+        // of the new size.
+        let fresh = (self.size != size).then(|| target_of(device, &self.uploader, size));
+        let (target_size, view) = match &fresh {
+            Some((_, view, _)) => (size, view),
+            None => (self.size, &self.view),
+        };
         self.framed.reset();
         self.framed.append(&self.held[index].scene, Some(to_window));
         self.renderer.render_to_texture(
             device,
             queue,
             &self.framed,
-            &self.view,
+            view,
             &RenderParams {
                 // Transparent, so the letterbox bars stay the window's own color
                 // and the scene paints only where a primitive is.
                 base_color: VelloColor::TRANSPARENT,
-                width: self.size.0,
-                height: self.size.1,
+                width: target_size.0,
+                height: target_size.1,
                 antialiasing_method: AA,
             },
         )?;
+        if let Some((target, view, texture)) = fresh {
+            self.target = target;
+            self.view = view;
+            self.texture = texture;
+            self.size = size;
+        }
+        self.refused = None;
         self.drawn = Some(Drawn {
             list,
             to_window,
             plane,
-            size: self.size,
+            size: target_size,
         });
         Ok(())
+    }
+
+    /// Paint one held encode, or turn a renderer refusal into the caller's
+    /// fallback instead of failing the frame.
+    #[allow(clippy::too_many_arguments)]
+    fn paint_or_refusal(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        to_window: Affine,
+        size: (u32, u32),
+        index: usize,
+        list: &Arc<[Primitive]>,
+        fallback: Fallback,
+    ) -> Option<Decision> {
+        match self.paint(device, queue, to_window, size, index) {
+            Ok(()) => None,
+            Err(SceneError::Renderer(err)) => {
+                tracing::debug!(err = %err, "display list frame");
+                self.refused = Some(Refused {
+                    list: Arc::clone(list),
+                    to_window,
+                    size,
+                });
+                Some(self.refusal_decision(list, fallback))
+            }
+        }
+    }
+
+    fn refusal_decision(&mut self, list: &Arc<[Primitive]>, fallback: Fallback) -> Decision {
+        let kept = matches!(
+            (fallback, &self.drawn),
+            (Fallback::LastPaint, Some(drawn)) if Arc::ptr_eq(&drawn.list, list)
+        );
+        if kept {
+            Decision::Stale
+        } else {
+            self.drawn = None;
+            Decision::Nothing
+        }
     }
 
     /// The encode this frame could paint instead of nothing: one of the same
@@ -1256,29 +1227,6 @@ impl SceneView {
         self.held.iter().position(|held| {
             held.base.plane == plane && held.base.covers(visible) && held.base.holds_scale(scale)
         })
-    }
-
-    /// What a frame past the budget answers.
-    ///
-    /// A caller that holds a raster of this plane asks for nothing: its patch is
-    /// sharp, and a stretched paint under it would only delay it
-    /// ([`Fallback::Nothing`] answers [`Decision::Nothing`]). A list with nothing
-    /// behind it shows the last encode instead, which is stale in sharpness only
-    /// ([`Decision::Stale`]).
-    ///
-    /// A caller that encodes on a worker asks this for the frame an
-    /// [`Ask::prepare`] declined.
-    pub fn refusal(&mut self, list: &Arc<[Primitive]>, fallback: Fallback) -> Decision {
-        let kept = matches!(
-            (fallback, &self.drawn),
-            (Fallback::LastPaint, Some(drawn)) if Arc::ptr_eq(&drawn.list, list)
-        );
-        tracing::debug!(budget = LINE_BUDGET, kept, "display list too heavy");
-        if kept {
-            return Decision::Stale;
-        }
-        self.drawn = None;
-        Decision::Nothing
     }
 
     /// What `decision` composites, or `None` when the frame paints nothing.
@@ -1315,8 +1263,8 @@ impl SceneView {
     ///
     /// The paint of `drawn` covers the window of the frame it painted, so the
     /// picture lands where the mapping `to_window ∘ drawn.to_window⁻¹` puts it: a
-    /// drag changes the fit scale, and a frame pushed past the budget may have
-    /// zoomed as well.
+    /// drag changes the fit scale, and a frame placed stale may have zoomed as
+    /// well.
     /// A plane that moved under the paint is one stretch inside that chain (see
     /// [`paint_place`]).
     fn place_stale(&self, drawn: &Drawn, frame: &region::Frame) -> Painted<'_> {
@@ -1326,19 +1274,6 @@ impl SceneView {
             src,
             quad,
         }
-    }
-
-    /// Take a window size, rebuilding the target when it moved.
-    fn resize(&mut self, device: &wgpu::Device, size: (u32, u32)) {
-        let size = (size.0.max(1), size.1.max(1));
-        if self.size == size {
-            return;
-        }
-        let (target, view, texture) = target_of(device, &self.uploader, size);
-        self.target = target;
-        self.view = view;
-        self.texture = texture;
-        self.size = size;
     }
 }
 
@@ -1632,25 +1567,24 @@ fn clippable(primitive: &Primitive) -> bool {
             .is_none_or(|outline| outline.style.dash_pattern.is_empty())
 }
 
-/// The most flattened lines one frame may ask `vello` for.
+/// The estimated lines above which a covering band gives way to a narrower one
+/// when the window shrinks into it.
 ///
-/// `vello_encoding::BufferSizes::new` fixes that buffer at `1 << 21` entries
-/// ("hand picked to accommodate the vello test scenes as well as paris-30k"), and a
-/// frame that runs past it is abandoned without an error.
-/// [`Work`] over-reports what the flattener writes, by 1.16 at an eighth of the fit
-/// scale, 2.2 at one to one and 4.5 at a deep zoom, so this budget keeps a third
-/// of the buffer clear in the worst case (see `docs/measurements/display-budget.md`).
-const LINE_BUDGET: f64 = ((1u32 << 21) * 3 / 4) as f64;
+/// This is a heuristic for dropping the off-window ink a wider band kept, not a
+/// refusal: the patched renderer grows its buffers for whatever the narrower
+/// band still asks for.
+const BAND_BUDGET: f64 = ((1u32 << 21) * 3 / 4) as f64;
 
 /// The most lines one primitive may ask `vello` to flatten before the encoder
 /// clips it to the band.
 ///
 /// A path is a document's own geometry, so nothing bounds what a producer wrote:
 /// one page-spanning path of twenty thousand curves asks for more than a whole band,
-/// and clipping it is the only way that frame paints at all. A primitive under the
-/// budget is handed over whole, because the clip walks and flattens the path on the
-/// frame thread, which is 20 to 45 ms on the fixtures this tree tests.
-const PRIMITIVE_BUDGET: f64 = LINE_BUDGET;
+/// and clipping it bounds the work and the memory the retrying renderer needs. A
+/// primitive under the budget is handed over whole, because the clip walks and
+/// flattens the path on the frame thread, which is 20 to 45 ms on the fixtures this
+/// tree tests.
+const PRIMITIVE_BUDGET: f64 = BAND_BUDGET;
 
 /// The deviation, in device pixels, a clipped curve may show at the scale its
 /// band was encoded for.
@@ -1737,8 +1671,8 @@ impl Faces {
     /// What the outline of glyph `id` in the face of `run` asks a flattener for.
     ///
     /// A bound rather than nothing when the face does not resolve or carries no such
-    /// glyph, because a count that over-reports is a frame kept back and a count that
-    /// under-reports is a frame `vello` paints nothing of.
+    /// glyph, because a count that over-reports is a path clipped earlier than it
+    /// must be, and a count that under-reports is a frame `vello` cannot hold whole.
     fn outline(&mut self, run: &GlyphRun, id: u32) -> Outline {
         let entry = self
             .faces
@@ -1836,12 +1770,6 @@ impl Work {
         }
         let curves = self.curves * scale.sqrt() * RSQRT_OF_TOLERANCE;
         self.lines + curves.max(LINES_PER_CURVE * self.curve_count)
-    }
-
-    /// Whether `vello` cannot hold the band at `scale`.
-    #[must_use]
-    fn too_heavy(&self, scale: f64) -> bool {
-        self.lines_at(scale) > LINE_BUDGET
     }
 
     /// Add `curves` glyph curves, each spanning at most `span` units at one to
@@ -2951,34 +2879,6 @@ mod tests {
         );
     }
 
-    /// `vello` answers *nothing* on a frame past its lines buffer and reports nothing
-    /// at all, so the caller must be told. What `LINE_BUDGET` is worth against the real
-    /// buffer is a measurement no test here can assert.
-    #[test]
-    fn a_heavy_band_is_refused() {
-        let mut light = Work::default();
-        count(&mut light, &wave(4, 10.0), &mut Faces::default());
-        let mut heavy = Work::default();
-        // Two thousand curves across a page, the shape a flattened export hands
-        // over: a band keeps it whole, and the flatten pass divides it whole.
-        count(&mut heavy, &wave(2000, 400.0), &mut Faces::default());
-
-        for scale in [1.0, 4.0, 16.0] {
-            assert!(
-                !light.too_heavy(scale),
-                "a handful of small curves paints at {scale}x"
-            );
-            assert!(
-                !heavy.too_heavy(scale),
-                "the page-spanning path still fits at {scale}x"
-            );
-        }
-        assert!(
-            heavy.too_heavy(256.0),
-            "a deep zoom of that path cannot fit the renderer"
-        );
-    }
-
     /// The clip walks and flattens the path on the frame thread, so it is paid only
     /// where the primitive alone is more than a band can hold: eight times the fit is a
     /// frame the renderer holds whole, and four hundred times is past
@@ -3048,14 +2948,10 @@ mod tests {
             plane: (100.0, 100.0),
             band: kurbo::Rect::new(0.0, 0.0, 100.0, 100.0),
             scale: 1.0,
-            holds: false,
             list_box: None,
         };
         let asked = ask(0.0);
-        let prepared = asked
-            .clone()
-            .prepare(&mut encoder)
-            .expect("the list encodes");
+        let prepared = asked.clone().prepare(&mut encoder);
         assert!(prepared.answers(&asked), "an encode answers its own ask");
         assert!(
             !prepared.answers(&ask(0.0)),

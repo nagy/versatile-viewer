@@ -9,7 +9,7 @@ A display list is written in the producer's own units and carries no scale, so
 the viewer decides where those units land in the window. Until this record, one
 number decided it: `region::Frame` carried `scale: f32`, `to_window` built one
 uniform `kurbo::Affine` from it, and `band_of`, `window_hull`, `place_stale` and
-the linear part `too_heavy` reads all agreed with that one number.
+the scale measure the display pass reads all agreed with that one number.
 
 That is right for a picture and for a document of a fixed page, and wrong for a
 drawing whose axes are independent. A plot with a time axis and a price axis
@@ -37,9 +37,9 @@ turned texture draw and the grid cell take.
 Nothing in the paint path had to learn about the two factors. `DisplayPass::draw`
 already built one `Affine` per frame and every consumer below it — the band, the
 window hull, the placement of a reused paint — reads that affine and never the
-frame. The one place that reads the linear part directly is `too_heavy`'s
-measure, and it takes the larger of the affine's two column norms now, because a
-turn mixes both axes into both columns.
+frame. The one place that reads the linear part directly is the display pass's
+scale measure, and it takes the larger of the affine's two column norms now,
+because a turn mixes both axes into both columns.
 
 **A stated viewport is the fit.** `ViewState::viewport` holds the box of the
 plane the window shows, and `viewport_scale(win)` answers the two ratios of the

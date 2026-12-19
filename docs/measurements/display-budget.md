@@ -1,17 +1,16 @@
 # The display list's budget, measured
 
-Status: measurement, 2026-11-27. The constants it sets live in
+Status: measurement, 2026-11-27; updated 2026-12-19 when vello began growing
+its bump buffers. The constants it sets live in
 `crates/vv-gpu/src/display.rs`.
 
 ## The question
 
-`Work` counts the lines a frame asks `vello` to flatten, and two constants rest
-on that count: `LINE_BUDGET` decides whether a band is refused, and
-`PRIMITIVE_BUDGET` decides whether one path is clipped to the band. `vello`
-sizes its own buffers with Wang's formula, this pass counts with the same
-formula, and a frame either of them starves paints *nothing* and reports
-nothing, so the estimate has to be an upper bound. How far does it run past
-what the flattener actually writes?
+`Work` counts the lines a frame asks `vello` to flatten, and that count decides
+whether one path is clipped to the band (`PRIMITIVE_BUDGET`). `vello` sizes its
+own buffers with Wang's formula and this pass counts with the same formula, so
+the estimate has to be an upper bound. How far does it run past what the
+flattener actually writes?
 
 ## The method
 
@@ -108,31 +107,32 @@ asks 479,632 lines, against 1,881,600 by the bound.
 - `LINES_PER_CURVE` is 8, not `vello_encoding`'s 5, so the count never answers
   less than the renderer writes: the floor of a budget over-reports or it is not
   a floor.
-- `LINE_BUDGET` is three quarters of the real `1 << 21`. With the smallest
-  measured over-count of 1.16, an estimate that large is at most 65% of the
-  buffer the renderer holds, so a third of it stays clear, and a document of
-  straight segments, which the count measures exactly, sits at 75%.
 - A glyph run is counted from the face's outlines and not from a bound, so the
   floor above is the only assumption it rests on: the sweep measured path
   curves, and a glyph curve flattens like one. A glyph's straight segments are
   counted as the lines they are, the way a path's are, because they are the one
   case where a fixed floor would answer less than the renderer writes.
-- `PRIMITIVE_BUDGET` is `LINE_BUDGET` itself: a primitive past a whole band
-  alone is one no band holding it can paint, so clipping it is the only way that
-  frame paints at all, and a primitive under the budget costs no 20 to 45 ms walk
-  of the frame thread. A page of twenty thousand curves at eight times its fit
-  is 1.47 M estimated lines against the 1.57 M budget, and vello paints it whole
-  at 490,000 real ones.
+- `PRIMITIVE_BUDGET` is three quarters of the real `1 << 21` lines buffer: a
+  primitive past a whole band alone is one no band holding it can paint, so
+  clipping it bounds the work and the memory a deep frame asks for, and a
+  primitive under the budget costs no 20 to 45 ms walk of the frame thread. A
+  page of twenty thousand curves at eight times its fit is 1.47 M estimated
+  lines against the 1.57 M budget, and vello paints it whole at 490,000 real
+  ones.
+- A frame whose total work crosses the defaults is no longer refused: the Nix
+  build patches `vello` and `vello_encoding` to read the bump counters and retry
+  with grown buffers up to the device binding limit. The old `LINE_BUDGET`
+  refusal was three quarters of the default line buffer; it is gone.
 
 ## Where the estimate stays loose
 
 A deep zoom of a wavy path over-reports about 4.5 times, and a shallow one of
-nearly straight curves about ten times, so the pass refuses and clips those
-frames earlier than it must. Following the flattener there would need the
-Euler-spiral fit error of each curve, which this walk does not compute; the
-refusal, the clip and the fallback are what keep the picture on screen while the
-count is loose, and the GPU tests pin the refusal against the frame the renderer
-itself paints nothing of.
+nearly straight curves about ten times, so single primitives are clipped earlier
+than vello's actual line count would require. Following the flattener there
+would need the Euler-spiral fit error of each curve, which this walk does not
+compute; the clip and the device-limit fallback are what keep the picture on
+screen while the count is loose, and the GPU tests pin both buffer growth and
+fallback at the device binding limit.
 
 ## After a vello upgrade
 
@@ -140,4 +140,6 @@ Re-run the sweep before trusting these numbers: check whether
 `render_to_texture_async` still answers the allocator, whether
 `vello_encoding::BufferSizes::new` still fixes `lines` at `1 << 21`, whether
 `flatten.wgsl` still caps a piece at a hundred lines, and whether the flattener
-still fits Euler spirals.
+still fits Euler spirals. The buffer-growth patch lives in `nix/patches/` and
+applies to `vello` and `vello_encoding` 0.12.1; re-check or reapply it on a
+version bump.

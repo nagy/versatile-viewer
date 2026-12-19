@@ -3714,8 +3714,8 @@ fn dense_book() -> Vec<u8> {
 /// A page whose whole drawing is one path of twenty thousand curves.
 ///
 /// A band keeps a primitive whole, and `vello` flattens it whole, so a path like
-/// this one starves the renderer's fixed allocators once the frame zooms in —
-/// and a frame it starves paints nothing at all, without an error.
+/// this one asks for more lines than a frame buffer can hold once the frame zooms
+/// in, past the device binding limit of the growing renderer.
 fn heavy_page() -> Vec<u8> {
     pdf_with_box(1, [0, 0, 200, 200], |_| {
         let mut out = String::from("1 0 0 rg\n0 0 200 200 re f\n0 0 1 rg\n0 100 m");
@@ -3740,11 +3740,10 @@ fn heavy_page() -> Vec<u8> {
 /// A frame that shows a corner of a page-spanning path paints that corner.
 ///
 /// `vello` flattens a path whole at the frame's scale, so a page of twenty
-/// thousand curves asks for more lines than its buffers hold at a deep zoom, and
-/// a frame past them is abandoned without a word (`Renderer::render_to_texture`
-/// is vello's non-robust path). The encoder therefore clips a path that alone
-/// asks for more than `PRIMITIVE_BUDGET` to the band, flattened at the scale the
-/// band was encoded for: the frame that shows a corner asks for the corner.
+/// thousand curves asks for more lines than the renderer's device binding limit
+/// at a deep zoom. The encoder therefore clips a path that alone asks for more
+/// than `PRIMITIVE_BUDGET` to the band, flattened at the scale the band was
+/// encoded for: the frame that shows a corner asks for the corner.
 #[test]
 #[ignore = "needs a Vulkan device"]
 fn a_deep_frame_paints_the_ink_the_band_holds() {
@@ -5293,22 +5292,20 @@ fn a_zoom_back_in_answers_the_list_again() {
     );
 }
 
-/// The frame the budget refuses is the frame `vello` itself paints nothing of.
+/// A frame past the device buffer limit falls back instead of blanking.
 ///
-/// `vello` abandons a frame whose flattened curves run past its `lines` buffer
-/// and paints no pixel of it, without an error and without a partial picture, so
-/// `vv_gpu::display` refuses that frame first. This is the measurement of where
-/// that frame starts: the renderer itself, with no budget in the way, tells where
-/// this page first blanks, and the pass then has to refuse that exact frame and
-/// still paint one at a sixty-fourth of its scale.
+/// The patched renderer grows its bump buffers to fit a heavy frame and returns
+/// an error only when the frame needs more than the device allows a single
+/// binding to hold. The pass turns that error into the caller's fallback, and a
+/// sixty-fourth of that zoom still paints the square the list states.
 /// The page is stroked with dashes because that is the shape the encoder cannot
 /// clip: a dash is laid along the whole length of a path, so a piece the clip
 /// left out would move every dash after it, and the pass keeps the path whole
-/// past the budget instead (see `clippable`). A filled page would be
+/// past the clip budget instead (see `clippable`). A filled page would be
 /// clipped to the band and paint, however deep the zoom.
 #[test]
 #[ignore = "needs a Vulkan device"]
-fn a_band_past_the_budget_is_the_frame_the_renderer_blanks_on() {
+fn a_band_past_the_device_buffer_limit_falls_back() {
     use vv_core::{
         dim::{SurfaceSize, WindowSize, WindowVector},
         region,
@@ -5337,12 +5334,12 @@ fn a_band_past_the_budget_is_the_frame_the_renderer_blanks_on() {
     )
     .expect("a vello renderer beside the pass");
 
-    // Where the renderer itself runs out: the first zoom of the sweep whose
-    // whole frame holds no pixel at all.
-    let blank = (0..16)
+    // Where the patched renderer can no longer satisfy the frame: the first
+    // zoom of the sweep whose buffers cannot grow past the device limit.
+    let limit = (0..16)
         .map(|step| 8.0 * 2f32.powi(step))
-        .find(|&scale| vello_shot(&mut renderer, &canvas, &list, &frame(scale)).lit() == 0)
-        .expect("a deep enough zoom of this page runs the renderer out");
+        .find(|&scale| vello_shot(&mut renderer, &canvas, &list, &frame(scale)).is_err())
+        .expect("a deep enough zoom of this page runs the renderer out of device limit");
 
     let mut pass = DisplayPass::default();
     let _ = show_list_frame(&mut canvas, &mut pass, &list, &frame(1.0))
@@ -5352,17 +5349,17 @@ fn a_band_past_the_budget_is_the_frame_the_renderer_blanks_on() {
             &mut canvas,
             &mut pass,
             &list,
-            &frame(blank),
+            &frame(limit),
             Fallback::Nothing
         ),
-        "the frame the renderer blanks on is a frame the pass refuses"
+        "the frame past the device limit falls back"
     );
 
-    // And the budget is a bound a reader can live with: a sixty-fourth of that
+    // And the limit is a bound a reader can live with: a sixty-fourth of that
     // zoom is still a frame the pass paints, and it paints the square the list
     // states in the middle of its page.
-    let pixels = show_list_frame(&mut canvas, &mut pass, &list, &frame(blank / 64.0))
-        .expect("a sixty-fourth of the blanking zoom fits the budget");
+    let pixels = show_list_frame(&mut canvas, &mut pass, &list, &frame(limit / 64.0))
+        .expect("a sixty-fourth of the limit zoom paints");
     assert_eq!(
         pixels.at(128, 128),
         red,
@@ -5370,19 +5367,19 @@ fn a_band_past_the_budget_is_the_frame_the_renderer_blanks_on() {
     );
 }
 
-/// `list` painted by the renderer's own encoder, with no budget in the way.
+/// `list` painted by the renderer's own encoder, with no display pass in the way.
 ///
-/// The oracle of the budget test: the same paths under the same transform,
-/// encoded at the frame's own scale, so a frame that runs past `vello`'s fixed
-/// allocators is the frame this one paints nothing of. Only the two primitives
-/// the heavy fixtures state are read, because a picture or a glyph run would
-/// measure the brushes and not the flattening the budget counts.
+/// The oracle of the device-limit test: the same paths under the same transform,
+/// encoded at the frame's own scale, so a frame the renderer can grow into paints
+/// here and a frame past the device binding limit returns an error. Only the two
+/// primitives the heavy fixtures state are read, because a picture or a glyph run
+/// would measure the brushes and not the flattening.
 fn vello_shot(
     renderer: &mut vello::Renderer,
     canvas: &Canvas,
     list: &[vv_source::scene::Primitive],
     frame: &vv_core::region::Frame,
-) -> Pixels {
+) -> Result<Pixels, vello::Error> {
     use vv_core::scene::{FillRule, Paint, Primitive};
 
     let placed = vv_gpu::display::to_window(frame);
@@ -5459,22 +5456,20 @@ fn vello_shot(
         view_formats: &[],
     });
     let view = target.create_view(&wgpu::TextureViewDescriptor::default());
-    renderer
-        .render_to_texture(
-            &canvas.device,
-            &canvas.queue,
-            &scene,
-            &view,
-            &vello::RenderParams {
-                base_color: vello::peniko::Color::TRANSPARENT,
-                width,
-                height,
-                antialiasing_method: vello::AaConfig::Area,
-            },
-        )
-        .expect("the renderer paints");
+    renderer.render_to_texture(
+        &canvas.device,
+        &canvas.queue,
+        &scene,
+        &view,
+        &vello::RenderParams {
+            base_color: vello::peniko::Color::TRANSPARENT,
+            width,
+            height,
+            antialiasing_method: vello::AaConfig::Area,
+        },
+    )?;
     canvas.queue.submit([]);
-    canvas.read_texture(&target)
+    Ok(canvas.read_texture(&target))
 }
 
 /// The renderer's color for one color of a display list.
@@ -5513,6 +5508,42 @@ fn dashed_page_with_a_square(red: [u8; 4]) -> std::sync::Arc<[vv_source::scene::
         paint: Paint::Solid(Color::new(red[0], red[1], red[2], red[3])),
     });
     primitives.into()
+}
+
+/// A frame past the default bump buffers grows them and paints.
+///
+/// Sixteen copies of a page of fifteen thousand curves ask for several million
+/// flattened lines in one frame, past the renderer's default line buffer but
+/// well inside what the device allows. The old pass refused the frame by its
+/// estimate and the old renderer painted nothing; the patched renderer grows the
+/// buffer and paints it.
+#[test]
+#[ignore = "needs a Vulkan device"]
+fn a_frame_past_the_default_buffer_paints() {
+    use vv_core::{
+        dim::{SurfaceSize, WindowSize, WindowVector},
+        region,
+    };
+
+    let page = heavy_plane(1, 15_000);
+    let mut list = Vec::new();
+    for _ in 0..16 {
+        list.extend(page.iter().cloned());
+    }
+    let list: std::sync::Arc<[vv_source::scene::Primitive]> = list.into();
+    let frame = region::Frame {
+        img: SurfaceSize::new(PAGE_HEIGHT as f32, PAGE_HEIGHT as f32),
+        win: WindowSize::new(256.0, 256.0),
+        pan: WindowVector::zero(),
+        scale: vv_core::region::Scale::uniform(4.0),
+        angle: 0.0,
+    };
+
+    let mut canvas = canvas!(256, 256);
+    let mut pass = DisplayPass::default();
+    let pixels = show_list_frame(&mut canvas, &mut pass, &list, &frame)
+        .expect("a frame past the default line buffer grows and paints");
+    assert!(pixels.lit() > 0, "the grown buffers paint ink");
 }
 
 /// A frame that waits for a new list never shows the paint of the list before it.
@@ -5572,19 +5603,18 @@ fn a_waiting_frame_drops_another_lists_paint() {
     assert!(!painted, "another list's paint is not this list's picture");
 }
 
-/// A frame past the budget shows the paint the pass has, so a list with no
-/// source behind it never falls back to the window background.
+/// A frame past the device buffer limit shows the paint the pass has, so a list
+/// with no source behind it never falls back to the window background.
 ///
-/// A frame whose flattening runs past `LINE_BUDGET` is one `vello` paints
-/// nothing of, and it reports nothing, so the pass refuses it (see
-/// `vv_gpu::display`). The list here strokes a page-spanning path with dashes,
-/// which is the shape the encoder cannot clip to the band. A caller that holds a
-/// raster of the plane asks [`Fallback::Nothing`], and one whose picture arrived
-/// as a list alone asks [`Fallback::LastPaint`] and gets the encode on screen,
-/// stale in sharpness and still the picture.
+/// The list here strokes a page-spanning path with dashes, which is the shape
+/// the encoder cannot clip to the band, and the zoom asks for more lines than a
+/// single device binding holds. A caller that holds a raster of the plane asks
+/// [`Fallback::Nothing`], and one whose picture arrived as a list alone asks
+/// [`Fallback::LastPaint`] and gets the encode on screen, stale in sharpness and
+/// still the picture.
 #[test]
 #[ignore = "needs a Vulkan device"]
-fn a_refused_frame_keeps_the_paint_it_has() {
+fn a_frame_past_the_device_limit_keeps_the_paint_it_has() {
     use vv_core::{
         dim::{SurfaceSize, WindowSize, WindowVector},
         region,
@@ -5619,8 +5649,8 @@ fn a_refused_frame_keeps_the_paint_it_has() {
     .expect("the page fits");
     assert_eq!(pixels.at(128, 128), red, "the page paints its middle");
 
-    // The same page at 400x asks for more curves than the flattening holds, so
-    // the frame is refused, and a caller that holds a raster is told to paint
+    // The same page at 400x asks for more curves than a device binding holds,
+    // so the frame falls back, and a caller that holds a raster is told to paint
     // it.
     assert!(
         list_frame_refuses(&mut canvas, &mut pass, &list, &deep, Fallback::Nothing),
@@ -5628,7 +5658,7 @@ fn a_refused_frame_keeps_the_paint_it_has() {
     );
 
     // A caller with nowhere else to look keeps the paint it has: the same page
-    // at the fit scale, then the refusal.
+    // at the fit scale, then the fallback.
     let pixels = show_list_frame_with(
         &mut canvas,
         &mut pass,
@@ -5647,7 +5677,7 @@ fn a_refused_frame_keeps_the_paint_it_has() {
         Fallback::LastPaint,
         CLEAR,
     )
-    .expect("a refusal keeps the paint it has");
+    .expect("the device limit keeps the paint it has");
     assert_eq!(
         pixels.at(128, 128),
         red,

@@ -159,6 +159,14 @@
             src = ./.;
             craneLib = crane.mkLib pkgs;
 
+            # Vello 0.12 abandons a frame whose bump buffers overflow. Retry
+            # with grown buffers before Cargo compiles the vendored crate; the
+            # lockfile and `--locked` stay unchanged.
+            cargoVendorPatches = {
+              "vello-0.12.1" = [ ./nix/patches/vello-0.12.1.patch ];
+              "vello_encoding-0.12.1" = [ ./nix/patches/vello_encoding-0.12.1.patch ];
+            };
+
             members = {
               vv-cache = ./crates/vv-cache/Cargo.toml;
               vv-cli = ./crates/vv-cli/Cargo.toml;

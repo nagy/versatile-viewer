@@ -1,0 +1,566 @@
+--- a/src/lib.rs
++++ b/src/lib.rs
+@@ -149,13 +149,13 @@
+ 
+ use low_level::ShaderId;
+ #[cfg(feature = "wgpu")]
+-use low_level::{FullShaders, Recording, Render};
++use low_level::{BufferProxy, FullShaders, Recording, Render};
+ use thiserror::Error;
+ 
+ #[cfg(feature = "wgpu")]
+ use debug::DebugLayers;
+ #[cfg(feature = "wgpu")]
+-use vello_encoding::{BumpAllocators, Resolver};
++use vello_encoding::{BumpAllocationSizes, BumpAllocators, Resolver};
+ #[cfg(feature = "wgpu")]
+ use wgpu_engine::{ExternalResource, WgpuEngine};
+ 
+@@ -250,6 +250,103 @@
+             }
+         }
+         result
++    }
++}
++
++fn bump_fits(
++    bump: &BumpAllocators,
++    sizes: &BumpAllocationSizes,
++    bin_data_start: u32,
++    ptcl_dyn_start: u32,
++) -> bool {
++    bump.failed == 0
++        && bump.lines <= sizes.lines
++        && bin_data_start.saturating_add(bump.binning) <= sizes.bin_data
++        && bump.tile <= sizes.tiles
++        && bump.seg_counts <= sizes.seg_counts
++        && bump.segments <= sizes.segments
++        && bump.blend <= sizes.blend_spill
++        && ptcl_dyn_start.saturating_add(bump.ptcl) <= sizes.ptcl
++}
++
++fn size_class(x: u64, bits: u32) -> u64 {
++    if x > 1 << bits {
++        let a = (x - 1).leading_zeros();
++        let b = (x - 1) | (((u64::MAX / 2) >> bits) >> a);
++        b + 1
++    } else {
++        1 << bits
++    }
++}
++
++fn max_buffer_bytes(limit: u64) -> u64 {
++    let limit = limit.max(1);
++    let (mut lo, mut hi) = (1, limit);
++    while lo < hi {
++        let mid = lo + (hi - lo).div_ceil(2);
++        if size_class(mid, 1) <= limit {
++            lo = mid;
++        } else {
++            hi = mid - 1;
++        }
++    }
++    lo
++}
++
++fn max_count(max_bytes: u64, element: usize) -> u32 {
++    (max_bytes / element as u64).min(u64::from(u32::MAX)) as u32
++}
++
++fn clamp_bump_sizes(sizes: BumpAllocationSizes, max_bytes: u64) -> BumpAllocationSizes {
++    let clamp = |count: u32, element: usize| -> u32 {
++        count.min(max_count(max_bytes, element).max(1))
++    };
++    BumpAllocationSizes {
++        bin_data: clamp(sizes.bin_data, size_of::<u32>()),
++        tiles: clamp(sizes.tiles, size_of::<vello_encoding::Tile>()),
++        lines: clamp(sizes.lines, size_of::<vello_encoding::LineSoup>()),
++        seg_counts: clamp(sizes.seg_counts, size_of::<vello_encoding::SegmentCount>()),
++        segments: clamp(sizes.segments, size_of::<vello_encoding::PathSegment>()),
++        blend_spill: clamp(sizes.blend_spill, size_of::<u32>()),
++        ptcl: clamp(sizes.ptcl, size_of::<u32>()),
++    }
++}
++
++fn grow_capacity(current: u32, needed: u32) -> u32 {
++    if needed <= current {
++        return current;
++    }
++    let headroom = current.saturating_add(current / 4);
++    needed.max(headroom).max(current.saturating_add(1)).max(1)
++}
++
++fn grow_bump_sizes(
++    sizes: BumpAllocationSizes,
++    bump: &BumpAllocators,
++    bin_data_start: u32,
++    ptcl_dyn_start: u32,
++) -> BumpAllocationSizes {
++    let next = BumpAllocationSizes {
++        bin_data: grow_capacity(sizes.bin_data, bin_data_start.saturating_add(bump.binning)),
++        tiles: grow_capacity(sizes.tiles, bump.tile),
++        lines: grow_capacity(sizes.lines, bump.lines),
++        seg_counts: grow_capacity(sizes.seg_counts, bump.seg_counts),
++        segments: grow_capacity(sizes.segments, bump.segments),
++        blend_spill: grow_capacity(sizes.blend_spill, bump.blend),
++        ptcl: grow_capacity(sizes.ptcl, ptcl_dyn_start.saturating_add(bump.ptcl)),
++    };
++    if next != sizes || bump.failed == 0 {
++        next
++    } else {
++        BumpAllocationSizes {
++            bin_data: grow_capacity(sizes.bin_data, sizes.bin_data.saturating_add(1)),
++            tiles: grow_capacity(sizes.tiles, sizes.tiles.saturating_add(1)),
++            lines: grow_capacity(sizes.lines, sizes.lines.saturating_add(1)),
++            seg_counts: grow_capacity(sizes.seg_counts, sizes.seg_counts.saturating_add(1)),
++            segments: grow_capacity(sizes.segments, sizes.segments.saturating_add(1)),
++            blend_spill: grow_capacity(sizes.blend_spill, sizes.blend_spill.saturating_add(1)),
++            ptcl: grow_capacity(sizes.ptcl, sizes.ptcl.saturating_add(1)),
++        }
+     }
+ }
+ 
+@@ -290,6 +387,14 @@
+     #[cfg(feature = "debug_layers")]
+     #[error("Failed to download internal buffer '{0}' for visualization")]
+     DownloadError(&'static str),
++    /// A GPU buffer could not be mapped for readback.
++    #[cfg(feature = "wgpu")]
++    #[error("Vello buffer map closed before completion")]
++    BufferMapClosed,
++    /// The frame still needed more bump-buffer capacity after retrying.
++    #[cfg(feature = "wgpu")]
++    #[error("Vello buffers still overflow after {attempts} attempts")]
++    BufferExhausted { attempts: u32 },
+ 
+     #[cfg(feature = "wgpu")]
+     #[error("wgpu Error from scope")]
+@@ -333,6 +438,7 @@
+     engine: WgpuEngine,
+     resolver: Resolver,
+     image_atlas: Option<recording::ImageProxy>,
++    bump_sizes: BumpAllocationSizes,
+     shaders: FullShaders,
+     #[cfg(feature = "debug_layers")]
+     debug: debug::DebugRenderer,
+@@ -449,6 +555,7 @@
+             engine,
+             resolver: Resolver::new(),
+             image_atlas: None,
++            bump_sizes: BumpAllocationSizes::default(),
+             shaders,
+             #[cfg(feature = "debug_layers")]
+             debug,
+@@ -481,26 +588,143 @@
+         texture: &TextureView,
+         params: &RenderParams,
+     ) -> Result<()> {
+-        let (recording, target) = render::render_full(
+-            scene,
+-            &mut self.resolver,
+-            &self.shaders,
+-            &mut self.image_atlas,
+-            params,
+-        );
+-        let external_resources = [ExternalResource::Image(
+-            *target.as_image().unwrap(),
+-            texture,
+-        )];
+-        self.engine.run_recording(
+-            device,
+-            queue,
+-            &recording,
+-            &external_resources,
+-            "render_to_texture",
+-            #[cfg(feature = "wgpu-profiler")]
+-            &mut self.profiler,
+-        )?;
++        const MAX_ATTEMPTS: u32 = 10;
++        let limit = device.limits().max_storage_buffer_binding_size;
++        let max_bytes = max_buffer_bytes(limit);
++        let max_bin_data = max_count(max_bytes, size_of::<u32>());
++        let max_ptcl = max_count(max_bytes, size_of::<u32>());
++        let mut sizes = clamp_bump_sizes(self.bump_sizes, max_bytes);
++        let mut attempts = 0;
++        loop {
++            attempts += 1;
++            let mut render = Render::new();
++            let (recording, _) = render.render_encoding_coarse_with_sizes(
++                scene.encoding(),
++                &mut self.resolver,
++                &self.shaders,
++                &mut self.image_atlas,
++                params,
++                true,
++                false,
++                &sizes,
++            );
++            let target = render.out_image();
++            let bump_buf = render.bump_buf();
++            let (bin_data_start, ptcl_dyn_start) =
++                (render.bin_data_start(), render.ptcl_dyn_start());
++            let min_bin_data = bin_data_start.saturating_add(1);
++            if min_bin_data > max_bin_data || ptcl_dyn_start > max_ptcl {
++                let mut discard = Recording::default();
++                render.discard(&mut discard);
++                let _ = self.engine.run_recording(
++                    device,
++                    queue,
++                    &discard,
++                    &[],
++                    "render_to_texture_discard",
++                    #[cfg(feature = "wgpu-profiler")]
++                    &mut self.profiler,
++                );
++                return Err(Error::BufferExhausted { attempts });
++            }
++            let grown_bin_data = grow_capacity(sizes.bin_data, min_bin_data).min(max_bin_data);
++            let grown_ptcl = grow_capacity(sizes.ptcl, ptcl_dyn_start.max(1)).min(max_ptcl);
++            if grown_bin_data > sizes.bin_data || grown_ptcl > sizes.ptcl {
++                sizes.bin_data = grown_bin_data;
++                sizes.ptcl = grown_ptcl;
++                let mut discard = Recording::default();
++                render.discard(&mut discard);
++                let _ = self.engine.run_recording(
++                    device,
++                    queue,
++                    &discard,
++                    &[],
++                    "render_to_texture_discard",
++                    #[cfg(feature = "wgpu-profiler")]
++                    &mut self.profiler,
++                );
++                if attempts >= MAX_ATTEMPTS {
++                    return Err(Error::BufferExhausted { attempts });
++                }
++                continue;
++            }
++            if let Err(err) = self.engine.run_recording(
++                device,
++                queue,
++                &recording,
++                &[],
++                "render_to_texture_coarse",
++                #[cfg(feature = "wgpu-profiler")]
++                &mut self.profiler,
++            ) {
++                let mut discard = Recording::default();
++                render.discard(&mut discard);
++                let _ = self.engine.run_recording(
++                    device,
++                    queue,
++                    &discard,
++                    &[],
++                    "render_to_texture_discard",
++                    #[cfg(feature = "wgpu-profiler")]
++                    &mut self.profiler,
++                );
++                return Err(err);
++            }
++            let bump = match self.read_bump(device, bump_buf) {
++                Ok(bump) => bump,
++                Err(err) => {
++                    self.engine.free_download(bump_buf);
++                    let mut discard = Recording::default();
++                    render.discard(&mut discard);
++                    let _ = self.engine.run_recording(
++                        device,
++                        queue,
++                        &discard,
++                        &[],
++                        "render_to_texture_discard",
++                        #[cfg(feature = "wgpu-profiler")]
++                        &mut self.profiler,
++                    );
++                    return Err(err);
++                }
++            };
++            self.engine.free_download(bump_buf);
++            if bump_fits(&bump, &sizes, bin_data_start, ptcl_dyn_start) {
++                self.bump_sizes = sizes;
++                let mut fine = Recording::default();
++                render.record_fine(&self.shaders, &mut fine);
++                let external_resources = [ExternalResource::Image(target, texture)];
++                self.engine.run_recording(
++                    device,
++                    queue,
++                    &fine,
++                    &external_resources,
++                    "render_to_texture_fine",
++                    #[cfg(feature = "wgpu-profiler")]
++                    &mut self.profiler,
++                )?;
++                break;
++            }
++            let next = clamp_bump_sizes(
++                grow_bump_sizes(sizes, &bump, bin_data_start, ptcl_dyn_start),
++                max_bytes,
++            );
++            let mut discard = Recording::default();
++            render.discard(&mut discard);
++            self.engine.run_recording(
++                device,
++                queue,
++                &discard,
++                &[],
++                "render_to_texture_discard",
++                #[cfg(feature = "wgpu-profiler")]
++                &mut self.profiler,
++            )?;
++            if attempts >= MAX_ATTEMPTS || next == sizes {
++                return Err(Error::BufferExhausted { attempts });
++            }
++            sizes = next;
++        }
+         // N.B. This is horrible; this integration of wgpu-profiler really needs some work...
+         #[cfg(feature = "wgpu-profiler")]
+         {
+@@ -514,6 +738,25 @@
+         }
+ 
+         Ok(())
++    }
++
++    fn read_bump(&self, device: &Device, bump_buf: BufferProxy) -> Result<BumpAllocators> {
++        let Some(buffer) = self.engine.get_download(bump_buf) else {
++            return Err(Error::BufferMapClosed);
++        };
++        let slice = buffer.slice(..);
++        let (sender, receiver) = futures_intrusive::channel::shared::oneshot_channel();
++        slice.map_async(wgpu::MapMode::Read, move |result| {
++            let _ = sender.send(result);
++        });
++        let result = crate::util::block_on_wgpu(device, receiver.receive())
++            .ok_or(Error::BufferMapClosed)?;
++        result?;
++        let mapped = slice.get_mapped_range().map_err(|_| Error::BufferMapClosed)?;
++        let bump = bytemuck::pod_read_unaligned(&mapped);
++        drop(mapped);
++        buffer.unmap();
++        Ok(bump)
+     }
+ 
+     /// Overwrite `image` with `texture`.
+@@ -692,6 +935,10 @@
+ 
+                 // TODO: this sucks. better to release everything in a helper
+                 // TODO: it would be much better to have a way to safely destroy a buffer.
++                drop(downloads);
++                if let Some(buffer) = self.engine.get_download(captured.lines) {
++                    buffer.unmap();
++                }
+                 self.engine.free_download(captured.lines);
+                 captured.release_buffers(&mut recording);
+             }
+@@ -765,6 +1012,8 @@
+             receiver.receive().await.expect("channel was closed")?;
+             let mapped = buf_slice.get_mapped_range().unwrap();
+             bump = Some(bytemuck::pod_read_unaligned(&mapped));
++            drop(mapped);
++            bump_buf.unmap();
+         }
+         // TODO: apply logic to determine whether we need to rerun coarse, and also
+         // allocate the blend stack as needed.
+--- a/src/render.rs
++++ b/src/render.rs
+@@ -7,10 +7,10 @@
+ use crate::shaders::FullShaders;
+ use crate::{AaConfig, RenderParams};
+ 
+-#[cfg(feature = "wgpu")]
+-use crate::Scene;
+-
+-use vello_encoding::{Encoding, Resolver, WorkgroupSize, make_mask_lut, make_mask_lut_16};
++use vello_encoding::{
++    BumpAllocationSizes, Encoding, Layout, Resolver, WorkgroupSize, make_mask_lut,
++    make_mask_lut_16,
++};
+ 
+ #[derive(Clone, Copy, Debug)]
+ enum AtlasProxyAction {
+@@ -24,6 +24,8 @@
+     fine_wg_count: Option<WorkgroupSize>,
+     fine_resources: Option<FineResources>,
+     mask_buf: Option<ResourceProxy>,
++    bin_data_start: u32,
++    ptcl_dyn_start: u32,
+ 
+     #[cfg(feature = "debug_layers")]
+     captured_buffers: Option<CapturedBuffers>,
+@@ -80,37 +82,6 @@
+     }
+ }
+ 
+-#[cfg(feature = "wgpu")]
+-pub(crate) fn render_full(
+-    scene: &Scene,
+-    resolver: &mut Resolver,
+-    shaders: &FullShaders,
+-    image_atlas: &mut Option<ImageProxy>,
+-    params: &RenderParams,
+-) -> (Recording, ResourceProxy) {
+-    render_encoding_full(scene.encoding(), resolver, shaders, image_atlas, params)
+-}
+-
+-#[cfg(feature = "wgpu")]
+-/// Create a single recording with both coarse and fine render stages.
+-///
+-/// This function is not recommended when the scene can be complex, as it does not
+-/// implement robust dynamic memory.
+-pub(crate) fn render_encoding_full(
+-    encoding: &Encoding,
+-    resolver: &mut Resolver,
+-    shaders: &FullShaders,
+-    image_atlas: &mut Option<ImageProxy>,
+-    params: &RenderParams,
+-) -> (Recording, ResourceProxy) {
+-    let mut render = Render::new();
+-    let mut recording =
+-        render.render_encoding_coarse(encoding, resolver, shaders, image_atlas, params, false);
+-    let out_image = render.out_image();
+-    render.record_fine(shaders, &mut recording);
+-    (recording, out_image.into())
+-}
+-
+ impl Default for Render {
+     fn default() -> Self {
+         Self::new()
+@@ -123,9 +94,22 @@
+             fine_wg_count: None,
+             fine_resources: None,
+             mask_buf: None,
++            bin_data_start: 0,
++            ptcl_dyn_start: 0,
+             #[cfg(feature = "debug_layers")]
+             captured_buffers: None,
+         }
++    }
++
++    /// The start of the bin data stream, used to translate a bump counter into
++    /// the capacity of the bin data buffer.
++    pub(crate) fn bin_data_start(&self) -> u32 {
++        self.bin_data_start
++    }
++
++    /// The fixed prefix of the per-tile command list buffer.
++    pub(crate) fn ptcl_dyn_start(&self) -> u32 {
++        self.ptcl_dyn_start
+     }
+ 
+     /// Prepare a recording for the coarse rasterization phase.
+@@ -141,6 +125,30 @@
+         params: &RenderParams,
+         robust: bool,
+     ) -> Recording {
++        self.render_encoding_coarse_with_sizes(
++            encoding,
++            resolver,
++            shaders,
++            persistent_image_atlas,
++            params,
++            robust,
++            robust,
++            &BumpAllocationSizes::default(),
++        )
++        .0
++    }
++
++    pub(crate) fn render_encoding_coarse_with_sizes(
++        &mut self,
++        encoding: &Encoding,
++        resolver: &mut Resolver,
++        shaders: &FullShaders,
++        persistent_image_atlas: &mut Option<ImageProxy>,
++        params: &RenderParams,
++        robust: bool,
++        capture_debug: bool,
++        bump_sizes: &BumpAllocationSizes,
++    ) -> (Recording, Layout) {
+         use vello_encoding::RenderConfig;
+         let mut recording = Recording::default();
+         let mut packed = vec![];
+@@ -201,8 +209,19 @@
+         for image in images.images {
+             recording.write_image(image_atlas, image.1, image.2, image.0.clone());
+         }
+-        let cpu_config =
+-            RenderConfig::new(&layout, params.width, params.height, &params.base_color);
++        let cpu_config = RenderConfig::new_with_bump_sizes(
++            &layout,
++            params.width,
++            params.height,
++            &params.base_color,
++            *bump_sizes,
++        );
++        self.bin_data_start = layout.bin_data_start;
++        self.ptcl_dyn_start = cpu_config
++            .gpu
++            .width_in_tiles
++            .saturating_mul(cpu_config.gpu.height_in_tiles)
++            .saturating_mul(64);
+         // HACK: The coarse workgroup counts is the number of active bins.
+         if (cpu_config.workgroup_counts.coarse.0
+             * cpu_config.workgroup_counts.coarse.1
+@@ -532,7 +551,7 @@
+ 
+         #[cfg(feature = "debug_layers")]
+         {
+-            if robust {
++            if robust && capture_debug {
+                 let path_bboxes = *path_bbox_buf.as_buf().unwrap();
+                 let lines = *lines_buf.as_buf().unwrap();
+                 recording.download(lines);
+@@ -553,7 +572,34 @@
+             recording.free_resource(lines_buf);
+         }
+ 
+-        recording
++        (recording, layout)
++    }
++
++    /// Free the resources of a coarse pass that will not be followed by its
++    /// fine pass, so a retry does not leave them in the engine's bind map.
++    pub(crate) fn discard(&mut self, recording: &mut Recording) {
++        let Some(fine) = self.fine_resources.take() else {
++            return;
++        };
++        self.fine_wg_count = None;
++        for resource in [
++            fine.config_buf,
++            fine.tile_buf,
++            fine.segments_buf,
++            fine.ptcl_buf,
++            fine.gradient_image,
++            fine.info_bin_data_buf,
++            fine.blend_spill_buf,
++        ] {
++            recording.free_resource(resource);
++        }
++        if let Some(mask_buf) = self.mask_buf.take() {
++            recording.free_resource(mask_buf);
++        }
++        #[cfg(feature = "debug_layers")]
++        if let Some(captured) = self.captured_buffers.take() {
++            captured.release_buffers(recording);
++        }
+     }
+ 
+     /// Run fine rasterization assuming the coarse phase succeeded.
+--- a/src/wgpu_engine.rs
++++ b/src/wgpu_engine.rs
+@@ -811,7 +811,14 @@
+     }
+ 
+     pub fn free_download(&mut self, buf: BufferProxy) {
+-        self.downloads.remove(&buf.id);
++        if let Some(gpu_buf) = self.downloads.remove(&buf.id) {
++            let props = BufferProperties {
++                size: gpu_buf.size(),
++                usages: gpu_buf.usage(),
++                name: "download",
++            };
++            self.pool.bufs.entry(props).or_default().push(gpu_buf);
++        }
+     }
+ 
+     fn create_bind_group_layout_entries(

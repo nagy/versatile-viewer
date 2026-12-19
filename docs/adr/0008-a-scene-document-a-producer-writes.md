@@ -79,10 +79,10 @@ book fits its first spread.
 **With no source adopted, a frame that draws no list draws nothing.**
 `wants_patch` reads `list_drawn`, and a source is what paints a fallback patch,
 so a scene launch leaves `source` empty: `refresh_plane` on a resize records the
-offer and stops, and a frame the pass refuses (`DisplayPass::draw` past
-`LINE_BUDGET`) shows the window background instead of a plane texture that never
-existed. That is the honest picture rather than a new policy: nothing has
-rasterized this plane and nothing can.
+offer and stops, and a frame past the device buffer limit (`DisplayPass::draw`
+after the renderer grows its buffers) shows the window background instead of a
+plane texture that never existed. That is the honest picture rather than a new
+policy: nothing has rasterized this plane and nothing can.
 
 ## Why not content sniffing
 
@@ -136,11 +136,11 @@ parsed (`Scene::from_value`), and both check the version before the shape.
   `region::Frame` answers one factor on both axes. A producer whose two axes
   scale differently states the box its window shows, and `docs/adr/0009` records
   that decision and the per-axis scale it rests on.
-- `list_drawn` follows a pass refusal down to nothing rather than to a raster, so
-  a heavy scene on a deep zoom shows the background for the refused frames. A
-  policy for a list source with no raster of its own — keep the last encode and
-  stretch it, or state that there is no fallback — is its own decision; this
-  record only refuses to invent a picture.
+- `list_drawn` follows a frame past the device buffer limit down to nothing
+  rather than to a raster, so a scene on a deep zoom shows the background for the
+  frame that cannot be painted. A policy for a list source with no raster of its
+  own — keep the last encode and stretch it, or state that there is no fallback —
+  is its own decision; this record only refuses to invent a picture.
 - Text needs no new primitive here: `Glyphs` and `GlyphRun` cross the wire
   already, and `GlyphRun.font` carries the font's bytes. What is still missing
   is the measurement a producer needs before it lays a string out, which is
