@@ -4,6 +4,10 @@
 # naysayer paper, landcover stays close to the plate, and roads and labels carry
 # the naysayer accents. Source alpha is kept, and every color keeps the CSS
 # syntax the style already uses.
+#
+# Upstream road shields carry no text halo because a sprite plate sits behind
+# the text; the viewer skips sprites, so the dark variant outlines shield text
+# to keep it readable over the colored road lines.
 
 def parse_hsl:
   capture("^hsla?\\(\\s*(?<h>[0-9.]+)\\s*,\\s*(?<s>[0-9.]+)%\\s*,\\s*(?<l>[0-9.]+)%(?:\\s*,\\s*(?<a>[0-9.]+))?\\s*\\)$")
@@ -150,6 +154,13 @@ def recolor_layer:
         elif .key == "fill-outline-color" then .value |= map_expr(map_fill_outline)
         elif .key == "line-color" then .value |= map_expr(map_line($id))
         else . end)
+    else . end
+  | if ($layer.type == "symbol")
+      and (($id | ascii_downcase) | test("road shield|highway shield"))
+    then .paint += {
+      "text-halo-color": "rgba(6, 35, 41, 0.97)",
+      "text-halo-width": 1.2
+    }
     else . end;
 
 .layers |= map(recolor_layer)

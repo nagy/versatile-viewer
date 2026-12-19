@@ -1977,6 +1977,21 @@ mod tests {
             "the full upstream geometry lands"
         );
         assert!(!style.symbols.is_empty(), "symbol labels land");
+        assert!(
+            style.symbols.iter().all(|layer| {
+                layer.halo_color.is_some()
+                    && layer
+                        .halo_width
+                        .eval(&Eval {
+                            zoom: 16.0,
+                            layer: None,
+                            feature: None,
+                        })
+                        .as_f64()
+                        .is_some_and(|width| width > 0.0)
+            }),
+            "every dark label carries a halo, road shields included"
+        );
         assert_eq!(style.background(0.0), Color::from_hex("#062329"));
     }
 

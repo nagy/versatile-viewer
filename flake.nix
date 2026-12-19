@@ -72,7 +72,7 @@
             repo = "openmaptiles";
             rev = "2926ede4962a867088218c10f7c00ad1537b259b";
             name = "vv-default-style";
-            hash = "sha256-LAkoA/w1flwHm58GgUulmIAqtRRcH/WgST28ePt/ORE=";
+            hash = "sha256-uOlB+5CLAxwSaTRCmjqzAdkjvOdz8MgZgB315dwxnDo=";
             postFetch = ''
               ${pkgs.jq}/bin/jq -s '
                 .[0] as $header
