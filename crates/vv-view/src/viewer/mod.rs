@@ -75,9 +75,11 @@ mod advance;
 mod compose;
 mod gesture;
 mod open;
+mod schedule;
 
 use gesture::Gesture;
 use open::Opening;
+pub use schedule::{Conditions, FALLBACK_FRAME_INTERVAL, HIDDEN_PAUSE, NextFrame, Schedule};
 
 /// How long a session's first frame waits for the picture its window frames, in
 /// seconds.

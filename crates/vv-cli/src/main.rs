@@ -47,7 +47,7 @@ use vv_view::{
     push::{self, Push},
     scene_file,
     screen::OnScreen,
-    viewer::{Event, Host, Launch, Viewer},
+    viewer::{Conditions, Event, Host, Launch, NextFrame, Schedule, Viewer},
 };
 #[cfg(target_os = "linux")]
 use winit::platform::x11::WindowAttributesExtX11 as _;
@@ -59,16 +59,6 @@ use winit::{
     raw_window_handle::{HasWindowHandle as _, RawWindowHandle},
     window::{CursorGrabMode, Window, WindowId},
 };
-
-/// How often a hidden window polls its map state.
-///
-/// A hidden window paints nothing, so no frame wakes on its own; the poll is
-/// what notices a window manager returning it. Twenty reads a second cost one X
-/// round trip each and keep the return of the window immediate.
-const HIDDEN_PAUSE: Duration = Duration::from_millis(50);
-
-/// The frame interval when the monitor names no refresh rate.
-const FALLBACK_FRAME_INTERVAL: Duration = Duration::from_millis(16);
 
 /// How long a frame waits before retrying an acquire error.
 const RETRY_PAUSE: Duration = Duration::from_millis(16);
@@ -283,7 +273,6 @@ struct App {
     launch_title: String,
     /// The swapchain arrived and the viewer drew its first frame.
     started: bool,
-    last_frame: Instant,
     /// A failure that stopped the loop, returned from `main`.
     fatal: Option<anyhow::Error>,
     /// The swapchain answered no image, so the loop paces itself.
@@ -300,15 +289,9 @@ struct App {
     pushes: mpsc::Receiver<Push>,
     /// The event-loop handle workers and the MCP bridge wake the loop with.
     proxy: EventLoopProxy<()>,
-    /// No frame, worker wake or timer is pending; a new input starts a fresh
-    /// frame clock so its ease begins at zero.
-    idle: bool,
-    /// The next timer-driven frame (an animation tick, a crop debounce or a
-    /// hidden-window poll).
-    next_frame: Option<Instant>,
-    /// A non-fatal swapchain acquire error asks for another frame after this
-    /// pause.
-    retry: Option<Duration>,
+    /// The shared frame schedule: idle latch, next deadline, retry pause and
+    /// the frame clock.
+    schedule: Schedule,
 }
 
 impl App {
@@ -330,7 +313,6 @@ impl App {
             size,
             launch_title,
             started: false,
-            last_frame: Instant::now(),
             fatal: None,
             occluded: false,
             on_screen: None,
@@ -338,9 +320,7 @@ impl App {
             obscured: false,
             pushes,
             proxy,
-            idle: false,
-            next_frame: None,
-            retry: None,
+            schedule: Schedule::new(Instant::now()),
         }
     }
 
@@ -371,81 +351,49 @@ impl App {
     }
 
     /// Ask for a frame now, as an input event or a worker wake does.
-    ///
-    /// A frame after an idle gap starts a fresh clock, so a newly pressed key
-    /// eases from where the picture stands instead of jumping by the idle
-    /// seconds. Animation ticks and timers keep the running clock.
     fn wake(&mut self) {
         if !self.started {
             return;
         }
-        if self.idle {
-            self.last_frame = Instant::now();
-            self.idle = false;
-        }
-        self.next_frame = None;
-        if let Some(window) = &self.window {
+        if self.schedule.wake(Instant::now()) == NextFrame::RedrawNow
+            && let Some(window) = &self.window
+        {
             window.request_redraw();
         }
     }
 
-    /// The display's frame interval, for pacing continuous animation under a
-    /// present mode that does not block on refresh.
-    fn frame_interval(&self) -> Duration {
-        let Some(mhz) = self
+    /// The display's frame interval, or `None` when it names no refresh rate.
+    fn monitor_interval(&self) -> Option<Duration> {
+        let mhz = self
             .window
             .as_ref()
             .and_then(|window| window.current_monitor())
             .and_then(|monitor| monitor.refresh_rate_millihertz())
-            .filter(|&mhz| mhz > 0)
-        else {
-            return FALLBACK_FRAME_INTERVAL;
-        };
-        Duration::from_secs_f64(1000.0 / f64::from(mhz))
+            .filter(|&mhz| mhz > 0)?;
+        Some(Duration::from_secs_f64(1000.0 / f64::from(mhz)))
     }
 
-    /// Schedule the next frame after one just painted, or go idle.
-    fn schedule_next(&mut self) {
-        let now = Instant::now();
-        let Some(viewer) = self.viewer.as_ref() else {
-            self.idle = true;
-            self.next_frame = None;
-            return;
-        };
-        if self.hidden || self.occluded {
-            self.idle = false;
-            self.next_frame = Some(now + HIDDEN_PAUSE);
-            return;
-        }
-        if let Some(delay) = self.retry.take() {
-            self.idle = false;
-            self.next_frame = Some(now + delay);
-            return;
-        }
-        let continuous = viewer.needs_continuous();
-        let paced = matches!(
-            self.gpu.as_ref().map(Gpu::present),
-            Some(wgpu::PresentMode::Mailbox)
-        );
-        if continuous && !paced {
-            self.idle = false;
-            self.next_frame = None;
-            if let Some(window) = &self.window {
-                window.request_redraw();
+    /// Schedule the next frame from the shared schedule, or go idle.
+    fn advance_schedule(&mut self) {
+        let conditions = {
+            let Some(viewer) = self.viewer.as_ref() else {
+                return;
+            };
+            Conditions {
+                continuous: viewer.needs_continuous(),
+                deadline: viewer.next_deadline(),
+                present: self
+                    .gpu
+                    .as_ref()
+                    .map_or(wgpu::PresentMode::Fifo, Gpu::present),
+                visible: !(self.hidden || self.occluded),
+                monitor_interval: self.monitor_interval(),
             }
-            return;
-        }
-        let mut deadline = viewer.next_deadline();
-        if continuous {
-            let tick = now + self.frame_interval();
-            deadline = Some(deadline.map_or(tick, |due| due.min(tick)));
-        }
-        if let Some(deadline) = deadline {
-            self.idle = false;
-            self.next_frame = Some(deadline);
-        } else {
-            self.idle = true;
-            self.next_frame = None;
+        };
+        if self.schedule.after_frame(Instant::now(), conditions) == NextFrame::RedrawNow
+            && let Some(window) = &self.window
+        {
+            window.request_redraw();
         }
     }
 
@@ -455,9 +403,6 @@ impl App {
     /// The acquire and the present belong to the host that owns the surface and
     /// the batch to the viewer, which paints into any texture view.
     fn frame(&mut self) -> Result<()> {
-        self.idle = false;
-        self.next_frame = None;
-        self.retry = None;
         let Some(window) = self.window.clone() else {
             return Ok(());
         };
@@ -476,17 +421,13 @@ impl App {
         if self.hidden {
             // The clock stands still with the picture, so no ease jumps by the
             // time nothing was drawn.
+            let _ = self.schedule.begin_frame(Instant::now(), true);
             return Ok(());
         }
         // An embedded pane follows the size of the window it fills.
         follow_pane(&mut self.pane_geometry, &window);
         let now = Instant::now();
-        let dt = if was_hidden {
-            0.0
-        } else {
-            now.duration_since(self.last_frame).as_secs_f32()
-        };
-        self.last_frame = now;
+        let dt = self.schedule.begin_frame(now, false).as_secs_f32();
         let size = self.size;
         let (Some(gpu), Some(viewer)) = (self.gpu.as_mut(), self.viewer.as_mut()) else {
             return Ok(());
@@ -513,13 +454,13 @@ impl App {
                 // skips the frame, so a resize never kills the window.
                 if err.needs_reconfigure() {
                     gpu.reconfigure();
-                    self.retry = Some(RETRY_PAUSE);
+                    self.schedule.retry(RETRY_PAUSE);
                 } else if matches!(err, FrameError::Occluded | FrameError::Timeout) {
                     // No image came out: the loop paces itself instead of spinning.
                     self.occluded = true;
                 } else {
                     tracing::warn!(err = %err, "frame");
-                    self.retry = Some(RETRY_PAUSE);
+                    self.schedule.retry(RETRY_PAUSE);
                 }
                 Ok(())
             }
@@ -663,9 +604,7 @@ impl ApplicationHandler<()> for App {
         // The content scale is the one display fact a drag can read.
         tracing::debug!(scale_factor = window.scale_factor(), "window");
         self.started = true;
-        self.last_frame = Instant::now();
-        self.idle = false;
-        self.next_frame = None;
+        self.schedule = Schedule::new(Instant::now());
         window.request_redraw();
     }
 
@@ -682,7 +621,7 @@ impl ApplicationHandler<()> for App {
                     if self.viewer.as_ref().is_some_and(Viewer::quit) {
                         event_loop.exit();
                     } else {
-                        self.schedule_next();
+                        self.advance_schedule();
                     }
                 }
                 Err(err) => {
@@ -780,12 +719,9 @@ impl ApplicationHandler<()> for App {
     }
 
     fn about_to_wait(&mut self, event_loop: &ActiveEventLoop) {
-        if let Some(deadline) = self.next_frame {
+        if let Some(deadline) = self.schedule.next_frame() {
             if Instant::now() >= deadline {
-                self.next_frame = None;
-                if let Some(window) = &self.window {
-                    window.request_redraw();
-                }
+                self.wake();
                 event_loop.set_control_flow(ControlFlow::Wait);
             } else {
                 event_loop.set_control_flow(ControlFlow::WaitUntil(deadline));
