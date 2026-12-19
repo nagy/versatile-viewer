@@ -21,13 +21,13 @@ use std::{
 };
 
 use derive_more::{Display, Error, From};
-use kurbo::{Affine, BezPath};
+use kurbo::{Affine, BezPath, PathEl};
 
 use crate::{
     draw::Color,
     mvt::{self, Tile},
     pmtiles::{Archive, PmTilesError},
-    scene::{FillRule, Primitive},
+    scene::{FillRule, Primitive, Stroke},
     style::{Style, StyleError},
 };
 
@@ -306,9 +306,13 @@ impl Map {
     /// never overlap or double their alpha. A tile that is not ready contributes
     /// nothing, so a partial map paints what has landed and fills the background
     /// in.
+    ///
+    /// Paths are rebased into coordinates local to `origin` instead of carrying
+    /// a world-zero translation in their transform: `vello` casts path points to
+    /// `f32` before applying a transform, and world coordinates near 133 snap to
+    /// several screen pixels at a deep zoom.
     #[must_use]
     pub fn scene(&self, keys: &[TileKey], zoom: f64, origin: (f64, f64)) -> Arc<[Primitive]> {
-        let shift = Affine::translate((-origin.0, -origin.1));
         let mut tiles = Vec::new();
         for key in keys {
             if let Some(styled) = self.styled_layers(*key, zoom) {
@@ -340,7 +344,7 @@ impl Map {
                     fill_rule: FillRule::NonZero,
                 });
                 for primitive in primitives.iter() {
-                    out.push(primitive.placed(shift));
+                    out.push(local_primitive(primitive, origin));
                 }
                 out.push(Primitive::PopClip);
             }
@@ -389,6 +393,71 @@ impl Map {
         cache.styled.insert(key, Arc::clone(&styled));
         Some(styled)
     }
+}
+
+/// Rebase one styled primitive from world-zero units into `origin`-local ones.
+///
+/// The style painter answers identity-transformed paths in world coordinates.
+/// Translating their points directly keeps the shape coordinates small, so the
+/// renderer's `f32` path conversion has sub-pixel precision at a deep zoom.
+fn local_primitive(primitive: &Primitive, origin: (f64, f64)) -> Primitive {
+    let translate = Affine::translate((-origin.0, -origin.1));
+    match primitive {
+        Primitive::Path {
+            path,
+            transform,
+            fill,
+            fill_rule,
+            stroke,
+        } if *transform == Affine::IDENTITY => Primitive::Path {
+            path: translated_path(path, -origin.0, -origin.1),
+            transform: *transform,
+            fill: fill.as_ref().map(|paint| paint.placed(translate)),
+            fill_rule: *fill_rule,
+            stroke: stroke.as_ref().map(|outline| Stroke {
+                style: outline.style.clone(),
+                paint: outline.paint.placed(translate),
+            }),
+        },
+        Primitive::PushClip {
+            path,
+            transform,
+            fill_rule,
+        } if *transform == Affine::IDENTITY => Primitive::PushClip {
+            path: translated_path(path, -origin.0, -origin.1),
+            transform: *transform,
+            fill_rule: *fill_rule,
+        },
+        Primitive::Rect { rect, paint } => Primitive::Path {
+            path: translated_path(&kurbo::Shape::to_path(rect, 0.1), -origin.0, -origin.1),
+            transform: Affine::IDENTITY,
+            fill: Some(paint.placed(translate)),
+            fill_rule: FillRule::NonZero,
+            stroke: None,
+        },
+        Primitive::Path { .. }
+        | Primitive::Image { .. }
+        | Primitive::Glyphs { .. }
+        | Primitive::PushClip { .. }
+        | Primitive::PopClip
+        | Primitive::PushLayer { .. }
+        | Primitive::PopLayer => primitive.placed(translate),
+    }
+}
+
+fn translated_path(path: &BezPath, dx: f64, dy: f64) -> BezPath {
+    let shift = Affine::translate((dx, dy));
+    let mut out = BezPath::new();
+    for element in path.elements() {
+        match *element {
+            PathEl::MoveTo(point) => out.move_to(shift * point),
+            PathEl::LineTo(point) => out.line_to(shift * point),
+            PathEl::QuadTo(control, end) => out.quad_to(shift * control, shift * end),
+            PathEl::CurveTo(a, b, end) => out.curve_to(shift * a, shift * b, shift * end),
+            PathEl::ClosePath => out.close_path(),
+        }
+    }
+    out
 }
 
 fn find_style(path: &Path) -> Option<PathBuf> {
@@ -441,6 +510,51 @@ pub fn world0_to_lat(y: f64) -> f64 {
 #[allow(clippy::float_cmp)]
 mod tests {
     use super::*;
+    use crate::scene::{Paint, Spread, Stop};
+
+    fn gradient(from: (f64, f64), to: (f64, f64)) -> Paint {
+        let stops: Arc<[Stop]> = Arc::from([
+            Stop {
+                offset: 0.0,
+                color: Color::new(255, 0, 0, 255),
+            },
+            Stop {
+                offset: 1.0,
+                color: Color::new(0, 0, 255, 255),
+            },
+        ]);
+        Paint::Linear {
+            from,
+            to,
+            stops,
+            spread: Spread::Pad,
+        }
+    }
+
+    fn assert_close(actual: kurbo::Point, expected: (f64, f64)) {
+        assert!((actual.x - expected.0).abs() < 1e-12);
+        assert!((actual.y - expected.1).abs() < 1e-12);
+    }
+
+    fn assert_gradient(
+        paint: Option<&Paint>,
+        origin: (f64, f64),
+        from: (f64, f64),
+        to: (f64, f64),
+    ) {
+        let Some(Paint::Linear {
+            from: got_from,
+            to: got_to,
+            ..
+        }) = paint
+        else {
+            panic!("the gradient stays a gradient");
+        };
+        assert!((got_from.0 - (from.0 - origin.0)).abs() < 1e-12);
+        assert!((got_from.1 - (from.1 - origin.1)).abs() < 1e-12);
+        assert!((got_to.0 - (to.0 - origin.0)).abs() < 1e-12);
+        assert!((got_to.1 - (to.1 - origin.1)).abs() < 1e-12);
+    }
 
     #[test]
     fn projection_round_trips_and_scales_by_zoom() {
@@ -453,5 +567,101 @@ mod tests {
         assert_eq!(lon_to_world0(-180.0), 0.0);
         assert_eq!(lon_to_world0(180.0), WORLD);
         assert_eq!(lat_to_world0(0.0), WORLD / 2.0);
+    }
+
+    #[test]
+    fn a_primitive_rebases_into_origin_local_coordinates() {
+        let origin = (133.031_25, 87.656_25);
+        let point = (133.061_25, 87.676_625);
+        let to = (point.0 + 0.01, point.1 + 0.02);
+        let mut path = BezPath::new();
+        path.move_to(point);
+        path.line_to(to);
+        path.close_path();
+        let primitive = Primitive::Path {
+            path,
+            transform: Affine::IDENTITY,
+            fill: Some(gradient(point, to)),
+            fill_rule: FillRule::NonZero,
+            stroke: Some(Stroke {
+                style: kurbo::Stroke::new(0.01),
+                paint: gradient(point, to),
+            }),
+        };
+        let Primitive::Path {
+            path,
+            transform,
+            fill,
+            stroke,
+            ..
+        } = local_primitive(&primitive, origin)
+        else {
+            panic!("a path stays a path");
+        };
+        assert_eq!(transform, Affine::IDENTITY);
+        let elements: Vec<kurbo::Point> = path
+            .elements()
+            .iter()
+            .filter_map(|element| match *element {
+                PathEl::MoveTo(point) | PathEl::LineTo(point) => Some(point),
+                PathEl::QuadTo(..) | PathEl::CurveTo(..) | PathEl::ClosePath => None,
+            })
+            .collect();
+        assert_eq!(elements.len(), 2);
+        assert_close(elements[0], (point.0 - origin.0, point.1 - origin.1));
+        assert_close(elements[1], (to.0 - origin.0, to.1 - origin.1));
+        assert_gradient(fill.as_ref(), origin, point, to);
+        assert_gradient(
+            stroke.as_ref().map(|outline| &outline.paint),
+            origin,
+            point,
+            to,
+        );
+
+        let mut clip_path = BezPath::new();
+        clip_path.move_to(point);
+        clip_path.close_path();
+        let clip = Primitive::PushClip {
+            path: clip_path,
+            transform: Affine::IDENTITY,
+            fill_rule: FillRule::EvenOdd,
+        };
+        let Primitive::PushClip {
+            path, transform, ..
+        } = local_primitive(&clip, origin)
+        else {
+            panic!("a clip stays a clip");
+        };
+        assert_eq!(transform, Affine::IDENTITY);
+        let Some(PathEl::MoveTo(actual)) = path.elements().first().copied() else {
+            panic!("the clip keeps its first point");
+        };
+        assert_close(actual, (point.0 - origin.0, point.1 - origin.1));
+    }
+
+    #[test]
+    fn a_rect_rebases_into_a_local_path() {
+        let origin = (133.031_25, 87.656_25);
+        let point = (133.061_25, 87.676_625);
+        let to = (point.0 + 0.01, point.1 + 0.02);
+        let rect = Primitive::Rect {
+            rect: kurbo::Rect::new(point.0, point.1, to.0, to.1),
+            paint: gradient(point, to),
+        };
+        let Primitive::Path {
+            path,
+            transform,
+            fill,
+            ..
+        } = local_primitive(&rect, origin)
+        else {
+            panic!("a rect becomes a path");
+        };
+        assert_eq!(transform, Affine::IDENTITY);
+        let Some(PathEl::MoveTo(actual)) = path.elements().first().copied() else {
+            panic!("the rect keeps its corner");
+        };
+        assert_close(actual, (point.0 - origin.0, point.1 - origin.1));
+        assert_gradient(fill.as_ref(), origin, point, to);
     }
 }
