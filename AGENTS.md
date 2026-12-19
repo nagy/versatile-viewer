@@ -16,8 +16,8 @@ License: AGPL-3.0-or-later.
 - `crates/vv-pixels/` — decoded buffers, the one resample path, the placeholder.
 - `crates/vv-cache/` — grid thumbnails and converted answers on disk.
 - `crates/vv-gpu/` — the device, the quad pipeline and the display-list pass.
-- `crates/vv-source/` — every backend behind `Surface`: raster, SVG, PDF, book, converter, treemap, scene document.
-- `crates/vv-view/` — the grid, the image view and the `Viewer` a host drives.
+- `crates/vv-source/` — every backend behind `Surface`: raster, SVG, PDF, book, converter, treemap, scene document; and the local PMTiles map reader, MVT decoder and style subset.
+- `crates/vv-view/` — the grid, the image view, the map view and the `Viewer` a host drives.
 - `crates/vv-mcp/` — the protocol server, and the sink that reaches the picture.
 - `crates/vv-cli/` — `main.rs` (bin `vv`), integration tests, examples. It carries no library target.
 - `docs/adr/` — one record per decision. `docs/measurements/` — the numbers behind a budget.
@@ -76,6 +76,15 @@ A format this viewer does not parse arrives only as a converter's answer, which 
 - A lost focus forgets every held key and button and drops the grab, because the releases never arrive.
 - The grid decodes and keeps only the cells the window shows, one row above and below included, and a cell that leaves that span drops its thumbnail (`Grid::visible_range`). A cell the window draws small reads the 128 px sidecar and a bigger one the 256 px preview, both raw pixels, so the decode work and VRAM follow the window and not the directory. `Grid::dispatch` caps only the jobs that carry a whole plane, because a cap over every job turns the frame rate into a ceiling on how fast a directory loads.
 
+### Map
+
+- A `.pmtiles` path opens the local vector map, sniffed by its magic. The archive carries no style: `vv-source::style` reads a sidecar MapLibre style JSON, or `--style PATH`, for background, fill and line layers. Symbol layers, glyphs, sprites and fill patterns stay skipped.
+- `vv-source::pmtiles` maps the local file and reads its v3 header, directories and tiles; `vv-source::mvt` decodes the protobuf geometry in pure Rust. No HTTP client, fetch worker, response cap, retry cooldown or disk tile cache exists. The tile decode runs on Rayon and the frame drains ready tiles.
+- `vv-source::map` owns the projection, style, bounded tile cache and styled primitive list. `vv-view::map_view` owns the `f64` camera, the local tile-aligned world-zero box, input and the display-list request. The map builds primitives in window mapping without migrating the general `Surface` trait to `f64`.
+- The scene list holds only the visible tile range, while the stored box keeps one tile of margin for preloading, so off-window geometry does not spend the display-list line budget. Line strokes are expanded to flattened fill outlines at the current scale before they enter the scene, because the display pass counts every stroke vertex as curve work and a dense map otherwise trips the refusal.
+- Map zoom follows the MapLibre convention (a tile spans 512 screen pixels at its own level), so the `vv-core::camera` scale is `2^(zoom + 1)`. A tile level is chosen from that zoom and clamped to the archive range; vectors overzoom the deepest level. The window maps the local box through the existing `region::Frame`, with no per-tile textures. The camera pans freely past the archive bounds, as a picture does.
+- Map pointer gestures share the picture's capture latches: left drag and holding `f` pan, tapping `f` toggles fill at the cursor, and `Shift+f` or the right button free-zooms. `q` quits, `g` returns to the archive home, arrows and `h j k l` pan, and the wheel, `+`/`-`, Space and Shift+Space zoom. `ESC` stays inert. There is no tilt, bearing or rotation.
+
 ### Protocol
 
 - `mcp::Sink` is the whole wall between the protocol and the picture, so `vv-mcp` names no texture, no device and no window.
@@ -90,6 +99,7 @@ A format this viewer does not parse arrives only as a converter's answer, which 
 - All pixel resize goes through `resample_rgba`, the `fast_image_resize` SIMD path with Lanczos3. Do not call `image::imageops::resize` for a downscale, and keep the `rayon` feature of `fast_image_resize` off, so a resize never spawns nested workers inside a decode job.
 - Dispatch decode on sniffed content, never on the file name. A path a converter rule claims and a `.treemap` path are the two exceptions: neither carries content this viewer reads.
   The DOT language has no magic either, so `crates/vv-source/src/dot.rs` ships the one rule this build holds: `oxidot` for a `.dot` or `.gv` file, and the Graphviz `dot` binary when the host holds no `oxidot`. A `[[convert]]` rule of the user reads first.
+  A PMTiles archive is sniffed by the `PMTiles` magic before the surface decoders; its style path is `--style` or the sidecar `<stem>.style.json` / `style.json` beside the archive.
 - `DecodedImage` fields stay private. `new` and `from_exact` are the entrances, and `width`, `height`, `as_rgba`, `shared_rgba`, `into_rgba` and `into_parts` the ways out, so a wrong buffer never exists to check. The pixel buffer is shared, so cloning an image leaf does not copy its pixels.
 - Two motion styles, and a key picks one: auto-repeat steps a discrete move, and a velocity ramp eases a continuous one. Never step a continuous motion on the auto-repeat rate.
 - A lost device stops the frame loop with the driver's reason. A recovery path is not written.

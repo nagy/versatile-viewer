@@ -20,6 +20,7 @@ use crate::{
     dim,
     draw::Vec2,
     input::Input,
+    map_view::MapView,
     region_sel, rotate,
     view::{
         ALT_ZOOM_STEP, EASE_TIME, NavKeys, PAN_RATE, ROTATE_DRAG_SPAN, ROTATE_DRAG_SPEED,
@@ -115,6 +116,11 @@ pub(super) fn apply_gesture(st: &mut ViewState, acted: &GestureOutcome, win: Vec
         st.zoom = ZoomMode::FitAll;
         st.target_pan = Vec2::ZERO;
     }
+}
+
+/// Advance one frame of the map: drain decoded tiles, pan and zoom.
+pub(super) fn run_map(map: &mut MapView, input: &Input, size: (u32, u32), dt: f32) {
+    map.update(input, size, f64::from(dt));
 }
 
 /// Advance one frame of view motion and region drag.

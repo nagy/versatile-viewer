@@ -18,14 +18,16 @@
 //! point, the color and the quad, [`pixels`] the RGBA8 buffer every decoder
 //! answers with, [`scene`] the display list a resolution-independent source
 //! answers with instead of a raster, [`region`] and [`region_sel`] the framing
-//! and the selection the `v` hold drags, [`theme`] the two colors a recolored
-//! picture maps onto, [`rotate`] the angle behind the `r` hold, [`keyrepeat`]
-//! and [`tween`] the two motion styles, and [`push`] the answer a caller
-//! outside the process reads.
+//! and the selection the `v` hold drags, [`camera`] the `f64` center and scale
+//! the map pans and zooms, [`theme`] the two colors a recolored picture maps
+//! onto, [`rotate`] the angle behind the `r` hold, [`keyrepeat`] and [`tween`]
+//! the two motion styles, and [`push`] the answer a caller outside the process
+//! reads.
 //!
 //! The constants below are the shared policy of both views, so no view tunes
 //! a speed or a dimness of its own.
 
+pub mod camera;
 pub mod dim;
 pub mod draw;
 pub mod keyrepeat;

@@ -17,13 +17,15 @@
 //! the other. Everything that needs a window or a raw `winit` event lives here,
 //! so no view code reads one.
 //!
-//! Usage: `vv [--mcp] [--wid <id>] [--scene <file>] [<image-path-or-directory>]`
+//! Usage: `vv [--mcp] [--wid <id>] [--scene <file>] [--style <file>] [<image-path-or-directory>]`
 //!
 //! `--scene` draws a plane and a display list that a producer in another process
 //! wrote, so the viewer decodes nothing, and `--wid` draws the image view inside
-//! a host window instead of a top-level one. `--mcp` serves the Model Context
-//! Protocol on stdio beside an interactive window: the server owns stdin and
-//! stdout, and the `Bridge` below hands its pushes to the frame loop.
+//! a host window instead of a top-level one. A `.pmtiles` path opens the local
+//! vector map, with its style read from `--style` or the sidecar style JSON.
+//! `--mcp` serves the Model Context Protocol on stdio beside an interactive
+//! window: the server owns stdin and stdout, and the `Bridge` below hands its
+//! pushes to the frame loop.
 //!
 //! `RUST_LOG` sets the diagnostics, and `VV_DEBUG` and `VV_TIMING` stay as
 //! aliases of `vv=trace` and `vv=debug`.
@@ -660,6 +662,9 @@ struct Cli {
     /// the viewer draws the shapes and decodes nothing.
     #[arg(long, value_name = "FILE", conflicts_with = "path")]
     scene: Option<PathBuf>,
+    /// Read the `PMTiles` map style from this file instead of the sidecar
+    #[arg(long, value_name = "FILE")]
+    style: Option<PathBuf>,
     /// The image file or the directory to show
     ///
     /// A run that serves the protocol starts with no path: the window opens
@@ -723,7 +728,9 @@ fn main() -> Result<()> {
     };
     let launch = match (cli.scene, cli.path) {
         (Some(path), _) => Launch::scene(&path, pane.shows_grid())?,
-        (None, Some(path)) => Launch::open(&path, pane.shows_grid())?,
+        (None, Some(path)) => {
+            Launch::open_with_style(&path, pane.shows_grid(), cli.style.as_deref())?
+        }
         (None, None) => Launch::blank(pane.shows_grid()),
     };
     let event_loop = EventLoop::new().context("cannot create the event loop")?;
@@ -800,6 +807,13 @@ mod tests {
         assert_eq!(cli.path, None);
         let err = parsed(&[]).expect_err("no path and no protocol");
         assert!(err.to_string().contains("IMAGE-PATH-OR-DIRECTORY"), "{err}");
+    }
+
+    #[test]
+    fn the_style_flag_accepts_a_path_beside_the_map() {
+        let cli = parsed(&["--style", "map.style.json", "map.pmtiles"]).expect("parses");
+        assert_eq!(cli.style, Some(PathBuf::from("map.style.json")));
+        assert_eq!(cli.path, Some(PathBuf::from("map.pmtiles")));
     }
 
     #[test]

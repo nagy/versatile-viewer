@@ -5936,3 +5936,253 @@ fn a_one_image_directory_has_no_grid_mode() {
         );
     }
 }
+
+/// A `PMTiles` archive paints its vector tile through the style sidecar.
+#[test]
+#[ignore = "needs a Vulkan device"]
+#[allow(clippy::too_many_lines)]
+fn a_pmtiles_map_paints_its_vector_tile() {
+    fn varint(out: &mut Vec<u8>, mut value: u64) {
+        while value >= 0x80 {
+            out.push((value as u8 & 0x7f) | 0x80);
+            value >>= 7;
+        }
+        out.push(value as u8);
+    }
+    fn field(out: &mut Vec<u8>, number: u64, bytes: &[u8]) {
+        varint(out, (number << 3) | 2);
+        varint(out, bytes.len() as u64);
+        out.extend_from_slice(bytes);
+    }
+    fn varint_field(out: &mut Vec<u8>, number: u64, value: u64) {
+        varint(out, number << 3);
+        varint(out, value);
+    }
+    fn zigzag(value: i64) -> u64 {
+        ((value << 1) ^ (value >> 63)) as u64
+    }
+    fn packed(out: &mut Vec<u8>, number: u64, values: &[u64]) {
+        let mut bytes = Vec::new();
+        for value in values {
+            varint(&mut bytes, *value);
+        }
+        field(out, number, &bytes);
+    }
+    fn feature(kind: u64, geometry: &[u64]) -> Vec<u8> {
+        let mut out = Vec::new();
+        varint_field(&mut out, 3, kind);
+        packed(&mut out, 4, geometry);
+        out
+    }
+    fn layer(name: &str, features: &[Vec<u8>]) -> Vec<u8> {
+        let mut out = Vec::new();
+        field(&mut out, 1, name.as_bytes());
+        for feature in features {
+            field(&mut out, 2, feature);
+        }
+        varint_field(&mut out, 5, 4096);
+        out
+    }
+
+    let mut polygon = vec![9, zigzag(0), zigzag(0), 26, zigzag(2048), zigzag(0)];
+    polygon.extend([zigzag(0), zigzag(2048), zigzag(-2048), zigzag(0), 15]);
+    let land = layer("land", &[feature(3, &polygon)]);
+    let road = layer(
+        "roads",
+        &[feature(
+            2,
+            &[9, zigzag(0), zigzag(0), 10, zigzag(4096), zigzag(4096)],
+        )],
+    );
+    let mut tile = Vec::new();
+    field(&mut tile, 3, &land);
+    field(&mut tile, 3, &road);
+
+    let mut root = Vec::new();
+    varint(&mut root, 1);
+    varint(&mut root, 0);
+    varint(&mut root, 1);
+    varint(&mut root, tile.len() as u64);
+    varint(&mut root, 1);
+    let root_offset = 127_u64;
+    let data_offset = root_offset + root.len() as u64;
+    let mut header = [0_u8; 127];
+    header[..7].copy_from_slice(b"PMTiles");
+    header[7] = 3;
+    header[8..16].copy_from_slice(&root_offset.to_le_bytes());
+    header[16..24].copy_from_slice(&(root.len() as u64).to_le_bytes());
+    header[56..64].copy_from_slice(&data_offset.to_le_bytes());
+    header[64..72].copy_from_slice(&(tile.len() as u64).to_le_bytes());
+    header[72..80].copy_from_slice(&1_u64.to_le_bytes());
+    header[80..88].copy_from_slice(&1_u64.to_le_bytes());
+    header[88..96].copy_from_slice(&1_u64.to_le_bytes());
+    header[96] = 1;
+    header[97] = 1;
+    header[98] = 1;
+    header[99] = 1;
+    header[100] = 0;
+    header[101] = 0;
+    header[102..106].copy_from_slice(&(-1_800_000_000_i32).to_le_bytes());
+    header[106..110].copy_from_slice(&(-850_000_000_i32).to_le_bytes());
+    header[110..114].copy_from_slice(&1_800_000_000_i32.to_le_bytes());
+    header[114..118].copy_from_slice(&850_000_000_i32.to_le_bytes());
+    let mut archive = header.to_vec();
+    archive.extend_from_slice(&root);
+    archive.extend_from_slice(&tile);
+
+    let dir = tempfile::tempdir().expect("a temp dir");
+    let path = dir.path().join("test.pmtiles");
+    std::fs::write(&path, archive).expect("write archive");
+    let style = r##"{"layers":[
+      {"id":"bg","type":"background","paint":{"background-color":"#102030"}},
+      {"id":"land","type":"fill","source-layer":"land","paint":{"fill-color":"#00ff00"}},
+      {"id":"roads","type":"line","source-layer":"roads","paint":{"line-color":"#ff0000","line-width":8}}
+    ]}"##;
+    std::fs::write(dir.path().join("test.style.json"), style).expect("write style");
+
+    let canvas = canvas!(800, 600);
+    let launch = vv_view::viewer::Launch::open(&path, false).expect("map launch opens");
+    let mut viewer = vv_view::viewer::Viewer::new(
+        canvas.device.clone(),
+        canvas.queue.clone(),
+        FORMAT,
+        canvas.device.limits().max_texture_dimension_2d,
+        launch,
+        canvas.size,
+    );
+    let mut host = NullHost;
+    let mut last = None;
+    for _ in 0..160 {
+        let frame = shot_frame_at(&canvas, &mut viewer, &mut host, 0.016);
+        if frame.at(330, 200) == [0, 255, 0, 255]
+            && frame.at(400, 300) == [255, 0, 0, 255]
+            && frame.at(50, 50) == [0x10, 0x20, 0x30, 255]
+        {
+            last = Some(frame);
+            break;
+        }
+        last = Some(frame);
+        std::thread::sleep(std::time::Duration::from_millis(8));
+    }
+    let pixels = last.expect("a frame");
+    assert_eq!(pixels.at(50, 50), [0x10, 0x20, 0x30, 255], "background");
+    assert_eq!(pixels.at(330, 200), [0, 255, 0, 255], "fill");
+    assert_eq!(pixels.at(400, 300), [255, 0, 0, 255], "road");
+
+    // A zoom step doubles the world on screen, so a point that was outside the
+    // world at zoom zero lands inside the fill at zoom one.
+    viewer.handle_event(
+        vv_view::viewer::Event::Pointer(Vec2::new(400.0, 300.0)),
+        &mut host,
+    );
+    host.press(&mut viewer, winit::keyboard::KeyCode::Equal);
+    let mut zoomed = false;
+    let mut last_zoom_pixel = [0, 0, 0, 0];
+    for _ in 0..120 {
+        let frame = shot_frame_at(&canvas, &mut viewer, &mut host, 0.016);
+        last_zoom_pixel = frame.at(50, 50);
+        if last_zoom_pixel == [0, 255, 0, 255] {
+            zoomed = true;
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(8));
+    }
+    assert!(
+        zoomed,
+        "the zoomed frame paints the larger world: {last_zoom_pixel:?}"
+    );
+
+    // `g` returns to the archive home and the smaller world.
+    host.press(&mut viewer, winit::keyboard::KeyCode::KeyG);
+    let mut home = false;
+    for _ in 0..120 {
+        let frame = shot_frame_at(&canvas, &mut viewer, &mut host, 0.016);
+        if frame.at(50, 50) == [0x10, 0x20, 0x30, 255] {
+            home = true;
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(8));
+    }
+    assert!(home, "`g` returns to the opening frame");
+
+    // `f` held captures the pointer and pans like the image view: an 80 px
+    // rightward drag moves the world's left edge past x=170.
+    viewer.handle_event(
+        vv_view::viewer::Event::Pointer(Vec2::new(400.0, 300.0)),
+        &mut host,
+    );
+    viewer.handle_event(
+        vv_view::viewer::Event::Key {
+            key: winit::keyboard::KeyCode::KeyF,
+            state: winit::event::ElementState::Pressed,
+            repeat: false,
+            synthetic: false,
+            text: Some('f'),
+        },
+        &mut host,
+    );
+    let _ = shot_frame_at(&canvas, &mut viewer, &mut host, 0.016);
+    viewer.handle_event(
+        vv_view::viewer::Event::Travel(Vec2::new(80.0, 0.0)),
+        &mut host,
+    );
+    let _ = shot_frame_at(&canvas, &mut viewer, &mut host, 0.016);
+    viewer.handle_event(
+        vv_view::viewer::Event::Key {
+            key: winit::keyboard::KeyCode::KeyF,
+            state: winit::event::ElementState::Released,
+            repeat: false,
+            synthetic: false,
+            text: None,
+        },
+        &mut host,
+    );
+    let mut panned = false;
+    for _ in 0..60 {
+        let frame = shot_frame_at(&canvas, &mut viewer, &mut host, 0.016);
+        if frame.at(170, 150) == [0x10, 0x20, 0x30, 255] && frame.at(330, 200) == [0, 255, 0, 255] {
+            panned = true;
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(8));
+    }
+    assert!(panned, "`f` hold pans the map");
+
+    // `f` tap fills the window at the cursor, so the left background becomes
+    // map.
+    host.press(&mut viewer, winit::keyboard::KeyCode::KeyG);
+    for _ in 0..60 {
+        let _ = shot_frame_at(&canvas, &mut viewer, &mut host, 0.016);
+    }
+    viewer.handle_event(
+        vv_view::viewer::Event::Key {
+            key: winit::keyboard::KeyCode::KeyF,
+            state: winit::event::ElementState::Pressed,
+            repeat: false,
+            synthetic: false,
+            text: Some('f'),
+        },
+        &mut host,
+    );
+    let _ = shot_frame_at(&canvas, &mut viewer, &mut host, 0.016);
+    viewer.handle_event(
+        vv_view::viewer::Event::Key {
+            key: winit::keyboard::KeyCode::KeyF,
+            state: winit::event::ElementState::Released,
+            repeat: false,
+            synthetic: false,
+            text: None,
+        },
+        &mut host,
+    );
+    let mut filled = false;
+    for _ in 0..120 {
+        let frame = shot_frame_at(&canvas, &mut viewer, &mut host, 0.016);
+        if frame.at(50, 50) == [0, 255, 0, 255] {
+            filled = true;
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(8));
+    }
+    assert!(filled, "`f` tap fills the window at the cursor");
+}

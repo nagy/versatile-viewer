@@ -1,0 +1,457 @@
+//! The file-backed vector map: `PMTiles` archive, style, projection and tile
+//! cache.
+//!
+//! One archive holds every tile; no tile server, network worker or disk cache
+//! sits behind it. Tile parsing runs on the shared Rayon pool and the frame
+//! thread only drains ready tiles and asks for styled primitives.
+//!
+//! The map's plane is the Web-Mercator world at zoom zero: 256 units per side,
+//! in `f64`. Map zoom follows the `MapLibre` convention, where one tile spans 512
+//! pixels at its own level, so the camera scale is `2^(zoom + 1)`. Tile levels
+//! are chosen from that zoom, clamped to the archive range, and vectors overzoom
+//! cleanly past the archive's deepest level.
+
+use std::{
+    collections::{HashMap, HashSet, VecDeque},
+    path::{Path, PathBuf},
+    sync::{
+        Arc, Mutex,
+        mpsc::{Receiver, Sender},
+    },
+};
+
+use derive_more::{Display, Error, From};
+use kurbo::{Affine, BezPath};
+
+use crate::{
+    draw::Color,
+    mvt::{self, Tile},
+    pmtiles::{Archive, PmTilesError},
+    scene::{FillRule, Primitive},
+    style::{Style, StyleError},
+};
+
+/// The Web-Mercator latitude limit, in degrees.
+pub const MAX_LAT: f64 = 85.051_128_779_806_6;
+
+/// The world side at zoom zero, in map units.
+pub const WORLD: f64 = 256.0;
+
+/// How many parsed tiles the session keeps.
+const TILE_CAP: usize = 256;
+
+/// How far past the archive's deepest tile level the camera may zoom.
+const OVERZOOM: f64 = 3.0;
+
+/// Why a map archive could not open.
+#[derive(Debug, Display, Error, From)]
+pub enum MapError {
+    /// The `PMTiles` archive could not be read.
+    #[display("{_0}")]
+    PmTiles(#[from] PmTilesError),
+    /// The style file could not be read.
+    #[display("{_0}")]
+    Style(#[from] StyleError),
+    /// No sidecar style file exists and none was named.
+    #[display("no style file found for {_0}; name one with --style")]
+    #[from(ignore)]
+    MissingStyle(#[error(ignore)] String),
+}
+
+/// One slippy tile coordinate.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct TileKey {
+    pub z: u8,
+    pub x: u32,
+    pub y: u32,
+}
+
+/// The archive center where `g` returns.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Home {
+    /// The camera zoom in style levels.
+    pub zoom: f64,
+    /// The center, in world-zero units.
+    pub center: (f64, f64),
+}
+
+/// One completed tile decode.
+struct TileMsg {
+    key: TileKey,
+    tile: Result<Tile, String>,
+}
+
+#[derive(Default)]
+struct Cache {
+    tiles: HashMap<TileKey, Arc<Tile>>,
+    order: VecDeque<TileKey>,
+    pending: HashSet<TileKey>,
+    failed: HashSet<TileKey>,
+    styled_zoom: Option<u64>,
+    styled: HashMap<TileKey, Arc<Styled>>,
+}
+
+struct Styled {
+    layers: Vec<(usize, Arc<[Primitive]>)>,
+}
+
+struct Inner {
+    archive: Arc<Archive>,
+    style: Style,
+    min_zoom: u8,
+    max_zoom: u8,
+    bounds: (f64, f64, f64, f64),
+    home: Home,
+    cache: Mutex<Cache>,
+    tx: Sender<TileMsg>,
+    rx: Mutex<Receiver<TileMsg>>,
+}
+
+/// One open local map.
+#[derive(Clone)]
+pub struct Map {
+    inner: Arc<Inner>,
+}
+
+impl std::fmt::Debug for Map {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Map")
+            .field("min_zoom", &self.inner.min_zoom)
+            .field("max_zoom", &self.inner.max_zoom)
+            .finish_non_exhaustive()
+    }
+}
+
+impl Map {
+    /// Open a `PMTiles` archive and its sidecar style.
+    ///
+    /// The style is the explicit `style` when given; otherwise the reader looks
+    /// for `<archive-stem>.style.json`, then `style.json`, beside the archive.
+    ///
+    /// # Errors
+    ///
+    /// The function errors when the archive is not a vector `PMTiles` v3 file, no
+    /// style exists, or the style JSON is malformed.
+    pub fn open(path: &Path, style: Option<&Path>) -> Result<Self, MapError> {
+        let style_path = match style {
+            Some(style) => style.to_path_buf(),
+            None => find_style(path)
+                .ok_or_else(|| MapError::MissingStyle(path.display().to_string()))?,
+        };
+        let archive = Archive::open(path)?;
+        let style = Style::open(&style_path)?;
+        let header = *archive.header();
+        let bounds = if header.max_lon > header.min_lon && header.max_lat > header.min_lat {
+            (
+                lon_to_world0(header.min_lon),
+                lat_to_world0(header.max_lat),
+                lon_to_world0(header.max_lon),
+                lat_to_world0(header.min_lat),
+            )
+        } else {
+            (0.0, 0.0, WORLD, WORLD)
+        };
+        let (center_lon, center_lat) = style
+            .center()
+            .unwrap_or((header.center_lon, header.center_lat));
+        let center = (
+            lon_to_world0(center_lon).clamp(bounds.0, bounds.2),
+            lat_to_world0(center_lat).clamp(bounds.1, bounds.3),
+        );
+        let min_zoom = f64::from(header.min_zoom);
+        let max_zoom = f64::from(header.max_zoom) + OVERZOOM;
+        let home_zoom = style
+            .zoom()
+            .unwrap_or(f64::from(header.center_zoom))
+            .clamp(min_zoom, max_zoom);
+        let home = Home {
+            zoom: home_zoom,
+            center,
+        };
+        let (tx, rx) = std::sync::mpsc::channel();
+        Ok(Self {
+            inner: Arc::new(Inner {
+                archive: Arc::new(archive),
+                style,
+                min_zoom: header.min_zoom,
+                max_zoom: header.max_zoom,
+                bounds,
+                home,
+                cache: Mutex::new(Cache::default()),
+                tx,
+                rx: Mutex::new(rx),
+            }),
+        })
+    }
+
+    /// The smallest and largest camera zoom this map allows.
+    #[must_use]
+    pub fn zoom_range(&self) -> (f64, f64) {
+        (
+            f64::from(self.inner.min_zoom),
+            f64::from(self.inner.max_zoom) + OVERZOOM,
+        )
+    }
+
+    /// The tile zoom of the archive, clamped for a camera zoom.
+    #[must_use]
+    pub fn tile_zoom(&self, zoom: f64) -> u8 {
+        let floored = zoom.floor().clamp(
+            f64::from(self.inner.min_zoom),
+            f64::from(self.inner.max_zoom),
+        );
+        floor_to_u8(floored).unwrap_or(self.inner.min_zoom)
+    }
+
+    /// The archive bounds in world-zero units: `(x0, y0, x1, y1)`.
+    #[must_use]
+    pub fn bounds(&self) -> (f64, f64, f64, f64) {
+        self.inner.bounds
+    }
+
+    /// The archive home position.
+    #[must_use]
+    pub fn home(&self) -> Home {
+        self.inner.home
+    }
+
+    /// The background color at `zoom`.
+    #[must_use]
+    pub fn background(&self, zoom: f64) -> Color {
+        self.inner.style.background(zoom)
+    }
+
+    /// Latitude and longitude, in degrees, of a world-zero point.
+    #[must_use]
+    pub fn latlon(point: (f64, f64)) -> (f64, f64) {
+        (world0_to_lat(point.1), world0_to_lon(point.0))
+    }
+
+    /// Ask for the tiles the frame needs.
+    ///
+    /// A tile already cached, pending or failed is not asked for again.
+    pub fn request(&self, keys: &[TileKey]) {
+        let mut ready = Vec::new();
+        if let Ok(mut cache) = self.inner.cache.lock() {
+            for key in keys {
+                if cache.tiles.contains_key(key)
+                    || cache.pending.contains(key)
+                    || cache.failed.contains(key)
+                {
+                    continue;
+                }
+                cache.pending.insert(*key);
+                ready.push(*key);
+            }
+        }
+        for key in ready {
+            let inner = Arc::clone(&self.inner);
+            rayon::spawn(move || {
+                let tile = match inner.archive.tile(key.z, key.x, key.y) {
+                    Ok(Some(bytes)) => mvt::decode(&bytes).map_err(|err| err.to_string()),
+                    Ok(None) => Ok(Tile::default()),
+                    Err(err) => Err(err.to_string()),
+                };
+                let _ = inner.tx.send(TileMsg { key, tile });
+            });
+        }
+    }
+
+    /// Move finished decodes into the cache, answering whether anything new
+    /// landed.
+    pub fn poll(&self) -> bool {
+        let mut messages = Vec::new();
+        if let Ok(rx) = self.inner.rx.lock() {
+            while let Ok(message) = rx.try_recv() {
+                messages.push(message);
+            }
+        }
+        if messages.is_empty() {
+            return false;
+        }
+        let Ok(mut cache) = self.inner.cache.lock() else {
+            return false;
+        };
+        let mut changed = false;
+        for TileMsg { key, tile } in messages {
+            cache.pending.remove(&key);
+            match tile {
+                Ok(tile) => {
+                    let tile = Arc::new(tile);
+                    cache.tiles.insert(key, tile);
+                    cache.order.push_back(key);
+                    while cache.tiles.len() > TILE_CAP {
+                        if let Some(old) = cache.order.pop_front() {
+                            cache.tiles.remove(&old);
+                            cache.styled.remove(&old);
+                        } else {
+                            break;
+                        }
+                    }
+                    changed = true;
+                }
+                Err(err) => {
+                    tracing::warn!(tile = ?key, err = %err, "map tile");
+                    cache.failed.insert(key);
+                }
+            }
+        }
+        changed
+    }
+
+    /// Combine the styled primitives of `keys` into one list local to `origin`.
+    ///
+    /// Style layers run in style order across every ready tile, and each tile's
+    /// ink is clipped to its own extent so buffer strips of neighbouring tiles
+    /// never overlap or double their alpha. A tile that is not ready contributes
+    /// nothing, so a partial map paints what has landed and fills the background
+    /// in.
+    #[must_use]
+    pub fn scene(&self, keys: &[TileKey], zoom: f64, origin: (f64, f64)) -> Arc<[Primitive]> {
+        let shift = Affine::translate((-origin.0, -origin.1));
+        let mut tiles = Vec::new();
+        for key in keys {
+            if let Some(styled) = self.styled_layers(*key, zoom) {
+                tiles.push((*key, styled));
+            }
+        }
+        let mut out = Vec::new();
+        for layer_index in 0..self.inner.style.layer_count() {
+            for (key, styled) in &tiles {
+                let Some((_, primitives)) = styled
+                    .layers
+                    .iter()
+                    .find(|(index, _)| *index == layer_index)
+                else {
+                    continue;
+                };
+                let span = 256.0 / 2_f64.powi(i32::from(key.z));
+                let x0 = f64::from(key.x) * span - origin.0;
+                let y0 = f64::from(key.y) * span - origin.1;
+                let mut clip = BezPath::new();
+                clip.move_to((x0, y0));
+                clip.line_to((x0 + span, y0));
+                clip.line_to((x0 + span, y0 + span));
+                clip.line_to((x0, y0 + span));
+                clip.close_path();
+                out.push(Primitive::PushClip {
+                    path: clip,
+                    transform: Affine::IDENTITY,
+                    fill_rule: FillRule::NonZero,
+                });
+                for primitive in primitives.iter() {
+                    out.push(primitive.placed(shift));
+                }
+                out.push(Primitive::PopClip);
+            }
+        }
+        Arc::from(out)
+    }
+
+    fn styled_layers(&self, key: TileKey, zoom: f64) -> Option<Arc<Styled>> {
+        let zoom_bits = zoom.to_bits();
+        {
+            let cache = self.inner.cache.lock().ok()?;
+            if cache.styled_zoom == Some(zoom_bits)
+                && let Some(styled) = cache.styled.get(&key)
+            {
+                return Some(Arc::clone(styled));
+            }
+        }
+        let tile = {
+            let cache = self.inner.cache.lock().ok()?;
+            Arc::clone(cache.tiles.get(&key)?)
+        };
+        let scale = 2_f64.powf(zoom + 1.0);
+        let mut layers = Vec::new();
+        for index in 0..self.inner.style.layer_count() {
+            let mut primitives = Vec::new();
+            self.inner.style.paint_tile_layer(
+                index,
+                &tile,
+                key.z,
+                key.x,
+                key.y,
+                zoom,
+                scale,
+                &mut primitives,
+            );
+            if !primitives.is_empty() {
+                layers.push((index, Arc::from(primitives)));
+            }
+        }
+        let styled = Arc::new(Styled { layers });
+        let mut cache = self.inner.cache.lock().ok()?;
+        if cache.styled_zoom != Some(zoom_bits) {
+            cache.styled_zoom = Some(zoom_bits);
+            cache.styled.clear();
+        }
+        cache.styled.insert(key, Arc::clone(&styled));
+        Some(styled)
+    }
+}
+
+fn find_style(path: &Path) -> Option<PathBuf> {
+    let dir = path.parent().unwrap_or_else(|| Path::new("."));
+    let stem = path.file_stem()?.to_str()?;
+    let named = dir.join(format!("{stem}.style.json"));
+    if named.is_file() {
+        return Some(named);
+    }
+    let common = dir.join("style.json");
+    common.is_file().then_some(common)
+}
+
+fn floor_to_u8(value: f64) -> Option<u8> {
+    if !value.is_finite() || !(0.0..=255.0).contains(&value) {
+        return None;
+    }
+    Some(value.floor() as u8)
+}
+
+/// The world-zero x of a longitude in degrees.
+#[must_use]
+pub fn lon_to_world0(lon: f64) -> f64 {
+    WORLD * (lon + 180.0) / 360.0
+}
+
+/// The world-zero y of a latitude in degrees.
+#[must_use]
+pub fn lat_to_world0(lat: f64) -> f64 {
+    let lat = lat.clamp(-MAX_LAT, MAX_LAT).to_radians();
+    WORLD * (1.0 - (lat.tan() + 1.0 / lat.cos()).ln() / std::f64::consts::PI) / 2.0
+}
+
+/// The longitude in degrees of a world-zero x.
+#[must_use]
+pub fn world0_to_lon(x: f64) -> f64 {
+    x / WORLD * 360.0 - 180.0
+}
+
+/// The latitude in degrees of a world-zero y.
+#[must_use]
+pub fn world0_to_lat(y: f64) -> f64 {
+    (std::f64::consts::PI * (1.0 - 2.0 * y / WORLD))
+        .sinh()
+        .atan()
+        .to_degrees()
+}
+
+#[cfg(test)]
+#[allow(clippy::float_cmp)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn projection_round_trips_and_scales_by_zoom() {
+        for lon in [-180.0, -74.006, 0.0, 13.405, 179.9] {
+            assert!((world0_to_lon(lon_to_world0(lon)) - lon).abs() < 1e-9);
+        }
+        for lat in [-85.0, -33.8688, 0.0, 52.52, 85.0] {
+            assert!((world0_to_lat(lat_to_world0(lat)) - lat).abs() < 1e-9);
+        }
+        assert_eq!(lon_to_world0(-180.0), 0.0);
+        assert_eq!(lon_to_world0(180.0), WORLD);
+        assert_eq!(lat_to_world0(0.0), WORLD / 2.0);
+    }
+}

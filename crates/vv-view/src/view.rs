@@ -251,6 +251,7 @@ impl ZoomMode {
 pub enum Mode {
     Grid,
     Image,
+    Map,
 }
 
 /// The image-view state: what the code shows and how it frames it.

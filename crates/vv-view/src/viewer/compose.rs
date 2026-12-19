@@ -53,6 +53,7 @@ pub(super) fn draw(viewer: &mut Viewer, ctx: &FrameCtx) {
         scene_pass,
         st,
         grid,
+        map,
         input,
         gesture,
         opening,
@@ -60,6 +61,13 @@ pub(super) fn draw(viewer: &mut Viewer, ctx: &FrameCtx) {
         elapsed,
         ..
     } = viewer;
+
+    if st.mode == Mode::Map {
+        if let Some(map) = map.as_mut() {
+            map.draw(r, scene_pass, device, queue, ctx.size);
+        }
+        return;
+    }
 
     // The visible-region patch of a vector file: adopt a parsed source and a
     // finished paint, then repaint once the view holds still.

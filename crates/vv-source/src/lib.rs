@@ -26,6 +26,8 @@
 //! shape of the window rather than reading a document.
 //! [`open_book_surface`](surface::open_book_surface) wraps a plane set of two
 //! or more into [`book::BookSurface`], so a document shows as a book.
+//! [`map`], [`pmtiles`], [`mvt`] and [`style`] are the file-backed vector map:
+//! a local `PMTiles` archive, its MVT tiles and its sidecar style JSON.
 //!
 //! No layer of this crate touches a GPU handle or a window, so the whole
 //! surface API runs headless.
@@ -41,10 +43,14 @@ pub mod book;
 pub mod convert;
 mod decode;
 pub mod dot;
+pub mod map;
+pub mod mvt;
 pub mod pdf;
 mod pdf_scene;
+pub mod pmtiles;
 pub mod scene_file;
 pub mod sign;
+pub mod style;
 pub mod surface;
 pub mod svg;
 pub mod treemap;

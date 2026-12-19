@@ -27,6 +27,7 @@ use crate::{
     grid::{DecodeFailure, Grid, Plan},
     input::Input,
     loader::{DecodeMsg, LoadError, Loader},
+    map_view::MapView,
     push::{self, Shown},
     region,
     render::Renderer,
@@ -282,6 +283,12 @@ impl Viewer {
         let resized = track_resize(&mut self.last_win, win);
         ctx.resized = resized;
 
+        // A map owns its own tiles, input and title; the picture loader and grid
+        // have nothing to drain while it is on screen.
+        if self.st.mode == Mode::Map {
+            return Ok(());
+        }
+
         // A source that lays itself out for the window (a treemap) takes the frame
         // the window holds now, so the fit covers it edge to edge and the window
         // color never shows between two rectangles.
@@ -303,6 +310,21 @@ impl Viewer {
         plane_moved |= self.drain_image(win, (WinW::new(ctx.win_w), WinH::new(ctx.win_h)))?;
         ctx.plane_moved |= plane_moved;
         Ok(())
+    }
+
+    /// Follow the map's status line in the window title.
+    pub(super) fn update_map_title(&mut self, host: &mut dyn Host) {
+        if !self.shows_grid {
+            return;
+        }
+        let Some(map) = self.map.as_ref() else {
+            return;
+        };
+        let title = map.title();
+        if self.map_title.as_deref() != Some(title.as_str()) {
+            host.set_title(&title);
+            self.map_title = Some(title);
+        }
     }
 
     /// Follow the open image in the window title, or return to the launch title
@@ -660,8 +682,29 @@ impl Viewer {
             blur,
             single_plane,
             label,
+            map,
             ..
         } = launch;
+        if let Some(map) = map {
+            self.map = Some(MapView::new(map));
+            self.map_title = None;
+            self.st.mode = Mode::Map;
+            self.st.open_id = None;
+            self.st.view_from_grid = None;
+            self.st.loader = None;
+            self.st.view_loading = false;
+            self.st.view_tex = None;
+            self.st.img = Size { w: 0.0, h: 0.0 };
+            self.st.open_box = None;
+            self.st.cell_box = None;
+            self.st.adopt_source(None);
+            self.st.reset_view();
+            self.label = label;
+            self.planes = 1;
+            return;
+        }
+        self.map = None;
+        self.map_title = None;
         self.label = label;
         if self.grid.is_none() {
             self.grid = grid;
@@ -751,6 +794,8 @@ impl Viewer {
     /// plane the view held, so it runs before the new ones are set.
     pub(super) fn show_scene(&mut self, scene: Scene) {
         // A caller that handed over a plane and a list asked to see it.
+        self.map = None;
+        self.map_title = None;
         self.st.mode = Mode::Image;
         self.st.open_id = None;
         self.st.view_from_grid = None;
@@ -851,6 +896,8 @@ impl Viewer {
             cell_box,
             label,
         } = pushed;
+        self.map = None;
+        self.map_title = None;
         self.st.mode = Mode::Image;
         self.st.open_id = None;
         self.st.view_from_grid = None;
@@ -872,6 +919,8 @@ impl Viewer {
     /// The grid stays as it was, so a launch over a directory keeps its cells
     /// behind `ESC`.
     pub(super) fn clear(&mut self) {
+        self.map = None;
+        self.map_title = None;
         self.st.mode = Mode::Grid;
         self.st.open_id = None;
         self.st.view_from_grid = None;

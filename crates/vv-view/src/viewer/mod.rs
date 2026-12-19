@@ -56,6 +56,8 @@ use crate::{
     draw::Vec2,
     grid::Grid,
     input::Input,
+    map::Map as MapSource,
+    map_view::MapView,
     push,
     push::Push,
     render::Renderer,
@@ -175,6 +177,8 @@ pub struct Launch {
     /// The label of what shows, for a status report: the path, or the memory
     /// label of a blank launch.
     label: String,
+    /// The file-backed vector map of a `.pmtiles` launch, or `None` for a picture.
+    map: Option<MapSource>,
 }
 
 impl Launch {
@@ -197,6 +201,7 @@ impl Launch {
             win0: (1024, 768),
             title: format!("{}{SEP}{APP}", crate::push::MEMORY_LABEL),
             label: crate::push::MEMORY_LABEL.to_owned(),
+            map: None,
         }
     }
 
@@ -228,6 +233,7 @@ impl Launch {
             win0: (1024, 768),
             title: open::image_title(path),
             label: path.display().to_string(),
+            map: None,
         })
     }
 
@@ -241,6 +247,34 @@ impl Launch {
     /// The listing error of a directory, the open error of a source, or an error
     /// naming a path that is neither.
     pub fn open(path: &Path, shows_grid: bool) -> Result<Self> {
+        Self::open_with_style(path, shows_grid, None)
+    }
+
+    /// Open `path`, naming the style file a `PMTiles` map should use.
+    ///
+    /// # Errors
+    ///
+    /// The same errors [`Launch::open`] answers, plus a missing or malformed
+    /// style for a `PMTiles` archive.
+    pub fn open_with_style(path: &Path, shows_grid: bool, style: Option<&Path>) -> Result<Self> {
+        if path.is_file() && crate::pmtiles::is_pmtiles(path) {
+            let map = MapSource::open(path, style)
+                .map_err(|err| anyhow::anyhow!("{}: {err}", path.display()))?;
+            return Ok(Self {
+                shows_grid,
+                grid: None,
+                decoded: None,
+                scene: None,
+                source: None,
+                open_box: None,
+                blur: None,
+                single_plane: false,
+                win0: (1024, 768),
+                title: open::image_title(path),
+                label: path.display().to_string(),
+                map: Some(map),
+            });
+        }
         // Directory launch: list the directory before opening the window, so the
         // title shows the image count. Single-file launch: open the surface now.
         // A file launch builds no grid: it would hold that one file, and a grid of
@@ -313,6 +347,7 @@ impl Launch {
             win0,
             title,
             label: path.display().to_string(),
+            map: None,
         })
     }
 
@@ -355,6 +390,10 @@ pub struct Viewer {
     // --- what the viewer shows ---
     st: ViewState,
     grid: Option<Grid>,
+    /// The vector map when this run opened a `PMTiles` archive.
+    map: Option<MapView>,
+    /// The map title on screen, so the host is renamed only when it moves.
+    map_title: Option<String>,
     /// The pane draws no grid, so `ESC` and `Enter` never leave the image view.
     shows_grid: bool,
     /// The viewer reads the keys, or the host owns them (see
@@ -518,6 +557,8 @@ impl Viewer {
             },
             scene_pass: DisplayPass::default(),
             grid: None,
+            map: None,
+            map_title: None,
             shows_grid: launch.shows_grid,
             keys: true,
             input: Input::default(),
@@ -638,6 +679,8 @@ impl Viewer {
         self.st.close_crop();
         self.grid = None;
         self.st.mode = Mode::Grid;
+        self.map = None;
+        self.map_title = None;
         self.start_launch(launch, size);
         Ok(())
     }
@@ -775,27 +818,35 @@ impl Viewer {
         let shift = self.input.is_key_down(KeyCode::ShiftLeft)
             || self.input.is_key_down(KeyCode::ShiftRight);
         let win = ctx.win();
-        let outcome = self.gesture.run(
-            &mut self.input,
-            &self.st,
-            &mut self.grid,
-            host,
-            &gesture::Context {
-                win,
-                elapsed: self.elapsed,
-                shift,
-                debug,
-                pan_drag_speed: self.pan_drag_speed,
-                shows_grid: self.shows_grid,
-            },
-        );
+        let gesture_ctx = gesture::Context {
+            win,
+            elapsed: self.elapsed,
+            shift,
+            debug,
+            pan_drag_speed: self.pan_drag_speed,
+            shows_grid: self.shows_grid,
+        };
+        let outcome = if let Some(map) = self.map.as_mut() {
+            gesture::run_map(map, &mut self.input, &mut self.gesture, host, &gesture_ctx)
+        } else {
+            self.gesture.run(
+                &mut self.input,
+                &self.st,
+                &mut self.grid,
+                host,
+                &gesture_ctx,
+            )
+        };
         if outcome.recolor_toggle {
             self.recolor = !self.recolor;
             tracing::debug!(on = self.recolor, "recolor toggled");
         }
         advance::apply_gesture(&mut self.st, &outcome, win);
         self.apply_transition(host, &outcome, (WinW::new(win_w), WinH::new(win_h)));
-        if outcome.was_image {
+        if let Some(map) = self.map.as_mut() {
+            advance::run_map(map, &self.input, ctx.size, dt);
+            self.update_map_title(host);
+        } else if outcome.was_image {
             let advance = advance::Context {
                 win,
                 dt,

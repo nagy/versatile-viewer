@@ -48,8 +48,8 @@ cargo build --release
 ```
 
 `vv --help` lists every flag, and `vv --version` prints `vv 0.1.0`. The
-[MCP](#mcp), [scene](#scene-documents), and [embedding](#embedding) sections
-show the other launch modes.
+[MCP](#mcp), [scene](#scene-documents), [map](#map), and [embedding](#embedding)
+sections show the other launch modes.
 
 ### Everyday controls
 
@@ -82,6 +82,7 @@ rule and a `.treemap` path are the two exceptions.
 |DOT (`.dot`, `.gv`)|the graph `oxidot` lays out, painted as an SVG picture|
 |a format claimed by a [converter rule](#converters)|the converter's SVG picture or PDF book|
 |any `.treemap` path|the sample treemap; the file itself carries no data|
+|PMTiles (`.pmtiles`)|a local vector map styled by its sidecar style JSON|
 
 ### JPEG XL and raster images
 
@@ -143,6 +144,24 @@ band grows with its header, so the tiles below it lay themselves out again in
 what is left, and a caption grows only where its own rectangle leaves the room.
 A wheel notch names a level and the map glides to it, so a scroll reads as the
 tiles rearranging and never as a jump of the whole map.
+
+### Map
+
+A `.pmtiles` file opens as a local vector map: one PMTiles v3 archive holds
+every tile, and no server, network worker or on-disk tile cache sits behind it.
+The archive carries no style, so the viewer reads a sidecar `style.json` next to
+it, or the file named by `--style`. The sidecar gives the opening center and
+zoom, background, and the fill and line layers. Symbol layers, glyphs, sprites
+and fill patterns are skipped; labels and icons are not drawn in this cut.
+
+Tile decoding stays off the main thread, and the display-list pass encodes and
+paints vectors off it too. The map paints through that pass, so zooming past the
+archive's deepest tile level stays sharp and no texture is kept per tile. `h j k l` or the arrows pan, a left
+drag or a held `f` pans with the captured pointer, an `f` tap toggles fill at the
+cursor, `Shift+f` and the right button free-zoom, the wheel, `+`, `-`, `Space`
+and `Shift+Space` zoom, `g` returns to the archive home, and `q` quits. The map
+pans freely past its archive bounds like a picture. The window title shows the
+zoom and the geographic center. There is no tilt, bearing or rotation.
 
 ## Directory grid and thumbnails
 

@@ -21,8 +21,9 @@ use crate::{
     grid::{Grid, GridAction},
     input::Input,
     keyrepeat::{self, RepeatState},
+    map_view::MapView,
     region_sel, rotate,
-    view::{Mode, ViewState, ZoomMode, read_nav_mouse},
+    view::{Mode, ViewState, ZOOM_DRAG_SPAN, ZOOM_DRAG_SPEED, ZoomMode, read_nav_mouse},
     zoomkeys::TypedKeys,
 };
 
@@ -151,6 +152,121 @@ impl Capture {
         self.pending_restore = Some(self.grab_pos);
         self.restore_tries = 0;
         self.pointer_captured = false;
+    }
+}
+
+/// Map one frame of map input to the map's own actions.
+///
+/// The map reads its keys and wheel in [`MapView::handle_input`]. Its pointer
+/// gestures use the same capture latches as the image view: left or `f` hold
+/// pans, `f` tap toggles fill, and `Shift+f` or the right button free-zooms.
+pub(super) fn run_map(
+    map: &mut MapView,
+    input: &mut Input,
+    gesture: &mut Gesture,
+    host: &mut dyn Host,
+    ctx: &Context,
+) -> Outcome {
+    let win = ctx.win;
+    map.set_window_size((win.x.max(0.0) as u32, win.y.max(0.0) as u32));
+    let mut f_key = false;
+    for key in input.pressed_keys() {
+        if key == KeyCode::KeyF {
+            f_key = true;
+        }
+    }
+    map.handle_input(input);
+    gesture.restore_pointer(input, host, ctx.debug);
+    let mut f_click: Option<Vec2> = None;
+
+    let grab = |input: &mut Input, gesture: &mut Gesture, host: &mut dyn Host| {
+        if gesture.capture.pointer_captured {
+            return;
+        }
+        gesture.capture.grab_pos = input.cursor_position();
+        gesture.capture.drag_virtual = gesture.capture.grab_pos;
+        grab_pointer(input, host);
+        gesture.capture.pointer_captured = true;
+    };
+
+    if f_key && !gesture.capture.pointer_captured && !gesture.capture.f_capture {
+        grab(input, gesture, host);
+        gesture.capture.f_capture = true;
+        gesture.capture.f_zoom_capture = ctx.shift;
+        gesture.capture.f_zoom_tapped = false;
+        gesture.capture.hold_anchor = ctx.shift.then_some(gesture.capture.grab_pos);
+    }
+    if gesture.capture.f_capture && ctx.shift != gesture.capture.f_zoom_capture {
+        gesture.capture.f_zoom_capture = ctx.shift;
+        gesture.capture.grab_pos = input.cursor_position();
+        gesture.capture.drag_virtual = gesture.capture.grab_pos;
+        gesture.capture.hold_anchor = ctx.shift.then_some(Vec2::new(win.x / 2.0, win.y / 2.0));
+        gesture.capture.f_zoom_tapped = true;
+    }
+
+    let zoom_pressed = input.is_button_pressed(MouseButton::Right);
+    let zoom_released = input.is_button_released(MouseButton::Right);
+    if zoom_pressed && !gesture.capture.f_capture && !gesture.capture.zoom_btn_capture {
+        grab(input, gesture, host);
+        gesture.capture.zoom_btn_capture = true;
+        gesture.capture.hold_anchor = Some(gesture.capture.drag_virtual);
+    }
+    if zoom_released && gesture.capture.zoom_btn_capture {
+        gesture.capture.zoom_btn_capture = false;
+        gesture.capture.hold_anchor = None;
+    }
+
+    let drag_pressed = input.is_button_pressed(MouseButton::Left);
+    let drag_released = input.is_button_released(MouseButton::Left);
+    if drag_pressed && !gesture.capture.f_capture {
+        grab(input, gesture, host);
+        gesture.capture.left_drag = true;
+    }
+    if drag_released {
+        gesture.capture.left_drag = false;
+    }
+
+    if gesture.capture.pointer_captured {
+        let delta = input.pointer_travel();
+        gesture.capture.drag_virtual.x += delta.x;
+        gesture.capture.drag_virtual.y += delta.y;
+        let pan_hold = gesture.capture.left_drag
+            || (gesture.capture.f_capture && !gesture.capture.f_zoom_capture);
+        if pan_hold {
+            map.pan_by_screen(delta.x * ctx.pan_drag_speed, delta.y * ctx.pan_drag_speed);
+        }
+        if gesture.capture.zoom_hold() && delta.y != 0.0 {
+            let anchor = *gesture
+                .capture
+                .hold_anchor
+                .get_or_insert(gesture.capture.grab_pos);
+            let span = win.x.max(win.y) * ZOOM_DRAG_SPAN;
+            let factor = (-delta.y * ZOOM_DRAG_SPEED / span).exp();
+            map.zoom_by(f64::from(factor.log2()), anchor);
+        }
+    }
+
+    if gesture.capture.f_capture && !input.is_key_down(KeyCode::KeyF) {
+        let dragged =
+            (gesture.capture.drag_virtual - gesture.capture.grab_pos).length() > TAP_SLACK;
+        if !dragged && !gesture.capture.f_zoom_capture && !gesture.capture.f_zoom_tapped {
+            f_click = Some(gesture.capture.grab_pos);
+        }
+        gesture.capture.f_capture = false;
+        gesture.capture.f_zoom_capture = false;
+        gesture.capture.f_zoom_tapped = false;
+        gesture.capture.hold_anchor = None;
+    }
+    if !gesture.capture.holds_capture() {
+        gesture.capture.drop_capture(input, host);
+    }
+    if let Some(point) = f_click {
+        map.toggle_fill(point, win);
+    }
+
+    Outcome {
+        quit: map.quit(),
+        ..Outcome::default()
     }
 }
 

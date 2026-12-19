@@ -34,6 +34,7 @@ pub(crate) mod fixtures;
 pub mod grid;
 pub mod input;
 pub mod loader;
+pub mod map_view;
 pub mod pane;
 pub mod push;
 pub mod screen;
@@ -54,7 +55,8 @@ pub use vv_pixels::{
     resample_rgba,
 };
 pub use vv_source::{
-    book, convert, dot, fb_to_rgba, measure_vector, pdf, scene_file, sign, surface, svg,
+    book, convert, dot, fb_to_rgba, map, measure_vector, pdf, pmtiles, scene_file, sign, surface,
+    svg,
 };
 
 /// The milliseconds between `start` and now, the value every timing event of

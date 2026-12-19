@@ -88,6 +88,12 @@ pub type SurfacePoint = euclid::Point2D<f32, SurfaceSpace>;
 /// A size in surface units.
 pub type SurfaceSize = euclid::Size2D<f32, SurfaceSpace>;
 
+/// A point of a plane, in `f64` surface units.
+pub type PlanePoint = euclid::Point2D<f64, SurfaceSpace>;
+
+/// A size in `f64` surface units.
+pub type PlaneSize = euclid::Size2D<f64, SurfaceSpace>;
+
 /// An offset in surface units.
 pub type SurfaceVector = euclid::Vector2D<f32, SurfaceSpace>;
 
