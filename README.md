@@ -649,6 +649,7 @@ container, pane).
 |`VV_BLUR_PX=<n>`|long side of the blur texture, 8..=1024 (default 128; fewer = blurrier)|
 |`VV_CACHE=0`|do not read or write the thumbnail cache under `$XDG_CACHE_HOME`|
 |`VV_MAP_ATTRIBUTION=0`|hide the map's OpenMapTiles and OpenStreetMap credit label|
+|`VV_MAP_LABEL_SCALE=`|multiplier on map label text and its pixel metrics on top of the window scale factor (default 1.0, range 0.25..=8)|
 |`VV_CONVERTERS=`|path to one rule table; when set, skip the user and system files|
 |`VV_PRESENT=`|swapchain present mode: `mailbox` (default), `fifo`, `relaxed`, `immediate`; unsupported modes fall back to `fifo`|
 |`VV_PAN_DRAG_SPEED=`|picture pixels per unit of drag travel (default 1.0, range 0.05..=16)|

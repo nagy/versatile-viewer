@@ -18,7 +18,8 @@
 //! Geometry and labels travel as two display lists, so a map turn can rotate the
 //! geometry while the label list counter-rotates its glyphs and paints after it.
 //! A fixed corner credit paints in its own screen-space pass, unless
-//! `VV_MAP_ATTRIBUTION=0` turns it off. No texture per tile exists.
+//! `VV_MAP_ATTRIBUTION=0` turns it off. `VV_MAP_LABEL_SCALE` multiplies label
+//! pixel metrics on top of the window scale factor. No texture per tile exists.
 
 use std::{
     sync::{
@@ -72,6 +73,9 @@ const ANCHOR_SLACK_PX: f64 = 0.25;
 
 /// The map credit painted in the window's lower-left corner.
 const CREDIT_ENV: &str = "VV_MAP_ATTRIBUTION";
+const LABEL_SCALE_ENV: &str = "VV_MAP_LABEL_SCALE";
+const LABEL_SCALE_DEFAULT: f64 = 1.0;
+const LABEL_SCALE_RANGE: std::ops::RangeInclusive<f64> = 0.25..=8.0;
 const CREDIT_SIZE_PX: f64 = 11.0;
 const CREDIT_HALO_PX: f64 = 1.0;
 const CREDIT_MARGIN_PX: f64 = 8.0;
@@ -82,6 +86,19 @@ const CREDIT_DARK_HALO_COLOR: Color = Color::new(0x06, 0x23, 0x29, 220);
 
 fn map_attribution(value: Option<&str>) -> bool {
     value != Some("0")
+}
+
+fn parse_label_scale(value: Option<&str>) -> f64 {
+    value
+        .and_then(|value| value.parse::<f64>().ok())
+        .filter(|value| value.is_finite())
+        .map_or(LABEL_SCALE_DEFAULT, |value| {
+            value.clamp(*LABEL_SCALE_RANGE.start(), *LABEL_SCALE_RANGE.end())
+        })
+}
+
+fn map_label_scale() -> f64 {
+    parse_label_scale(std::env::var(LABEL_SCALE_ENV).ok().as_deref())
 }
 
 fn credit_label(scale_factor: f64, dark: bool) -> Option<Arc<[Primitive]>> {
@@ -263,6 +280,7 @@ pub struct MapView {
     visible: Option<Range>,
     tiles_rev: u64,
     scale_factor: f64,
+    label_scale: f64,
     /// Whether the bundled map style is in its dark variant.
     dark: bool,
     angle: f32,
@@ -318,6 +336,7 @@ impl MapView {
             visible: None,
             tiles_rev: 0,
             scale_factor: 1.0,
+            label_scale: map_label_scale(),
             dark: false,
             angle: 0.0,
             rotation_anchor: None,
@@ -861,7 +880,7 @@ impl MapView {
         let zoom = self.target_zoom();
         let range = self.range_at(self.last_size, LIST_LEAD);
         let visible = self.active_bounds(self.last_size);
-        let pixel_ratio = self.scale_factor;
+        let pixel_ratio = self.scale_factor * self.label_scale;
         let key = SceneKey::new(
             range,
             zoom,
@@ -1204,6 +1223,16 @@ mod tests {
     }
 
     #[test]
+    fn the_map_label_scale_is_defaulted_and_clamped() {
+        assert_eq!(parse_label_scale(None), LABEL_SCALE_DEFAULT);
+        assert_eq!(parse_label_scale(Some("2")), 2.0);
+        assert_eq!(parse_label_scale(Some("0")), *LABEL_SCALE_RANGE.start());
+        assert_eq!(parse_label_scale(Some("99")), *LABEL_SCALE_RANGE.end());
+        assert_eq!(parse_label_scale(Some("nonsense")), LABEL_SCALE_DEFAULT);
+        assert_eq!(parse_label_scale(Some("NaN")), LABEL_SCALE_DEFAULT);
+    }
+
+    #[test]
     fn the_map_credit_follows_the_window_scale() {
         let Some(one) = credit_label(1.0, false) else {
             eprintln!("no font resolves, so the credit scale is skipped");
@@ -1424,6 +1453,20 @@ mod tests {
             "the label scene key carries the scale factor"
         );
         assert_eq!(rescaled.range, first.range, "the tile range stays");
+    }
+
+    #[test]
+    fn a_label_scale_multiplies_the_label_pixel_ratio() {
+        let (_dir, map) = test_map();
+        let mut view = MapView::new(map);
+        view.set_window_size((800, 600));
+        view.set_scale_factor(2.0);
+        view.label_scale = 3.0;
+        let idle = Input::default();
+        view.update(&idle, (800, 600), 0.016);
+        view.rebuild();
+        let asked = view.asked.expect("the view asks for labels");
+        assert_eq!(f64::from_bits(asked.scale), 6.0);
     }
 
     #[test]
