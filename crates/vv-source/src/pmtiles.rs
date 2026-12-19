@@ -3,9 +3,19 @@
 //! The container carries no style. A vector archive answers the raw MVT bytes of
 //! one tile; [`crate::mvt`] decodes them and [`crate::style`] styles them.
 //! No network, tile server or on-disk cache sits here: the file is mapped once
-//! and every range read comes from the map.
+//! and every range read comes from the map. Parsed leaf directories stay in a
+//! bounded in-memory cache with per-leaf single-flight parsing, so a tile lookup
+//! searches a block index over decompressed directory bytes instead of parsing
+//! it again.
 
-use std::{fmt, fs::File, io::Read as _, path::Path};
+use std::{
+    collections::HashMap,
+    fmt,
+    fs::File,
+    io::Read as _,
+    path::Path,
+    sync::{Arc, Mutex, PoisonError, Weak},
+};
 
 use derive_more::{Display, Error, From};
 use memmap2::Mmap;
@@ -21,6 +31,18 @@ const HEADER_LEN: usize = 127;
 /// A local archive is trusted data, but a compressed stream must still not
 /// allocate without a bound.
 const MAX_DECOMPRESSED: u64 = 64 << 20;
+
+/// The payload budget for parsed leaf directories, in bytes.
+///
+/// One directory larger than the budget stays resident while it is the only
+/// entry, so an oversized leaf is not parsed on every lookup.
+const LEAF_CACHE_BYTES: usize = 64 << 20;
+
+/// Estimated bookkeeping cost of one cached leaf beside its payload.
+const CACHED_LEAF_OVERHEAD: usize = 128;
+
+/// How many entries one directory lookup scans after the block search.
+const BLOCK_SIZE: usize = 64;
 
 /// Why a `PMTiles` archive could not be read.
 #[derive(Debug, Display, Error, From)]
@@ -142,11 +164,285 @@ pub struct Entry {
     pub run_length: u64,
 }
 
+/// One block start in a compact, byte-backed directory.
+#[derive(Debug, Clone, Copy)]
+struct Block {
+    first_id: u64,
+    tile_pos: u32,
+    run_pos: u32,
+    len_pos: u32,
+    off_pos: u32,
+    prev_offset: u64,
+    prev_length: u64,
+}
+
+/// A parsed directory that keeps the decompressed varints and a block index.
+///
+/// An entry costs about eight bytes of raw directory plus one block pointer per
+/// 64 entries, instead of a 32-byte `Entry` plus vector capacity, and values
+/// stay full-width `u64` as the format encodes them.
+#[derive(Debug)]
+struct Directory {
+    bytes: Vec<u8>,
+    count: usize,
+    blocks: Vec<Block>,
+}
+
+impl Directory {
+    fn parse(bytes: Vec<u8>) -> Result<Self, PmTilesError> {
+        let mut cursor = Cursor::new(&bytes);
+        let count = usize::try_from(cursor.varint()?)
+            .map_err(|_| PmTilesError::Format("directory count overflow".to_owned()))?;
+        if count > 10_000_000 {
+            return Err(PmTilesError::Format("directory is too large".to_owned()));
+        }
+        let remaining = bytes.len().saturating_sub(cursor.pos);
+        let needed = count
+            .checked_mul(4)
+            .ok_or_else(|| PmTilesError::Format("directory count overflow".to_owned()))?;
+        if needed > remaining {
+            return Err(PmTilesError::Format("truncated directory".to_owned()));
+        }
+        let mut blocks = Vec::with_capacity(count.div_ceil(BLOCK_SIZE));
+        let mut last_id = 0_u64;
+        for index in 0..count {
+            let block_start = index % BLOCK_SIZE == 0;
+            if block_start {
+                blocks.push(Block {
+                    first_id: 0,
+                    tile_pos: directory_pos(cursor.pos)?,
+                    run_pos: 0,
+                    len_pos: 0,
+                    off_pos: 0,
+                    prev_offset: 0,
+                    prev_length: 0,
+                });
+            }
+            let delta = cursor.varint()?;
+            last_id = last_id
+                .checked_add(delta)
+                .ok_or_else(|| PmTilesError::Format("tile id overflow".to_owned()))?;
+            if block_start {
+                blocks[index / BLOCK_SIZE].first_id = last_id;
+            }
+        }
+        for index in 0..count {
+            if index % BLOCK_SIZE == 0 {
+                blocks[index / BLOCK_SIZE].run_pos = directory_pos(cursor.pos)?;
+            }
+            cursor.varint()?;
+        }
+        let lengths_start = cursor.pos;
+        for index in 0..count {
+            if index % BLOCK_SIZE == 0 {
+                blocks[index / BLOCK_SIZE].len_pos = directory_pos(cursor.pos)?;
+            }
+            cursor.varint()?;
+        }
+        let mut lengths = Cursor::at(&bytes, lengths_start);
+        let mut prev_offset = 0_u64;
+        let mut prev_length = 0_u64;
+        for index in 0..count {
+            if index % BLOCK_SIZE == 0 {
+                let block = &mut blocks[index / BLOCK_SIZE];
+                block.off_pos = directory_pos(cursor.pos)?;
+                block.prev_offset = prev_offset;
+                block.prev_length = prev_length;
+            }
+            let encoded = cursor.varint()?;
+            let offset = if encoded == 0 && index > 0 {
+                prev_offset
+                    .checked_add(prev_length)
+                    .ok_or_else(|| PmTilesError::Format("offset overflow".to_owned()))?
+            } else {
+                encoded
+                    .checked_sub(1)
+                    .ok_or_else(|| PmTilesError::Format("zero offset".to_owned()))?
+            };
+            let length = lengths.varint()?;
+            prev_offset = offset;
+            prev_length = length;
+        }
+        Ok(Self {
+            bytes,
+            count,
+            blocks,
+        })
+    }
+
+    fn lookup(&self, tile_id: u64) -> Result<Option<Entry>, PmTilesError> {
+        let Some(block_index) = self
+            .blocks
+            .partition_point(|block| block.first_id <= tile_id)
+            .checked_sub(1)
+        else {
+            return Ok(None);
+        };
+        let block = self.blocks[block_index];
+        let start = block_index * BLOCK_SIZE;
+        let end = (start + BLOCK_SIZE).min(self.count);
+        let mut ids = Cursor::at(&self.bytes, block.tile_pos as usize);
+        let mut runs = Cursor::at(&self.bytes, block.run_pos as usize);
+        let mut lengths = Cursor::at(&self.bytes, block.len_pos as usize);
+        let mut offsets = Cursor::at(&self.bytes, block.off_pos as usize);
+        let mut current_id = block.first_id;
+        let mut prev_offset = block.prev_offset;
+        let mut prev_length = block.prev_length;
+        let mut candidate = None;
+        for index in start..end {
+            let delta = ids.varint()?;
+            if index > start {
+                current_id = current_id
+                    .checked_add(delta)
+                    .ok_or_else(|| PmTilesError::Format("tile id overflow".to_owned()))?;
+            }
+            let run_length = runs.varint()?;
+            let length = lengths.varint()?;
+            let encoded = offsets.varint()?;
+            let offset = if encoded == 0 && index > 0 {
+                prev_offset
+                    .checked_add(prev_length)
+                    .ok_or_else(|| PmTilesError::Format("offset overflow".to_owned()))?
+            } else {
+                encoded
+                    .checked_sub(1)
+                    .ok_or_else(|| PmTilesError::Format("zero offset".to_owned()))?
+            };
+            prev_offset = offset;
+            prev_length = length;
+            if current_id > tile_id {
+                break;
+            }
+            candidate = Some(Entry {
+                tile_id: current_id,
+                offset,
+                length,
+                run_length,
+            });
+        }
+        let Some(entry) = candidate else {
+            return Ok(None);
+        };
+        if entry.run_length == 0
+            || tile_id >= entry.tile_id && tile_id - entry.tile_id < entry.run_length
+        {
+            Ok(Some(entry))
+        } else {
+            Ok(None)
+        }
+    }
+
+    fn len(&self) -> usize {
+        self.count
+    }
+
+    fn is_empty(&self) -> bool {
+        self.count == 0
+    }
+
+    fn heap_bytes(&self) -> usize {
+        self.bytes.capacity().saturating_add(
+            self.blocks
+                .capacity()
+                .saturating_mul(std::mem::size_of::<Block>()),
+        )
+    }
+}
+
+fn directory_pos(pos: usize) -> Result<u32, PmTilesError> {
+    u32::try_from(pos).map_err(|_| PmTilesError::TooLarge)
+}
+
+struct CachedLeaf {
+    directory: Arc<Directory>,
+    used: u64,
+}
+
+struct LeafCache {
+    entries: HashMap<(u64, u64), CachedLeaf>,
+    loading: HashMap<(u64, u64), Weak<Mutex<()>>>,
+    bytes: usize,
+    clock: u64,
+    limit: usize,
+}
+
+impl LeafCache {
+    fn new(limit: usize) -> Self {
+        Self {
+            entries: HashMap::new(),
+            loading: HashMap::new(),
+            bytes: 0,
+            clock: 0,
+            limit,
+        }
+    }
+
+    fn measure(directory: &Directory) -> usize {
+        directory.heap_bytes().saturating_add(CACHED_LEAF_OVERHEAD)
+    }
+
+    fn get(&mut self, key: (u64, u64)) -> Option<Arc<Directory>> {
+        let entry = self.entries.get_mut(&key)?;
+        self.clock = self.clock.wrapping_add(1);
+        entry.used = self.clock;
+        Some(Arc::clone(&entry.directory))
+    }
+
+    fn lock_for(&mut self, key: (u64, u64)) -> Arc<Mutex<()>> {
+        if let Some(lock) = self.loading.get(&key).and_then(Weak::upgrade) {
+            return lock;
+        }
+        self.loading.retain(|_, lock| lock.strong_count() > 0);
+        let lock = Arc::new(Mutex::new(()));
+        self.loading.insert(key, Arc::downgrade(&lock));
+        lock
+    }
+
+    fn finish_load(&mut self, key: (u64, u64)) {
+        self.loading.remove(&key);
+    }
+
+    fn insert(&mut self, key: (u64, u64), directory: Arc<Directory>) {
+        if let Some(old) = self.entries.remove(&key) {
+            self.bytes = self.bytes.saturating_sub(Self::measure(&old.directory));
+        }
+        self.clock = self.clock.wrapping_add(1);
+        self.bytes = self.bytes.saturating_add(Self::measure(&directory));
+        self.entries.insert(
+            key,
+            CachedLeaf {
+                directory,
+                used: self.clock,
+            },
+        );
+        while self.bytes > self.limit && self.entries.len() > 1 {
+            let oldest = self
+                .entries
+                .iter()
+                .min_by_key(|(_, leaf)| leaf.used)
+                .map(|(key, _)| *key);
+            let Some(oldest) = oldest else {
+                break;
+            };
+            if let Some(old) = self.entries.remove(&oldest) {
+                self.bytes = self.bytes.saturating_sub(Self::measure(&old.directory));
+            }
+        }
+    }
+}
+
+impl Default for LeafCache {
+    fn default() -> Self {
+        Self::new(LEAF_CACHE_BYTES)
+    }
+}
+
 /// One local `PMTiles` v3 archive.
 pub struct Archive {
     map: Mmap,
     header: Header,
-    root: Vec<Entry>,
+    root: Directory,
+    leaves: Mutex<LeafCache>,
 }
 
 impl fmt::Debug for Archive {
@@ -195,11 +491,16 @@ impl Archive {
         }
         let offsets = header_offsets(&map);
         let root_bytes = read_range(&map, offsets.root_dir, offsets.root_dir_len)?;
-        let root = parse_directory(&decompress(root_bytes, header.internal_compression)?)?;
+        let root = Directory::parse(decompress(root_bytes, header.internal_compression)?)?;
         if root.is_empty() {
             return Err(PmTilesError::Format("empty root directory".to_owned()));
         }
-        Ok(Self { map, header, root })
+        Ok(Self {
+            map,
+            header,
+            root,
+            leaves: Mutex::new(LeafCache::default()),
+        })
     }
 
     /// The archive header.
@@ -228,11 +529,11 @@ impl Archive {
 
     fn lookup(
         &self,
-        entries: &[Entry],
+        entries: &Directory,
         tile_id: u64,
         depth: u8,
     ) -> Result<Option<Vec<u8>>, PmTilesError> {
-        let Some(entry) = find_entry(entries, tile_id) else {
+        let Some(entry) = entries.lookup(tile_id)? else {
             return Ok(None);
         };
         let offsets = header_offsets(&self.map);
@@ -253,9 +554,36 @@ impl Archive {
             .leaf_dirs
             .checked_add(entry.offset)
             .ok_or(PmTilesError::Range)?;
-        let bytes = read_range(&self.map, offset, entry.length)?;
-        let directory = parse_directory(&decompress(bytes, self.header.internal_compression)?)?;
+        let directory = self.leaf_directory(offset, entry.length)?;
         self.lookup(&directory, tile_id, depth + 1)
+    }
+
+    fn leaf_directory(&self, offset: u64, length: u64) -> Result<Arc<Directory>, PmTilesError> {
+        let key = (offset, length);
+        let parse_lock = {
+            let mut cache = self.leaves.lock().unwrap_or_else(PoisonError::into_inner);
+            if let Some(directory) = cache.get(key) {
+                return Ok(directory);
+            }
+            cache.lock_for(key)
+        };
+        let _guard = parse_lock.lock().unwrap_or_else(PoisonError::into_inner);
+        let cached = {
+            let mut cache = self.leaves.lock().unwrap_or_else(PoisonError::into_inner);
+            cache.get(key)
+        };
+        if let Some(directory) = cached {
+            return Ok(directory);
+        }
+        let bytes = read_range(&self.map, offset, length)?;
+        let parsed = Arc::new(Directory::parse(decompress(
+            bytes,
+            self.header.internal_compression,
+        )?)?);
+        let mut cache = self.leaves.lock().unwrap_or_else(PoisonError::into_inner);
+        cache.insert(key, Arc::clone(&parsed));
+        cache.finish_load(key);
+        Ok(parsed)
     }
 }
 
@@ -402,6 +730,10 @@ impl<'a> Cursor<'a> {
         Self { bytes, pos: 0 }
     }
 
+    const fn at(bytes: &'a [u8], pos: usize) -> Self {
+        Self { bytes, pos }
+    }
+
     fn varint(&mut self) -> Result<u64, PmTilesError> {
         let mut value = 0_u64;
         let mut shift = 0_u32;
@@ -420,78 +752,6 @@ impl<'a> Cursor<'a> {
             }
             shift += 7;
         }
-    }
-}
-
-fn parse_directory(bytes: &[u8]) -> Result<Vec<Entry>, PmTilesError> {
-    let mut cursor = Cursor::new(bytes);
-    let count = usize::try_from(cursor.varint()?)
-        .map_err(|_| PmTilesError::Format("directory count overflow".to_owned()))?;
-    if count > 10_000_000 {
-        return Err(PmTilesError::Format("directory is too large".to_owned()));
-    }
-    let remaining = bytes.len().saturating_sub(cursor.pos);
-    let needed = count
-        .checked_mul(4)
-        .ok_or_else(|| PmTilesError::Format("directory count overflow".to_owned()))?;
-    if needed > remaining {
-        return Err(PmTilesError::Format("truncated directory".to_owned()));
-    }
-    let mut entries = Vec::with_capacity(count);
-    let mut last_id = 0_u64;
-    for _ in 0..count {
-        let delta = cursor.varint()?;
-        last_id = last_id
-            .checked_add(delta)
-            .ok_or_else(|| PmTilesError::Format("tile id overflow".to_owned()))?;
-        entries.push(Entry {
-            tile_id: last_id,
-            offset: 0,
-            length: 0,
-            run_length: 1,
-        });
-    }
-    for entry in &mut entries {
-        entry.run_length = cursor.varint()?;
-    }
-    for entry in &mut entries {
-        entry.length = cursor.varint()?;
-    }
-    for i in 0..count {
-        let encoded = cursor.varint()?;
-        entries[i].offset = if encoded == 0 && i > 0 {
-            entries[i - 1]
-                .offset
-                .checked_add(entries[i - 1].length)
-                .ok_or_else(|| PmTilesError::Format("offset overflow".to_owned()))?
-        } else {
-            encoded
-                .checked_sub(1)
-                .ok_or_else(|| PmTilesError::Format("zero offset".to_owned()))?
-        };
-    }
-    Ok(entries)
-}
-
-fn find_entry(entries: &[Entry], tile_id: u64) -> Option<Entry> {
-    let mut lo = 0_usize;
-    let mut hi = entries.len();
-    while lo < hi {
-        let mid = lo + (hi - lo) / 2;
-        if entries[mid].tile_id <= tile_id {
-            lo = mid + 1;
-        } else {
-            hi = mid;
-        }
-    }
-    let index = lo.checked_sub(1)?;
-    let entry = entries[index];
-    if entry.run_length == 0
-        || tile_id >= entry.tile_id && tile_id - entry.tile_id < entry.run_length
-    {
-        Some(entry)
-    } else {
-        None
     }
 }
 
@@ -647,7 +907,58 @@ mod tests {
         fs::write(&path, bytes).expect("write archive");
         let archive = Archive::open(&path).expect("open archive");
         assert_eq!(archive.tile(2, 1, 2).unwrap().unwrap(), b"leaf tile");
+        let cached = archive.leaves.lock().expect("cache");
+        assert_eq!(cached.entries.len(), 1);
+        assert!(cached.bytes > 0);
+        drop(cached);
+        let before = archive.leaves.lock().expect("cache").clock;
         assert!(archive.tile(2, 0, 0).unwrap().is_none());
+        assert!(archive.leaves.lock().expect("cache").clock > before);
+    }
+
+    #[test]
+    fn concurrent_leaf_lookups_share_one_directory() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("concurrent.pmtiles");
+        let tile = gzip(b"leaf tile");
+        let leaf = directory(&[Entry {
+            tile_id: zxy_to_tile_id(2, 1, 2).unwrap(),
+            offset: 0,
+            length: tile.len() as u64,
+            run_length: 1,
+        }]);
+        let root = directory(&[Entry {
+            tile_id: 5,
+            offset: 0,
+            length: leaf.len() as u64,
+            run_length: 0,
+        }]);
+        let root_offset = HEADER_LEN as u64;
+        let leaf_offset = root_offset + root.len() as u64;
+        let data_offset = leaf_offset + leaf.len() as u64;
+        let mut bytes = header(
+            (root_offset, root.len() as u64),
+            (leaf_offset, leaf.len() as u64),
+            (data_offset, tile.len() as u64),
+        )
+        .to_vec();
+        bytes.extend_from_slice(&root);
+        bytes.extend_from_slice(&leaf);
+        bytes.extend_from_slice(&tile);
+        fs::write(&path, bytes).expect("write archive");
+        let archive = Arc::new(Archive::open(&path).expect("open archive"));
+        let threads: Vec<_> = (0..8)
+            .map(|_| {
+                let archive = Arc::clone(&archive);
+                std::thread::spawn(move || archive.tile(2, 1, 2).unwrap().unwrap())
+            })
+            .collect();
+        for thread in threads {
+            assert_eq!(thread.join().expect("lookup thread"), b"leaf tile");
+        }
+        let cache = archive.leaves.lock().expect("cache");
+        assert_eq!(cache.entries.len(), 1);
+        assert!(cache.loading.is_empty());
     }
 
     #[test]
@@ -663,8 +974,81 @@ mod tests {
 
     #[test]
     fn a_truncated_directory_is_refused_before_allocating_it() {
-        let err = parse_directory(&[0x05]).expect_err("truncated directory");
+        let err = Directory::parse(vec![0x05]).expect_err("truncated directory");
         assert!(matches!(err, PmTilesError::Format(_)), "{err}");
+    }
+
+    #[test]
+    fn a_compact_directory_finds_entries_across_blocks_and_wide_values() {
+        let mut entries = Vec::new();
+        for index in 0..(BLOCK_SIZE * 2 + 3) {
+            entries.push(Entry {
+                tile_id: (1_u64 << 40) + index as u64 * 7,
+                offset: 5_000_000_000 + index as u64 * 11,
+                length: 4_000_000_000 + index as u64,
+                run_length: 1,
+            });
+        }
+        let parsed = Directory::parse(directory(&entries)).expect("directory parses");
+        assert_eq!(parsed.len(), entries.len());
+        for entry in &entries {
+            assert_eq!(parsed.lookup(entry.tile_id).unwrap(), Some(*entry));
+            assert_eq!(parsed.lookup(entry.tile_id + 1).unwrap(), None);
+        }
+        assert_eq!(parsed.lookup(0).unwrap(), None);
+        assert_eq!(
+            parsed
+                .lookup(entries.last().expect("entries").tile_id + 7)
+                .unwrap(),
+            None
+        );
+
+        let run = Entry {
+            tile_id: 10,
+            offset: 5_000_000_000,
+            length: 4_000_000_000,
+            run_length: 5_000_000_000,
+        };
+        let parsed = Directory::parse(directory(&[run])).expect("run directory parses");
+        assert_eq!(parsed.lookup(10).unwrap(), Some(run));
+        assert_eq!(parsed.lookup(5_000_000_009).unwrap(), Some(run));
+        assert_eq!(parsed.lookup(5_000_000_010).unwrap(), None);
+    }
+
+    #[test]
+    fn a_compact_directory_continues_offsets_across_blocks() {
+        let mut entries = Vec::new();
+        let mut offset = 0_u64;
+        for index in 0..(BLOCK_SIZE * 2 + 5) {
+            let length = 3 + index as u64 % 7;
+            entries.push(Entry {
+                tile_id: 100 + index as u64 * 3,
+                offset,
+                length,
+                run_length: 1,
+            });
+            offset += length;
+        }
+        let parsed = Directory::parse(directory(&entries)).expect("directory parses");
+        for entry in &entries {
+            assert_eq!(parsed.lookup(entry.tile_id).unwrap(), Some(*entry));
+        }
+    }
+
+    #[test]
+    fn the_leaf_cache_is_bounded_and_keeps_recent_entries() {
+        let empty = || Arc::new(Directory::parse(directory(&[])).expect("empty directory parses"));
+        let limit = (empty().heap_bytes() + CACHED_LEAF_OVERHEAD) * 2;
+        let mut cache = LeafCache::new(limit);
+        cache.insert((0, 1), empty());
+        cache.insert((0, 2), empty());
+        assert!(cache.get((0, 1)).is_some());
+        cache.insert((0, 3), empty());
+        assert_eq!(cache.entries.len(), 2);
+        assert!(cache.entries.contains_key(&(0, 1)));
+        assert!(!cache.entries.contains_key(&(0, 2)));
+        assert!(cache.entries.contains_key(&(0, 3)));
+        assert!(cache.bytes <= cache.limit);
     }
 
     #[test]
