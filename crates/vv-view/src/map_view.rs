@@ -143,10 +143,18 @@ struct SceneKey {
     origin: (u64, u64),
     angle: u32,
     visible: (u64, u64, u64, u64),
+    scale: u64,
 }
 
 impl SceneKey {
-    fn new(range: Range, zoom: f64, origin: (f64, f64), angle: f32, visible: Bounds) -> Self {
+    fn new(
+        range: Range,
+        zoom: f64,
+        origin: (f64, f64),
+        angle: f32,
+        visible: Bounds,
+        scale: f64,
+    ) -> Self {
         Self {
             range,
             zoom: zoom.to_bits(),
@@ -158,6 +166,7 @@ impl SceneKey {
                 visible.2.to_bits(),
                 visible.3.to_bits(),
             ),
+            scale: scale.to_bits(),
         }
     }
 }
@@ -190,6 +199,7 @@ struct SceneAsk {
     tiles: u64,
     angle: f32,
     visible: Bounds,
+    pixel_ratio: f64,
 }
 
 struct SceneAnswer {
@@ -221,6 +231,7 @@ pub struct MapView {
     loaded: Option<Range>,
     visible: Option<Range>,
     tiles_rev: u64,
+    scale_factor: f64,
     angle: f32,
     rotation_anchor: Option<RotationAnchor>,
     list: Option<Displayed>,
@@ -259,6 +270,7 @@ impl MapView {
             loaded: None,
             visible: None,
             tiles_rev: 0,
+            scale_factor: 1.0,
             angle: 0.0,
             rotation_anchor: None,
             list: None,
@@ -282,6 +294,25 @@ impl MapView {
     /// Record the current window size for input anchors.
     pub(super) const fn set_window_size(&mut self, size: (u32, u32)) {
         self.last_size = size;
+    }
+
+    /// Set the host window scale factor, in physical pixels per logical pixel.
+    ///
+    /// Label pixel metrics scale by it; values below 1.0 stay at the style's
+    /// logical size. A change asks for a new label list, while the geometry
+    /// list stays cached because it has no pixel-size choices.
+    pub fn set_scale_factor(&mut self, factor: f64) {
+        let factor = if factor.is_finite() {
+            factor.max(1.0)
+        } else {
+            1.0
+        };
+        if factor.to_bits() == self.scale_factor.to_bits() {
+            return;
+        }
+        self.scale_factor = factor;
+        self.invalidate_scene();
+        self.dirty = true;
     }
 
     /// The camera zoom in style levels, where a tile spans 512 screen pixels at
@@ -733,7 +764,15 @@ impl MapView {
         let zoom = self.target_zoom();
         let range = self.range_at(self.last_size, LIST_LEAD);
         let visible = self.active_bounds(self.last_size);
-        let key = SceneKey::new(range, zoom, self.anchor.origin, self.angle, visible);
+        let pixel_ratio = self.scale_factor;
+        let key = SceneKey::new(
+            range,
+            zoom,
+            self.anchor.origin,
+            self.angle,
+            visible,
+            pixel_ratio,
+        );
         if !self.dirty && self.asked == Some(key) {
             return;
         }
@@ -747,6 +786,7 @@ impl MapView {
                 tiles: self.tiles_rev,
                 angle: self.angle,
                 visible,
+                pixel_ratio,
             };
             if worker.asks.send(ask).is_ok() {
                 self.asked = Some(key);
@@ -757,10 +797,15 @@ impl MapView {
             self.scene_worker = None;
         }
         let keys = range.keys();
-        let list = self.map.scene(&keys, zoom, self.anchor.origin);
-        let labels = self
-            .map
-            .labels(&keys, zoom, self.anchor.origin, self.angle, visible);
+        let list = self.map.scene(&keys, zoom, self.anchor.origin, pixel_ratio);
+        let labels = self.map.labels(
+            &keys,
+            zoom,
+            self.anchor.origin,
+            self.angle,
+            visible,
+            pixel_ratio,
+        );
         self.install_scene(list, labels, self.anchor.origin);
         self.asked = Some(key);
         self.dirty = false;
@@ -901,13 +946,21 @@ fn spawn_scene_worker(map: Map) -> Option<SceneWorker> {
                 }
                 let key = GeometryKey::new(&ask);
                 let list = if held_key.as_ref() == Some(&key) {
-                    held_list
-                        .as_ref()
-                        .map_or_else(|| map.scene(&ask.keys, ask.zoom, ask.origin), Arc::clone)
+                    held_list.as_ref().map_or_else(
+                        || map.scene(&ask.keys, ask.zoom, ask.origin, ask.pixel_ratio),
+                        Arc::clone,
+                    )
                 } else {
-                    map.scene(&ask.keys, ask.zoom, ask.origin)
+                    map.scene(&ask.keys, ask.zoom, ask.origin, ask.pixel_ratio)
                 };
-                let labels = map.labels(&ask.keys, ask.zoom, ask.origin, ask.angle, ask.visible);
+                let labels = map.labels(
+                    &ask.keys,
+                    ask.zoom,
+                    ask.origin,
+                    ask.angle,
+                    ask.visible,
+                    ask.pixel_ratio,
+                );
                 held_key = Some(key);
                 held_list = Some(Arc::clone(&list));
                 let answer = SceneAnswer {
@@ -1163,6 +1216,26 @@ mod tests {
             .expect("send fresh answer");
         view.poll_scene();
         assert_eq!(view.list.as_ref().expect("installed").list.len(), 2);
+    }
+
+    #[test]
+    fn a_scale_factor_change_reasks_the_label_list() {
+        let (_dir, map) = test_map();
+        let mut view = MapView::new(map);
+        view.set_window_size((800, 600));
+        let idle = Input::default();
+        view.update(&idle, (800, 600), 0.016);
+        view.rebuild();
+        let first = view.asked.expect("the opening view asks for labels");
+        view.set_scale_factor(5.0 / 3.0);
+        view.update(&idle, (800, 600), 0.016);
+        view.rebuild();
+        let rescaled = view.asked.expect("a HiDPI factor re-asks the label list");
+        assert_ne!(
+            rescaled, first,
+            "the label scene key carries the scale factor"
+        );
+        assert_eq!(rescaled.range, first.range, "the tile range stays");
     }
 
     #[test]

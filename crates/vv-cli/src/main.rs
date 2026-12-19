@@ -511,7 +511,7 @@ impl ApplicationHandler for App {
             }
         };
         self.size = window.inner_size().into();
-        let viewer = Viewer::new(
+        let mut viewer = Viewer::new(
             gpu.device().clone(),
             gpu.queue().clone(),
             gpu.format(),
@@ -519,6 +519,7 @@ impl ApplicationHandler for App {
             launch,
             self.size,
         );
+        viewer.set_scale_factor(window.scale_factor());
         self.window = Some(Arc::clone(&window));
         self.gpu = Some(gpu);
         self.viewer = Some(viewer);
@@ -587,7 +588,10 @@ impl ApplicationHandler for App {
                     self.size = window.inner_size().into();
                 }
             }
-            WindowEvent::ScaleFactorChanged { .. } => {
+            WindowEvent::ScaleFactorChanged { scale_factor, .. } => {
+                if let Some(viewer) = self.viewer.as_mut() {
+                    viewer.set_scale_factor(scale_factor);
+                }
                 if let Some(window) = &self.window {
                     self.size = window.inner_size().into();
                     if let Some(gpu) = self.gpu.as_mut() {

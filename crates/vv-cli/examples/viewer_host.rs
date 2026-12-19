@@ -229,7 +229,7 @@ impl ApplicationHandler for HostApp {
         // The target takes the swapchain format, so the host copies it rather
         // than converting it.
         self.target = Some(target_texture(gpu.device(), gpu.format(), self.size));
-        let viewer = Viewer::new(
+        let mut viewer = Viewer::new(
             gpu.device().clone(),
             gpu.queue().clone(),
             gpu.format(),
@@ -237,6 +237,7 @@ impl ApplicationHandler for HostApp {
             launch,
             self.size,
         );
+        viewer.set_scale_factor(window.scale_factor());
         self.window = Some(Arc::clone(&window));
         self.gpu = Some(gpu);
         self.viewer = Some(viewer);
@@ -275,6 +276,11 @@ impl ApplicationHandler for HostApp {
                         // the copy stays one to one.
                         self.target = Some(target_texture(gpu.device(), gpu.format(), self.size));
                     }
+                }
+            }
+            WindowEvent::ScaleFactorChanged { scale_factor, .. } => {
+                if let Some(viewer) = self.viewer.as_mut() {
+                    viewer.set_scale_factor(scale_factor);
                 }
             }
             WindowEvent::KeyboardInput {

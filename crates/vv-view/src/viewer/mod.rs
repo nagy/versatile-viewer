@@ -394,6 +394,8 @@ pub struct Viewer {
     map: Option<MapView>,
     /// The map title on screen, so the host is renamed only when it moves.
     map_title: Option<String>,
+    /// The host window's scale factor, in physical pixels per logical pixel.
+    scale_factor: f64,
     /// The pane draws no grid, so `ESC` and `Enter` never leave the image view.
     shows_grid: bool,
     /// The viewer reads the keys, or the host owns them (see
@@ -559,6 +561,7 @@ impl Viewer {
             grid: None,
             map: None,
             map_title: None,
+            scale_factor: 1.0,
             shows_grid: launch.shows_grid,
             keys: true,
             input: Input::default(),
@@ -580,6 +583,26 @@ impl Viewer {
         };
         viewer.start_launch(launch, size);
         viewer
+    }
+
+    /// Tell the viewer the host window's scale factor, in physical pixels per
+    /// logical pixel.
+    ///
+    /// Map label sizes and their pixel metrics scale by it, so a `HiDPI` display
+    /// keeps the style's logical text size. A value below 1.0 stays at the
+    /// style's logical size. A host calls this with its window's factor after
+    /// construction and again when the window moves to a display of another
+    /// factor.
+    pub fn set_scale_factor(&mut self, factor: f64) {
+        let factor = if factor.is_finite() {
+            factor.max(1.0)
+        } else {
+            1.0
+        };
+        self.scale_factor = factor;
+        if let Some(map) = self.map.as_mut() {
+            map.set_scale_factor(factor);
+        }
     }
 
     /// Hand the viewer's own keys to the host, or take them back.

@@ -561,7 +561,8 @@ impl Style {
     ///
     /// Coordinates land in world-zero units and sizes in surface units at the
     /// frame's `scale`, so the map can place the candidates upright and reject
-    /// overlaps across the tile boundaries.
+    /// overlaps across the tile boundaries. `pixel_ratio` is the host window's
+    /// scale factor: logical style pixels multiply by it while em measures stay.
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn paint_symbols(
         &self,
@@ -571,10 +572,16 @@ impl Style {
         y: u32,
         zoom: f64,
         scale: f64,
+        pixel_ratio: f64,
         out: &mut Vec<MapLabel>,
     ) {
+        let pixel_ratio = if pixel_ratio.is_finite() && pixel_ratio > 0.0 {
+            pixel_ratio
+        } else {
+            1.0
+        };
         for layer in &self.symbols {
-            paint_symbol_layer(layer, tile, tile_zoom, x, y, zoom, scale, out);
+            paint_symbol_layer(layer, tile, tile_zoom, x, y, zoom, scale, pixel_ratio, out);
         }
     }
 }
@@ -629,6 +636,7 @@ fn paint_symbol_layer(
     y: u32,
     zoom: f64,
     scale: f64,
+    pixel_ratio: f64,
     out: &mut Vec<MapLabel>,
 ) {
     if scale <= 0.0 || zoom < layer.min_zoom || zoom >= layer.max_zoom {
@@ -676,7 +684,7 @@ fn paint_symbol_layer(
         }
         let halo_width = layer.halo_width.eval(&ctx).as_f64().unwrap_or(0.0);
         let halo_width_px = if halo_width.is_finite() && halo_width > 0.0 {
-            halo_width.min(32.0) as f32
+            (halo_width.min(32.0) * pixel_ratio) as f32
         } else {
             0.0
         };
@@ -691,7 +699,7 @@ fn paint_symbol_layer(
             .map(|color| apply_opacity(color, opacity))
             .filter(|color| color.a != 0);
         let halo = if halo_width_px > 0.0 { halo } else { None };
-        let size_px = layer.size.eval(&ctx).as_f64().unwrap_or(16.0);
+        let size_px = layer.size.eval(&ctx).as_f64().unwrap_or(16.0) * pixel_ratio;
         let max_width = layer.max_width.eval(&ctx).as_f64().unwrap_or(10.0);
         let line_height = layer.line_height.eval(&ctx).as_f64().unwrap_or(1.2);
         let letter_spacing = layer.letter_spacing.eval(&ctx).as_f64().unwrap_or(0.0);
@@ -718,7 +726,7 @@ fn paint_symbol_layer(
                     [0.0, 0.0]
                 }
             });
-        let padding_px = layer.padding.eval(&ctx).as_f64().unwrap_or(2.0).max(0.0);
+        let padding_px = layer.padding.eval(&ctx).as_f64().unwrap_or(2.0).max(0.0) * pixel_ratio;
         let sort_key = layer
             .sort_key
             .as_ref()
@@ -766,7 +774,8 @@ fn paint_symbol_layer(
                 .eval(&ctx)
                 .as_f64()
                 .filter(|value| value.is_finite() && *value > 0.0)
-                .unwrap_or(250.0);
+                .unwrap_or(250.0)
+                * pixel_ratio;
             let spacing_surface = spacing_px / scale;
             let width = (layout.bounds.2 - layout.bounds.0).max(0.0) / scale;
             for line in lines {
@@ -1954,7 +1963,7 @@ mod tests {
             }],
         };
         let mut labels = Vec::new();
-        style.paint_symbols(&tile, 19, 0, 0, 18.0, 2_f64.powf(19.0), &mut labels);
+        style.paint_symbols(&tile, 19, 0, 0, 18.0, 2_f64.powf(19.0), 1.0, &mut labels);
         assert_eq!(labels.len(), 1, "a house number label lands");
         assert_eq!(labels[0].text, "12");
     }
@@ -2162,7 +2171,7 @@ mod tests {
             }],
         };
         let mut out = Vec::new();
-        style.paint_symbols(&tile, 0, 0, 0, 4.0, 32.0, &mut out);
+        style.paint_symbols(&tile, 0, 0, 0, 4.0, 32.0, 1.0, &mut out);
         assert_eq!(out.len(), 1, "one point label lands");
         let label = &out[0];
         assert_eq!(label.text, "Paris");
@@ -2174,6 +2183,64 @@ mod tests {
         assert!(label.halo_width_px > 0.0);
         assert!(label.size > 0.0);
         assert!(label.offset.0 > 0.0 && label.offset.1 < 0.0);
+    }
+
+    #[test]
+    fn a_pixel_ratio_scales_label_pixel_metrics() {
+        if crate::svg::sans_serif_face().is_none() {
+            eprintln!("no font resolves, so the label scale test is skipped");
+            return;
+        }
+        let style = Style::parse(
+            r##"{"layers":[
+                {"id":"place","type":"symbol","source-layer":"place",
+                 "layout":{"text-field":"{name}","text-size":10,
+                   "text-offset":[1,-1],"text-max-width":10,"text-padding":3},
+                 "paint":{"text-color":"#000000","text-halo-color":"#ffffff",
+                   "text-halo-width":1.5}}
+            ]}"##,
+        )
+        .expect("style parses");
+        let tile = Tile {
+            layers: vec![SourceLayer {
+                name: "place".into(),
+                extent: 4096,
+                keys: vec!["name".into()],
+                values: vec![SourceValue::String("Paris".into())],
+                features: vec![Feature {
+                    tags: vec![0, 0],
+                    geometry: Geometry::Points(vec![[2048.0, 2048.0]]),
+                }],
+            }],
+        };
+        let mut base = Vec::new();
+        style.paint_symbols(&tile, 0, 0, 0, 4.0, 32.0, 1.0, &mut base);
+        let mut hidpi = Vec::new();
+        style.paint_symbols(&tile, 0, 0, 0, 4.0, 32.0, 5.0 / 3.0, &mut hidpi);
+        let (base, hidpi) = (&base[0], &hidpi[0]);
+        let ratio = 5.0 / 3.0;
+        let close = |actual: f64, expected: f64| {
+            assert!(
+                (actual - expected).abs() < 1e-4,
+                "{actual} against {expected}"
+            );
+        };
+        close(f64::from(hidpi.size), f64::from(base.size) * ratio);
+        close(
+            f64::from(hidpi.halo_width_px),
+            f64::from(base.halo_width_px) * ratio,
+        );
+        close(hidpi.padding_px, base.padding_px * ratio);
+        close(hidpi.offset.0, base.offset.0 * ratio);
+        close(hidpi.offset.1, base.offset.1 * ratio);
+        close(
+            hidpi.bounds.2 - hidpi.bounds.0,
+            (base.bounds.2 - base.bounds.0) * ratio,
+        );
+        close(
+            f64::from(hidpi.glyphs[0].x),
+            f64::from(base.glyphs[0].x) * ratio,
+        );
     }
 
     #[test]
@@ -2204,7 +2271,7 @@ mod tests {
             }],
         };
         let mut out = Vec::new();
-        style.paint_symbols(&tile, 12, 0, 0, 12.0, 8192.0, &mut out);
+        style.paint_symbols(&tile, 12, 0, 0, 12.0, 8192.0, 1.0, &mut out);
         assert!(
             out.len() >= 2,
             "a 512 px road repeats labels every 80 px, got {}",

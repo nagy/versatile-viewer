@@ -686,7 +686,9 @@ impl Viewer {
             ..
         } = launch;
         if let Some(map) = map {
-            self.map = Some(MapView::new(map));
+            let mut view = MapView::new(map);
+            view.set_scale_factor(self.scale_factor);
+            self.map = Some(view);
             self.map_title = None;
             self.st.mode = Mode::Map;
             self.st.open_id = None;

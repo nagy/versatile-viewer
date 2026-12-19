@@ -11,7 +11,9 @@
 //! are chosen from that zoom, clamped to the archive range, and vectors overzoom
 //! cleanly past the archive's deepest level. Geometry and text labels answer
 //! separate display lists: [`Map::scene`] draws the styled vectors and
-//! [`Map::labels`] places the symbol text across the requested tiles.
+//! [`Map::labels`] places the symbol text across the requested tiles. Label
+//! sizes and their pixel metrics multiply by the host window's scale factor, so
+//! a `HiDPI` display keeps the style's logical text size.
 
 use std::{
     collections::{HashMap, HashSet, VecDeque},
@@ -92,7 +94,7 @@ struct Cache {
     pending: HashSet<TileKey>,
     failed: HashSet<TileKey>,
     missing: HashSet<TileKey>,
-    styled_zoom: Option<u64>,
+    styled_key: Option<(u64, u64)>,
     styled: HashMap<TileKey, Arc<Styled>>,
 }
 
@@ -354,7 +356,13 @@ impl Map {
     /// `f32` before applying a transform, and world coordinates near 133 snap to
     /// several screen pixels at a deep zoom.
     #[must_use]
-    pub fn scene(&self, keys: &[TileKey], zoom: f64, origin: (f64, f64)) -> Arc<[Primitive]> {
+    pub fn scene(
+        &self,
+        keys: &[TileKey],
+        zoom: f64,
+        origin: (f64, f64),
+        pixel_ratio: f64,
+    ) -> Arc<[Primitive]> {
         let mut groups: Vec<(TileKey, BezPath)> = Vec::new();
         let mut by_source: HashMap<TileKey, usize> = HashMap::new();
         for key in keys {
@@ -381,7 +389,7 @@ impl Map {
         }
         let mut tiles = Vec::new();
         for (source, clip) in groups {
-            if let Some(styled) = self.styled_layers(source, zoom) {
+            if let Some(styled) = self.styled_layers(source, zoom, pixel_ratio) {
                 tiles.push((clip, styled));
             }
         }
@@ -428,6 +436,7 @@ impl Map {
         origin: (f64, f64),
         angle_deg: f32,
         visible: (f64, f64, f64, f64),
+        pixel_ratio: f64,
     ) -> Arc<[Primitive]> {
         let mut groups: Vec<SourceLabels> = Vec::new();
         let mut by_source: HashMap<TileKey, usize> = HashMap::new();
@@ -450,7 +459,7 @@ impl Map {
         }
         let mut sources = Vec::new();
         for (source, extents) in groups {
-            if let Some(styled) = self.styled_layers(source, zoom) {
+            if let Some(styled) = self.styled_layers(source, zoom, pixel_ratio) {
                 sources.push((styled, extents));
             }
         }
@@ -546,11 +555,11 @@ impl Map {
         None
     }
 
-    fn styled_layers(&self, key: TileKey, zoom: f64) -> Option<Arc<Styled>> {
-        let zoom_bits = zoom.to_bits();
+    fn styled_layers(&self, key: TileKey, zoom: f64, pixel_ratio: f64) -> Option<Arc<Styled>> {
+        let styled_key = (zoom.to_bits(), pixel_ratio.to_bits());
         {
             let cache = self.inner.cache.lock().ok()?;
-            if cache.styled_zoom == Some(zoom_bits)
+            if cache.styled_key == Some(styled_key)
                 && let Some(styled) = cache.styled.get(&key)
             {
                 return Some(Arc::clone(styled));
@@ -579,16 +588,23 @@ impl Map {
             }
         }
         let mut labels = Vec::new();
-        self.inner
-            .style
-            .paint_symbols(&tile, key.z, key.x, key.y, zoom, scale, &mut labels);
+        self.inner.style.paint_symbols(
+            &tile,
+            key.z,
+            key.x,
+            key.y,
+            zoom,
+            scale,
+            pixel_ratio,
+            &mut labels,
+        );
         let styled = Arc::new(Styled {
             layers,
             labels: Arc::from(labels),
         });
         let mut cache = self.inner.cache.lock().ok()?;
-        if cache.styled_zoom != Some(zoom_bits) {
-            cache.styled_zoom = Some(zoom_bits);
+        if cache.styled_key != Some(styled_key) {
+            cache.styled_key = Some(styled_key);
             cache.styled.clear();
         }
         cache.styled.insert(key, Arc::clone(&styled));
@@ -1020,7 +1036,7 @@ mod tests {
             .insert(ancestor, Arc::new(tile));
         let children = [TileKey { z: 2, x: 0, y: 0 }, TileKey { z: 2, x: 1, y: 0 }];
         assert_eq!(map.resolve(children[0]), Some(ancestor));
-        let list = map.scene(&children, 2.0, (0.0, 0.0));
+        let list = map.scene(&children, 2.0, (0.0, 0.0), 1.0);
         assert!(!list.is_empty(), "the ancestor paints the child's hole");
         let clips = list
             .iter()
@@ -1196,9 +1212,9 @@ mod tests {
             .tiles
             .insert(key, Arc::new(tile));
         let visible = (0.0, 0.0, 256.0, 256.0);
-        let flat = map.labels(&[key], 4.0, (0.0, 0.0), 0.0, visible);
+        let flat = map.labels(&[key], 4.0, (0.0, 0.0), 0.0, visible, 1.0);
         assert_eq!(flat.len(), 1, "one label run lands");
-        let turned = map.labels(&[key], 4.0, (0.0, 0.0), 90.0, visible);
+        let turned = map.labels(&[key], 4.0, (0.0, 0.0), 90.0, visible, 1.0);
         assert_eq!(turned.len(), flat.len());
         let transform = |list: &Arc<[Primitive]>| {
             let Primitive::Glyphs { transform, .. } = &list[0] else {
@@ -1252,7 +1268,14 @@ mod tests {
             .tiles
             .insert(ancestor, Arc::new(tile));
         let child = TileKey { z: 1, x: 0, y: 0 };
-        let list = map.labels(&[child], 4.0, (0.0, 0.0), 0.0, (0.0, 0.0, 128.0, 128.0));
+        let list = map.labels(
+            &[child],
+            4.0,
+            (0.0, 0.0),
+            0.0,
+            (0.0, 0.0, 128.0, 128.0),
+            1.0,
+        );
         assert_eq!(
             list.len(),
             1,
@@ -1292,7 +1315,7 @@ mod tests {
             .expect("cache")
             .tiles
             .insert(key, Arc::new(tile));
-        let turned = map.labels(&[key], 4.0, (0.0, 0.0), 90.0, (0.0, 0.0, 256.0, 256.0));
+        let turned = map.labels(&[key], 4.0, (0.0, 0.0), 90.0, (0.0, 0.0, 256.0, 256.0), 1.0);
         assert!(!turned.is_empty(), "the road carries labels");
         let Primitive::Glyphs { transform, .. } = &turned[0] else {
             panic!("a line label stays a glyph run");
@@ -1341,7 +1364,7 @@ mod tests {
             .expect("cache")
             .tiles
             .insert(key, Arc::new(tile));
-        let list = map.labels(&[key], 4.0, (0.0, 0.0), 0.0, (0.0, 0.0, 256.0, 256.0));
+        let list = map.labels(&[key], 4.0, (0.0, 0.0), 0.0, (0.0, 0.0, 256.0, 256.0), 1.0);
         assert_eq!(
             list.len(),
             9,
@@ -1383,7 +1406,50 @@ mod tests {
             .expect("cache")
             .tiles
             .insert(key, Arc::new(tile));
-        let visible = map.labels(&[key], 4.0, (0.0, 0.0), 0.0, (0.0, 0.0, 128.0, 128.0));
+        let visible = map.labels(&[key], 4.0, (0.0, 0.0), 0.0, (0.0, 0.0, 128.0, 128.0), 1.0);
         assert_eq!(visible.len(), 1, "only the label in the visible box lands");
+    }
+
+    #[test]
+    fn map_labels_scale_with_the_pixel_ratio() {
+        if crate::svg::sans_serif_face().is_none() {
+            eprintln!("no font resolves, so map label scaling is skipped");
+            return;
+        }
+        let style = r##"{"layers":[{"id":"place","type":"symbol","source-layer":"place","layout":{"text-field":"{name}","text-size":16},"paint":{"text-color":"#000000","text-halo-color":"#ffffff","text-halo-width":1}}]}"##;
+        let (_dir, map) = test_map_with_style(style);
+        let key = TileKey { z: 0, x: 0, y: 0 };
+        let tile = Tile {
+            layers: vec![MvtLayer {
+                name: "place".into(),
+                extent: 4096,
+                keys: vec!["name".into()],
+                values: vec![MvtValue::String("Paris".into())],
+                features: vec![Feature {
+                    tags: vec![0, 0],
+                    geometry: Geometry::Points(vec![[2048.0, 2048.0]]),
+                }],
+            }],
+        };
+        map.inner
+            .cache
+            .lock()
+            .expect("cache")
+            .tiles
+            .insert(key, Arc::new(tile));
+        let visible = (0.0, 0.0, 256.0, 256.0);
+        let small = map.labels(&[key], 4.0, (0.0, 0.0), 0.0, visible, 1.0);
+        let large = map.labels(&[key], 4.0, (0.0, 0.0), 0.0, visible, 5.0 / 3.0);
+        let size = |list: &Arc<[Primitive]>| {
+            let Primitive::Glyphs { run, .. } = &list[8] else {
+                panic!("the fill label lands after the halo copies");
+            };
+            run.size
+        };
+        let ratio = size(&large) / size(&small);
+        assert!(
+            (ratio - 5.0 / 3.0).abs() < 1e-4,
+            "the label size follows the pixel ratio, got {ratio}"
+        );
     }
 }

@@ -159,8 +159,9 @@ labels take the host font stack through the system font database, fall back to
 the host sans-serif, and warn once on stderr when Noto Sans is missing. Point and
 line labels get halo and collision placement. Point labels stay screen-upright
 while the map rotates; line labels follow their line and flip upright to stay
-readable. Label text has the style's pixel size at rest and scales with the map
-during a zoom glide.
+readable. Label text has the style's logical pixel size multiplied by the host
+window's scale factor, so a HiDPI display keeps that logical size, and scales
+with the map during a zoom glide.
 
 Tile decoding, scene-list styling and assembly, and the display-list encode all
 stay off the main thread, so the frame keeps moving the old list while newer
@@ -594,13 +595,15 @@ instead of a process, which is also the Wayland-shaped path:
 let launch = viewer::Launch::open(path, false)?;         // lists, decodes, sizes
 let window = host.create_window(launch.window_size());   // the host's own window
 let mut viewer = Viewer::new(device, queue, format, max_texture_side, launch, size);
+viewer.set_scale_factor(window.scale_factor());             // map labels follow HiDPI
 viewer.handle_event(viewer::Event::Key { .. }, &mut host);
 viewer.render(&mut host, &target_view, size, dt)?;       // paints the host's texture
 ```
 
 The viewer owns the pipeline, the textures, the view state, the grid and the
 loaders. The host owns the window, the surface, the event loop, the clock and
-the present. Four window actions travel back through `viewer::Host`
+the present, and tells the viewer the window's scale factor so map labels keep
+their logical size on a HiDPI display. Four window actions travel back through `viewer::Host`
 (`set_title`, `grab_pointer`, `release_pointer`, `place_pointer`), so the viewer
 never holds a window. `viewer::Event` is the input vocabulary. A host maps its
 own toolkit into it, and the held keys, the capture rule and the focus drop stay
