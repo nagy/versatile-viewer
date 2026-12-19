@@ -1926,6 +1926,37 @@ mod tests {
         let style = Style::open(&path).expect("the default style parses");
         assert!(style.layer_count() >= 8, "geometry layers land");
         assert!(!style.symbols.is_empty(), "symbol labels land");
+        assert!(
+            style
+                .symbols
+                .iter()
+                .any(|layer| layer.source == "housenumber"),
+            "house number labels land"
+        );
+        if !style
+            .symbols
+            .iter()
+            .any(|layer| layer.source == "housenumber" && layer.font.is_some())
+        {
+            eprintln!("no font resolves, so the house number label is skipped");
+            return;
+        }
+        let tile = Tile {
+            layers: vec![SourceLayer {
+                name: "housenumber".into(),
+                extent: 4096,
+                keys: vec!["housenumber".into()],
+                values: vec![SourceValue::String("12".into())],
+                features: vec![Feature {
+                    tags: vec![0, 0],
+                    geometry: Geometry::Points(vec![[1024.0, 1024.0]]),
+                }],
+            }],
+        };
+        let mut labels = Vec::new();
+        style.paint_symbols(&tile, 19, 0, 0, 18.0, 2_f64.powf(19.0), &mut labels);
+        assert_eq!(labels.len(), 1, "a house number label lands");
+        assert_eq!(labels[0].text, "12");
     }
 
     #[test]
