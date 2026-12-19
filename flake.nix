@@ -58,12 +58,36 @@
             pkgs.stdenv.cc.cc.lib
           ];
 
-          # The fallback style is its own store file; the build bakes its path in
-          # through `option_env!`, so an explicit `--style` or archive sidecar still
-          # wins and the binary reads the style without embedding its bytes.
-          defaultStyle = pkgs.writeText "vv-default-style.json" (
-            builtins.readFile ./nix/vv-default-style.json
-          );
+          # The fallback style is the upstream OSM OpenMapTiles style, built
+          # from the pinned source tree: the header and every layer snippet are
+          # merged by `order`, with the upstream center/zoom stripped so the
+          # PMTiles archive keeps its own opening view. The fetched tree is
+          # replaced by that style and its upstream license; the build bakes the
+          # path in through `option_env!`, so an explicit `--style` or archive
+          # sidecar still wins and the binary reads the style without embedding
+          # its bytes.
+          openmaptilesStyle = pkgs.fetchFromGitHub {
+            owner = "openmaptiles";
+            repo = "openmaptiles";
+            rev = "2926ede4962a867088218c10f7c00ad1537b259b";
+            name = "vv-default-style";
+            hash = "sha256-Hx1Ie7/Jb/pCMNRkLYr6oJrOMat3I8TZk3TJbCQWWXI=";
+            postFetch = ''
+              ${pkgs.jq}/bin/jq -s '
+                .[0] as $header
+                | ([.[1:][] | .layers[]] | sort_by(.order // 0) | map(del(.order))) as $layers
+                | $header
+                | del(.center, .zoom)
+                | .layers = ((.layers // []) + $layers)
+              ' "$out/style/style-header.json" "$out"/layers/*/style.json > "$TMPDIR/vv-default-style.json"
+              cp "$out/LICENSE.md" "$TMPDIR/OPENMAPTILES-LICENSE.md"
+              rm -rf "$out"
+              mkdir -p "$out"
+              mv "$TMPDIR/vv-default-style.json" "$out/style.json"
+              mv "$TMPDIR/OPENMAPTILES-LICENSE.md" "$out/OPENMAPTILES-LICENSE.md"
+            '';
+          };
+          defaultStyle = "${openmaptilesStyle}/style.json";
 
           # The environment every derivation and the devshell reads.
           #

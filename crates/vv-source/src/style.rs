@@ -1920,20 +1920,17 @@ mod tests {
 
     #[test]
     fn the_default_style_parses_with_labels() {
-        let path = std::env::var_os("VV_DEFAULT_STYLE")
-            .map(std::path::PathBuf::from)
-            .filter(|path| path.is_file())
-            .or_else(|| {
-                let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-                    .join("../../nix/vv-default-style.json");
-                path.is_file().then_some(path)
-            });
-        let Some(path) = path else {
-            eprintln!("no default style file, so its parse is skipped");
+        let Some(path) = crate::map::default_style_path() else {
+            eprintln!("no VV_DEFAULT_STYLE file, so its parse is skipped");
             return;
         };
         let style = Style::open(&path).expect("the default style parses");
-        assert!(style.layer_count() >= 8, "geometry layers land");
+        assert!(
+            style.layer_count() >= 190,
+            "the full upstream geometry lands"
+        );
+        assert!(style.center().is_none(), "upstream center is stripped");
+        assert!(style.zoom().is_none(), "upstream zoom is stripped");
         assert!(!style.symbols.is_empty(), "symbol labels land");
         assert!(
             style

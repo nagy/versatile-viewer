@@ -29,7 +29,7 @@ use kurbo::{Affine, BezPath, PathEl};
 
 use crate::{
     draw::Color,
-    map_label::Label,
+    map_label::{self, Anchor, Label, TextCase},
     mvt::{self, Tile},
     pmtiles::{Archive, PmTilesError},
     scene::{FillRule, GlyphRun, Paint, Primitive, Stroke},
@@ -41,6 +41,9 @@ pub const MAX_LAT: f64 = 85.051_128_779_806_6;
 
 /// The world side at zoom zero, in map units.
 pub const WORLD: f64 = 256.0;
+
+/// The credit line the map view paints over the tiles.
+pub const ATTRIBUTION_TEXT: &str = "© OpenMapTiles © OpenStreetMap contributors";
 
 /// How many parsed tiles the session keeps.
 const TILE_CAP: usize = 256;
@@ -817,16 +820,75 @@ const DEFAULT_STYLE: Option<&str> = option_env!("VV_DEFAULT_STYLE");
 /// The style the viewer falls back to when the archive carries none.
 ///
 /// The packaged build bakes the store path in through `VV_DEFAULT_STYLE`; a
-/// direct build reads the repository copy beside the workspace.
-fn default_style_path() -> Option<PathBuf> {
+/// direct build bakes the same variable when set at compile time, or has no
+/// fallback.
+pub(crate) fn default_style_path() -> Option<PathBuf> {
     if let Some(path) = DEFAULT_STYLE {
         let path = PathBuf::from(path);
         if path.is_file() {
             return Some(path);
         }
     }
-    let dev = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../nix/vv-default-style.json");
-    dev.is_file().then_some(dev)
+    None
+}
+
+/// Lay out a screen-space text label for the map overlay.
+///
+/// The list is in window pixels with its anchor at the bottom-left of the text
+/// box, so an identity frame places it directly; halo offsets use the same
+/// pixel space. The host sans-serif face resolves the run, and `None` answers
+/// when no face resolves or the text has no glyphs.
+#[must_use]
+pub fn screen_label(
+    text: &str,
+    size_px: f64,
+    color: Color,
+    halo: Option<(Color, f64)>,
+) -> Option<Arc<[Primitive]>> {
+    let font = map_label::resolve_font_stack(&[])?;
+    let layout = map_label::layout_text(
+        &font,
+        text,
+        size_px,
+        f64::INFINITY,
+        1.2,
+        0.0,
+        Anchor::BottomLeft,
+        TextCase::None,
+    )?;
+    let run = || GlyphRun {
+        font: Arc::clone(&font.bytes),
+        face: font.face,
+        size: layout.size,
+        glyphs: Arc::clone(&layout.glyphs),
+    };
+    let mut out = Vec::new();
+    if let Some((halo_color, radius)) = halo.filter(|(_, width)| width.is_finite() && *width > 0.0)
+    {
+        let diagonal = std::f64::consts::FRAC_1_SQRT_2 * radius;
+        for (dx, dy) in [
+            (radius, 0.0),
+            (-radius, 0.0),
+            (0.0, radius),
+            (0.0, -radius),
+            (diagonal, diagonal),
+            (-diagonal, diagonal),
+            (diagonal, -diagonal),
+            (-diagonal, -diagonal),
+        ] {
+            out.push(Primitive::Glyphs {
+                run: run(),
+                transform: Affine::translate((dx, dy)),
+                paint: Paint::Solid(halo_color),
+            });
+        }
+    }
+    out.push(Primitive::Glyphs {
+        run: run(),
+        transform: Affine::IDENTITY,
+        paint: Paint::Solid(color),
+    });
+    Some(Arc::from(out))
 }
 
 fn find_style(path: &Path) -> Option<PathBuf> {
@@ -1074,6 +1136,29 @@ mod tests {
                 .pending
                 .contains(&key)
         );
+    }
+
+    #[test]
+    fn a_screen_label_lays_out_glyphs() {
+        if crate::svg::sans_serif_face().is_none() {
+            eprintln!("no font resolves, so the screen label is skipped");
+            return;
+        }
+        let list = screen_label(
+            ATTRIBUTION_TEXT,
+            12.0,
+            Color::new(35, 35, 35, 235),
+            Some((Color::new(255, 255, 255, 220), 1.0)),
+        )
+        .expect("a screen label lays out");
+        assert_eq!(list.len(), 9, "the halo and the fill carry the run");
+        assert!(matches!(
+            list.last(),
+            Some(Primitive::Glyphs {
+                transform,
+                ..
+            }) if *transform == Affine::IDENTITY
+        ));
     }
 
     #[test]

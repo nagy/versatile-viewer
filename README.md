@@ -151,7 +151,12 @@ A `.pmtiles` file opens as a local vector map: one PMTiles v3 archive holds
 every tile, and no server, network worker or on-disk tile cache sits behind it.
 The archive carries no style, so `--style` wins when given; otherwise the viewer
 reads `<archive-stem>.style.json`, then `style.json`, beside the archive, and
-falls back to a small bundled OpenMapTiles-schema style when neither exists. A
+the packaged build falls back to the bundled OSM OpenMapTiles style when neither
+exists: Nix builds it from the pinned upstream style snippets, merging them by
+`order` and keeping the archive's own opening center and zoom. A source build
+bakes `VV_DEFAULT_STYLE` at compile time when set, and otherwise has no bundled
+fallback. A fixed lower-left label credits OpenMapTiles and OpenStreetMap
+contributors; `VV_MAP_ATTRIBUTION=0` hides it for local browsing and tests. A
 style gives the opening center and zoom, background, fill and line layers, and
 symbol text layers. Glyph PBFs, sprites and fill patterns are skipped; icons are
 not drawn in this cut. Text
@@ -634,6 +639,7 @@ container, pane).
 |`VV_BG_DIM=0..1`|brightness of the blurred background (default 0.6)|
 |`VV_BLUR_PX=<n>`|long side of the blur texture, 8..=1024 (default 128; fewer = blurrier)|
 |`VV_CACHE=0`|do not read or write the thumbnail cache under `$XDG_CACHE_HOME`|
+|`VV_MAP_ATTRIBUTION=0`|hide the map's OpenMapTiles and OpenStreetMap credit label|
 |`VV_CONVERTERS=`|path to one rule table; when set, skip the user and system files|
 |`VV_PRESENT=`|swapchain present mode: `fifo` (default), `relaxed`, `mailbox`, `immediate`|
 |`VV_PAN_DRAG_SPEED=`|picture pixels per unit of drag travel (default 1.0, range 0.05..=16)|
@@ -696,6 +702,14 @@ nix develop              # shell with the lavapipe driver and LD_LIBRARY_PATH
 ## License
 
 AGPL-3.0-or-later. See [LICENSE](LICENSE).
+
+The bundled map style derives from [OpenMapTiles](https://github.com/openmaptiles/openmaptiles)
+at commit `2926ede4962a867088218c10f7c00ad1537b259b`: its schema code is
+BSD-3-Clause and its cartography and design are
+[CC-BY 4.0](https://creativecommons.org/licenses/by/4.0/). The Nix build merges
+the upstream style header and layer snippets by `order` and strips `center` and
+`zoom`; the upstream license text ships beside the generated style as
+`vv-default-style/OPENMAPTILES-LICENSE.md`.
 
 [jxl-oxide]: https://crates.io/crates/jxl-oxide
 [image]: https://crates.io/crates/image

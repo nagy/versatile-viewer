@@ -17,7 +17,8 @@
 //! moving the old list while new tiles decode and the sharper one is written.
 //! Geometry and labels travel as two display lists, so a map turn can rotate the
 //! geometry while the label list counter-rotates its glyphs and paints after it.
-//! No texture per tile exists.
+//! A fixed corner credit paints in its own screen-space pass, unless
+//! `VV_MAP_ATTRIBUTION=0` turns it off. No texture per tile exists.
 
 use std::{
     sync::{
@@ -32,13 +33,13 @@ use vv_core::{
     dim::{PlaneSize, SurfaceSize, WindowSize, WindowVector},
     region,
 };
-use vv_source::map::{Map, TileKey};
+use vv_source::map::{ATTRIBUTION_TEXT, Map, TileKey, screen_label};
 use winit::keyboard::KeyCode;
 
 use crate::{
     dim,
     display::{DisplayPass, Fallback, Request},
-    draw::Vec2,
+    draw::{Color, Vec2},
     input::Input,
     render::Renderer,
     scene::Primitive,
@@ -67,6 +68,27 @@ const LOCAL_SIZE: f64 = 1.0;
 /// How much `f32` rounding a local coordinate may cost at the current scale, in
 /// screen pixels, before the origin moves with the camera.
 const ANCHOR_SLACK_PX: f64 = 0.25;
+
+/// The map credit painted in the window's lower-left corner.
+const CREDIT_ENV: &str = "VV_MAP_ATTRIBUTION";
+const CREDIT_SIZE_PX: f64 = 11.0;
+const CREDIT_HALO_PX: f64 = 1.0;
+const CREDIT_MARGIN_PX: f64 = 8.0;
+const CREDIT_COLOR: Color = Color::new(35, 35, 35, 235);
+const CREDIT_HALO_COLOR: Color = Color::new(255, 255, 255, 220);
+
+fn map_attribution(value: Option<&str>) -> bool {
+    value != Some("0")
+}
+
+fn credit_label(scale_factor: f64) -> Option<Arc<[Primitive]>> {
+    screen_label(
+        ATTRIBUTION_TEXT,
+        CREDIT_SIZE_PX * scale_factor,
+        CREDIT_COLOR,
+        Some((CREDIT_HALO_COLOR, CREDIT_HALO_PX * scale_factor)),
+    )
+}
 
 /// One tile-aligned range.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -237,6 +259,8 @@ pub struct MapView {
     list: Option<Displayed>,
     labels: Option<Displayed>,
     label_pass: DisplayPass,
+    credit: Option<Arc<[Primitive]>>,
+    credit_pass: DisplayPass,
     scene_worker: Option<SceneWorker>,
     epoch: u64,
     asked: Option<SceneKey>,
@@ -257,6 +281,12 @@ impl MapView {
         camera.scale = scale;
         camera.target_scale = camera.scale;
         let scene_worker = spawn_scene_worker(map.clone());
+        let credit_enabled = map_attribution(std::env::var(CREDIT_ENV).ok().as_deref());
+        let credit = if credit_enabled {
+            credit_label(1.0)
+        } else {
+            None
+        };
         Self {
             map,
             camera,
@@ -276,6 +306,8 @@ impl MapView {
             list: None,
             labels: None,
             label_pass: DisplayPass::default(),
+            credit,
+            credit_pass: DisplayPass::default(),
             scene_worker,
             epoch: 0,
             asked: None,
@@ -311,6 +343,9 @@ impl MapView {
             return;
         }
         self.scale_factor = factor;
+        if self.credit.is_some() {
+            self.credit = credit_label(factor);
+        }
         self.invalidate_scene();
         self.dirty = true;
     }
@@ -866,44 +901,80 @@ impl MapView {
             self.label_pass.forget();
             self.reset_pass = false;
         }
-        let Some(displayed) = self.list.as_ref() else {
-            return;
-        };
-        let list = Arc::clone(&displayed.list);
-        let origin = displayed.origin;
-        let frame = self.frame_for(origin, win_w, win_h);
-        let _ = scene_pass.draw(
-            r,
-            device,
-            queue,
-            &list,
-            Request {
-                frame: &frame,
-                size,
-                fallback: Fallback::LastPaint,
-                ahead: [None, None],
-                list_box: None,
-            },
-        );
-        if let Some(displayed) = self.labels.as_ref()
-            && !displayed.list.is_empty()
-        {
-            let labels = Arc::clone(&displayed.list);
-            let labels_frame = self.frame_for(displayed.origin, win_w, win_h);
-            let _ = self.label_pass.draw(
+        if let Some(displayed) = self.list.as_ref() {
+            let list = Arc::clone(&displayed.list);
+            let origin = displayed.origin;
+            let frame = self.frame_for(origin, win_w, win_h);
+            let _ = scene_pass.draw(
                 r,
                 device,
                 queue,
-                &labels,
+                &list,
                 Request {
-                    frame: &labels_frame,
+                    frame: &frame,
                     size,
                     fallback: Fallback::LastPaint,
                     ahead: [None, None],
                     list_box: None,
                 },
             );
+            if let Some(displayed) = self.labels.as_ref()
+                && !displayed.list.is_empty()
+            {
+                let labels = Arc::clone(&displayed.list);
+                let labels_frame = self.frame_for(displayed.origin, win_w, win_h);
+                let _ = self.label_pass.draw(
+                    r,
+                    device,
+                    queue,
+                    &labels,
+                    Request {
+                        frame: &labels_frame,
+                        size,
+                        fallback: Fallback::LastPaint,
+                        ahead: [None, None],
+                        list_box: None,
+                    },
+                );
+            }
         }
+        self.draw_credit(r, device, queue, size, win_w, win_h);
+    }
+
+    fn draw_credit(
+        &mut self,
+        r: &mut Renderer,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        size: (u32, u32),
+        win_w: f64,
+        win_h: f64,
+    ) {
+        let Some(credit) = self.credit.as_ref() else {
+            return;
+        };
+        let credit = Arc::clone(credit);
+        let margin = (CREDIT_MARGIN_PX * self.scale_factor) as f32;
+        let frame = region::Frame {
+            img: SurfaceSize::new(win_w as f32, win_h as f32),
+            win: WindowSize::new(win_w as f32, win_h as f32),
+            pan: WindowVector::new(margin, win_h as f32 - margin),
+            scale: region::Scale::uniform(1.0),
+            angle: 0.0,
+        };
+        let _ = self.credit_pass.draw(
+            r,
+            device,
+            queue,
+            &credit,
+            Request {
+                frame: &frame,
+                size,
+                fallback: Fallback::Nothing,
+                ahead: [None, None],
+                list_box: None,
+            },
+        );
     }
 
     fn frame_for(&self, origin: (f64, f64), win_w: f64, win_h: f64) -> region::Frame {
@@ -1057,6 +1128,30 @@ mod tests {
         .expect("write style");
         let map = Map::open(&path, Some(&style)).expect("map opens");
         (dir, map)
+    }
+
+    #[test]
+    fn the_map_credit_is_on_unless_disabled() {
+        assert!(map_attribution(None));
+        assert!(map_attribution(Some("1")));
+        assert!(!map_attribution(Some("0")));
+    }
+
+    #[test]
+    fn the_map_credit_follows_the_window_scale() {
+        let Some(one) = credit_label(1.0) else {
+            eprintln!("no font resolves, so the credit scale is skipped");
+            return;
+        };
+        let two = credit_label(2.0).expect("the credit scales");
+        let size = |list: &Arc<[Primitive]>| match list.last() {
+            Some(Primitive::Glyphs { run, .. }) => run.size,
+            _ => panic!("a credit run lands"),
+        };
+        assert!(
+            size(&two) > size(&one),
+            "the credit text scales with the window"
+        );
     }
 
     #[test]

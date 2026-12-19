@@ -6098,6 +6098,35 @@ fn a_pmtiles_map_paints_its_vector_tile() {
     assert_eq!(pixels.at(50, 50), [0x10, 0x20, 0x30, 255], "background");
     assert_eq!(pixels.at(330, 200), [0, 255, 0, 255], "fill");
     assert_eq!(pixels.at(400, 300), [255, 0, 0, 255], "road");
+    let credit_enabled = std::env::var("VV_MAP_ATTRIBUTION").ok().as_deref() != Some("0");
+    let credit_font = vv_source::map::screen_label(
+        vv_source::map::ATTRIBUTION_TEXT,
+        11.0,
+        vv_source::draw::Color::new(35, 35, 35, 235),
+        Some((vv_source::draw::Color::new(255, 255, 255, 220), 1.0)),
+    )
+    .is_some();
+    if credit_enabled && credit_font {
+        let background = [0x10, 0x20, 0x30, 255];
+        let painted =
+            |pixels: &Pixels| (570..600).any(|y| (0..400).any(|x| pixels.at(x, y) != background));
+        let mut credit = painted(&pixels);
+        let mut last = None;
+        for _ in 0..160 {
+            if credit {
+                break;
+            }
+            let frame = shot_frame_at(&canvas, &mut viewer, &mut host, 0.016);
+            credit = painted(&frame);
+            last = Some(frame);
+            std::thread::sleep(std::time::Duration::from_millis(8));
+        }
+        assert!(
+            credit,
+            "the map paints its credit in the lower-left corner; last sample {:?}",
+            last.as_ref().map(|frame| frame.at(8, 590))
+        );
+    }
 
     // A zoom step doubles the world on screen, so a point that was outside the
     // world at zoom zero lands inside the fill at zoom one.
