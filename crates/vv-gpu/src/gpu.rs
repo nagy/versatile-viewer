@@ -13,16 +13,18 @@ use winit::window::Window;
 
 /// How the swapchain hands a frame to the compositor.
 ///
-/// The default is `Fifo`, which never tears and paces the frame loop to the
-/// monitor refresh rate. `VV_PRESENT` picks another.
+/// The default is `Mailbox` when the surface offers it: frames still reach the
+/// screen on refresh, but a newer frame replaces a waiting one, so pointer
+/// tracking never trails by a queued frame. `Fifo` is the fallback every Vulkan
+/// surface offers. `VV_PRESENT` picks another.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum Present {
     /// One image per refresh, from a queue. Classic vsync, never tears.
-    #[default]
     Fifo,
     /// Adaptive vsync: a late frame does not force a repeat.
     FifoRelaxed,
     /// The newest image replaces a waiting one.
+    #[default]
     Mailbox,
     /// No wait at all. Always tears.
     Immediate,
@@ -340,9 +342,9 @@ mod tests {
     }
 
     #[test]
-    fn the_default_present_mode_is_fifo() {
-        assert_eq!(Present::default(), Present::Fifo);
-        assert_eq!(Present::default().mode(), wgpu::PresentMode::Fifo);
+    fn the_default_present_mode_is_mailbox() {
+        assert_eq!(Present::default(), Present::Mailbox);
+        assert_eq!(Present::default().mode(), wgpu::PresentMode::Mailbox);
     }
 
     #[test]

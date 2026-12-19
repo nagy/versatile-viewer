@@ -1,6 +1,7 @@
 # wgpu renders the view
 
-Status: accepted
+Status: accepted; the default present mode and frame scheduling are amended by
+ADR 0012.
 
 ## Context
 

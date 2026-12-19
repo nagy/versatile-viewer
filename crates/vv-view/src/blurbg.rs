@@ -212,6 +212,18 @@ impl BlurBg {
         }
     }
 
+    /// Whether a crossfade is still running.
+    #[must_use]
+    pub const fn is_animating(&self) -> bool {
+        self.fade_start.is_some()
+    }
+
+    /// Drop the old texture and finish a running crossfade at once.
+    pub fn settle(&mut self) {
+        self.old = None;
+        self.fade_start = None;
+    }
+
     /// Draw the background (if any) scaled to cover the window.
     /// During a crossfade the old texture shows at full opacity underneath and
     /// the new one fades in on top.
@@ -317,6 +329,21 @@ mod tests {
         assert_eq!(parse_px(Some("4")), LongSide::new(8)); // clamped up
         assert_eq!(parse_px(Some("99999")), LongSide::new(1024)); // clamped down
         assert_eq!(parse_px(Some("junk")), LongSide::new(128));
+    }
+
+    #[test]
+    fn settle_ends_a_running_crossfade() {
+        let mut bg = BlurBg {
+            dim: 0.6,
+            tex: None,
+            current: None,
+            old: None,
+            fade_start: Some(Instant::now()),
+        };
+        assert!(bg.is_animating());
+        bg.settle();
+        assert!(!bg.is_animating());
+        assert!(bg.old.is_none());
     }
 
     #[test]

@@ -24,6 +24,7 @@ use std::{
     time::{Duration, Instant},
 };
 
+use vv_core::wake::Wake;
 use winit::event::MouseButton;
 
 use crate::{
@@ -438,6 +439,9 @@ pub struct ViewState {
     /// The region workers talk back over this pair.
     pub crop_tx: Sender<CropMsg>,
     pub crop_rx: Receiver<CropMsg>,
+    /// The host callback every region and loader worker calls when it sends
+    /// an answer.
+    pub wake: Wake,
     /// The display list of the open plane, when the source answers one.
     ///
     /// A list draws at any zoom and under any turn, so a source that answers one
@@ -609,6 +613,21 @@ pub enum CropMsg {
     },
 }
 
+/// The region answer channel and the host wake it rings after a send.
+#[derive(Clone)]
+struct CropSink {
+    tx: Sender<CropMsg>,
+    wake: Wake,
+}
+
+impl CropSink {
+    fn send(&self, msg: CropMsg) {
+        if self.tx.send(msg).is_ok() {
+            self.wake.wake();
+        }
+    }
+}
+
 impl ViewState {
     /// Reset the fit and pan state for a freshly shown image.
     pub fn reset_view(&mut self) {
@@ -627,6 +646,69 @@ impl ViewState {
         // A region of the previous image points at nothing here.
         self.selection = None;
         self.ramps = Ramps::default();
+    }
+
+    /// Whether an ease or a held-key ramp still has motion left to draw.
+    ///
+    /// A frame the advect stage just eased answers `true` until the residual
+    /// snaps, so the host keeps scheduling frames while the picture moves and
+    /// stops once it holds still.
+    #[must_use]
+    pub fn is_animating(&self, win: Vec2) -> bool {
+        let target_scale = self.zoom.free_or(self.fit_scale(win));
+        let moving_scale = self.view_scale.is_some_and(|scale| scale != target_scale);
+        self.pan != self.target_pan
+            || self.spread_glide.is_some()
+            || moving_scale
+            || !same_level(self.alt_zoom, self.alt_zoom_target)
+            || self.ramps.is_active()
+    }
+
+    /// The next instant the crop debounce or the prefetch give-up needs a
+    /// frame, or `None` when no region paint waits on the clock.
+    ///
+    /// Workers wake the host themselves when a source, a patch or a display
+    /// list lands, so this deadline only covers the two waits that no worker
+    /// will answer.
+    #[must_use]
+    pub fn crop_deadline(&self, now: Instant, win: Vec2) -> Option<Instant> {
+        if !self.wants_patch() || self.crop_pending || self.img.w <= 0.0 {
+            return None;
+        }
+        let source = self.source.as_ref()?;
+        if source
+            .bounds(self.source_plane)
+            .is_ok_and(|plane| !same_plane(plane, self.img))
+        {
+            return None;
+        }
+        let scale = self.view_scale?;
+        if !scale.is_drawable() {
+            return None;
+        }
+        let frame = self.frame_at(win, self.pan, scale);
+        let needed = region::Patch::new(frame.crop(0.0), scale.coarsest());
+        if self
+            .prefetch
+            .on_screen_patch()
+            .is_some_and(|state| region::patch_covers_at_scale(needed, state.patch))
+        {
+            return None;
+        }
+        if let Some(painting) = self.prefetch.painting()
+            && region::patch_covers_at_scale(needed, painting.patch)
+        {
+            let deadline = painting.started + PREFETCH_GIVE_UP;
+            return (now < deadline).then_some(deadline);
+        }
+        let due = self.crop_quiet_at + region::QUIET;
+        let moved = self
+            .crop_seen
+            .is_none_or(|seen| !same_patch(&seen, &needed));
+        if moved {
+            return Some(now + region::QUIET);
+        }
+        (now < due).then_some(due)
     }
 
     /// The window mapping of the open plane, or `None` while the plane size or
@@ -877,6 +959,7 @@ impl ViewState {
         });
         let (generation, tx) = (self.crop_gen, self.crop_tx.clone());
         let uploader = uploader.clone();
+        let wake = self.wake.clone();
         rayon::spawn(move || {
             let started = Instant::now();
             match source.render(View::region(plane, patch.rect, scale)) {
@@ -893,22 +976,31 @@ impl ViewState {
                     // The patch uploads on this worker, so the frame of the press
                     // never waits on a pixel copy.
                     let Ok(texture) = uploader.image(&image) else {
-                        let _ = tx.send(CropMsg::PrefetchFailed { generation, id });
+                        if tx.send(CropMsg::PrefetchFailed { generation, id }).is_ok() {
+                            wake.wake();
+                        }
                         return;
                     };
-                    let _ = tx.send(CropMsg::Prefetch {
-                        generation,
-                        id,
-                        patch,
-                        level,
-                        texture,
-                    });
+                    if tx
+                        .send(CropMsg::Prefetch {
+                            generation,
+                            id,
+                            patch,
+                            level,
+                            texture,
+                        })
+                        .is_ok()
+                    {
+                        wake.wake();
+                    }
                 }
                 Err(err) => {
                     // A step that cannot paint early keeps the ordinary path:
                     // the quiet window paints once the view holds still.
                     tracing::warn!(err = %err, "spread prefetch");
-                    let _ = tx.send(CropMsg::PrefetchFailed { generation, id });
+                    if tx.send(CropMsg::PrefetchFailed { generation, id }).is_ok() {
+                        wake.wake();
+                    }
                 }
             }
         });
@@ -1133,6 +1225,7 @@ impl ViewState {
         let (generation, tx) = (self.crop_gen, self.crop_tx.clone());
         let plane = self.source_plane;
         let uploader = uploader.clone();
+        let wake = self.wake.clone();
         rayon::spawn(move || {
             let started = Instant::now();
             match source.render(View::whole(plane, 1.0)) {
@@ -1148,10 +1241,15 @@ impl ViewState {
                     );
                     match uploader.image(&image) {
                         Ok(texture) => {
-                            let _ = tx.send(CropMsg::Base {
-                                generation,
-                                texture,
-                            });
+                            if tx
+                                .send(CropMsg::Base {
+                                    generation,
+                                    texture,
+                                })
+                                .is_ok()
+                            {
+                                wake.wake();
+                            }
                         }
                         Err(err) => tracing::warn!(err = %err, "plane paint"),
                     }
@@ -1295,6 +1393,7 @@ impl ViewState {
         let plane = self.source_plane;
         let size = self.img;
         let alt = self.alt_zoom;
+        let wake = self.wake.clone();
         rayon::spawn(move || {
             let started = Instant::now();
             let list = match part {
@@ -1311,13 +1410,18 @@ impl ViewState {
                 alt,
                 "display list"
             );
-            let _ = tx.send(CropMsg::Scene {
-                generation,
-                plane: size,
-                part,
-                alt,
-                list,
-            });
+            if tx
+                .send(CropMsg::Scene {
+                    generation,
+                    plane: size,
+                    part,
+                    alt,
+                    list,
+                })
+                .is_ok()
+            {
+                wake.wake();
+            }
         });
     }
 
@@ -1386,6 +1490,7 @@ impl ViewState {
         self.source_plane = 0;
         let path = entry.shared_path();
         let (generation, tx) = (self.crop_gen, self.crop_tx.clone());
+        let wake = self.wake.clone();
         rayon::spawn(move || {
             // The open reads the head and, for a vector file, parses the tree
             // once. A source that cannot refine keeps no handle, because a repaint
@@ -1394,7 +1499,9 @@ impl ViewState {
                 .ok()
                 .filter(|surface| surface.can_refine())
                 .map(Arc::from);
-            let _ = tx.send(CropMsg::Source { generation, source });
+            if tx.send(CropMsg::Source { generation, source }).is_ok() {
+                wake.wake();
+            }
         });
     }
 
@@ -1503,7 +1610,11 @@ impl ViewState {
         let plane = self.source_plane;
         let level = self.alt_zoom;
         let uploader = uploader.clone();
-        Self::spawn_patch(source, plane, paint, level, generation, tx, uploader);
+        let sink = CropSink {
+            tx,
+            wake: self.wake.clone(),
+        };
+        Self::spawn_patch(source, plane, paint, level, generation, sink, uploader);
     }
 
     /// Paint one patch on a worker, and upload the texture there too.
@@ -1516,7 +1627,7 @@ impl ViewState {
         paint: region::Patch,
         level: f32,
         generation: u64,
-        tx: Sender<CropMsg>,
+        sink: CropSink,
         uploader: Uploader,
     ) {
         rayon::spawn(
@@ -1535,10 +1646,10 @@ impl ViewState {
                             "region paint"
                         );
                         let Ok(texture) = uploader.image(&image) else {
-                            let _ = tx.send(CropMsg::Failed { generation });
+                            sink.send(CropMsg::Failed { generation });
                             return;
                         };
-                        let _ = tx.send(CropMsg::Crop {
+                        sink.send(CropMsg::Crop {
                             generation,
                             patch: paint,
                             level,
@@ -1547,7 +1658,7 @@ impl ViewState {
                     }
                     Err(err) => {
                         tracing::warn!(err = %err, "region paint");
-                        let _ = tx.send(CropMsg::Failed { generation });
+                        sink.send(CropMsg::Failed { generation });
                     }
                 }
             },
@@ -1695,6 +1806,19 @@ pub struct Ramps {
 }
 
 impl Ramps {
+    /// Whether any ramp still carries speed in or out.
+    #[must_use]
+    pub fn is_active(&self) -> bool {
+        self.pan_left.is_active()
+            || self.pan_right.is_active()
+            || self.pan_up.is_active()
+            || self.pan_down.is_active()
+            || self.zoom_in.is_active()
+            || self.zoom_out.is_active()
+            || self.alt_in.is_active()
+            || self.alt_out.is_active()
+    }
+
     /// Advance every ramp by one frame.
     ///
     /// `down` names the keys held now, `base` is the pan cruise speed for one full
@@ -2436,6 +2560,7 @@ pub fn show_entry(
                         plane,
                         preview_px,
                         &Some(r.uploader()),
+                        st.wake.clone(),
                     ))
                 }
                 Err(err) => {
@@ -3613,6 +3738,49 @@ mod tests {
             !st.ease_alt_zoom(0.5),
             "so the key is never behind its level"
         );
+    }
+
+    #[test]
+    fn the_view_asks_for_frames_only_while_motion_remains() {
+        let win = Vec2::new(800.0, 600.0);
+        let mut st = view_state();
+        st.img = Size { w: 800.0, h: 600.0 };
+        st.view_scale = Some(region::Scale::uniform(1.0));
+        assert!(!st.is_animating(win));
+        st.target_pan = Vec2::new(10.0, 0.0);
+        assert!(st.is_animating(win));
+        st.pan = st.target_pan;
+        assert!(!st.is_animating(win));
+        let held = NavKeys {
+            right: true,
+            ..NavKeys::default()
+        };
+        let _ = st.ramps.tick(held, 900.0, 1.0 / 60.0, 1.0);
+        assert!(st.is_animating(win), "a held ramp keeps moving");
+        let released = NavKeys::default();
+        let _ = st.ramps.tick(released, 900.0, 1.0, 1.0);
+        assert!(!st.is_animating(win), "and decays to rest");
+    }
+
+    #[test]
+    fn a_moved_view_asks_for_a_frame_at_the_crop_debounce() {
+        let now = Instant::now();
+        let win = Vec2::new(200.0, 200.0);
+        let mut st = view_state();
+        st.img = Size { w: 100.0, h: 800.0 };
+        st.view_scale = Some(region::Scale::uniform(1.0));
+        let asked = Arc::new(std::sync::Mutex::new(Vec::new()));
+        st.adopt_source(Some(Arc::new(Boxed {
+            asked,
+            lists: false,
+        }) as Arc<dyn Surface>));
+        let deadline = st.crop_deadline(now, win).expect("a quiet deadline");
+        assert!(deadline >= now + region::QUIET, "{deadline:?} vs {now:?}");
+        let frame = st.frame(win).expect("a drawable frame");
+        st.crop_seen = Some(region::Patch::new(frame.crop(0.0), 1.0));
+        st.crop_quiet_at = now;
+        assert_eq!(st.crop_deadline(now, win), Some(now + region::QUIET));
+        assert_eq!(st.crop_deadline(now + region::QUIET, win), None);
     }
 
     #[test]

@@ -153,6 +153,9 @@ impl Input {
                     // arrived, which X reports without the repeat flag.
                     return;
                 }
+                if !self.captured && matches!(key, KeyCode::KeyF | KeyCode::KeyR) {
+                    self.travel = Vec2::ZERO;
+                }
                 self.held.insert(key);
                 if repeat {
                     self.repeated.insert(key);
@@ -186,9 +189,10 @@ impl Input {
 
     /// Move the pointer by the raw device travel of one event.
     ///
-    /// The travel is recorded every time, because a capture starts and ends
+    /// The travel is recorded every event, because a capture starts and ends
     /// inside a frame, so a fold of this frame's travel must not depend on
-    /// where in the frame the grab switched.
+    /// where in the frame the grab switched. A press that starts a capture
+    /// clears the hover travel that came before it.
     pub fn motion(&mut self, delta: Vec2) {
         self.travel += delta;
         if self.captured {
@@ -230,6 +234,9 @@ impl Input {
         match state {
             ElementState::Pressed => {
                 if self.buttons.insert(button) {
+                    if !self.captured {
+                        self.travel = Vec2::ZERO;
+                    }
                     self.pressed_buttons.insert(button);
                 }
             }
@@ -420,6 +427,34 @@ mod tests {
         assert_eq!(input.pointer_travel(), Vec2::ZERO);
         assert_eq!(input.wheel_move(), 0.0);
         assert_eq!(input.cursor_position(), Vec2::new(10.0, 10.0));
+    }
+
+    /// Hover travel before a capture press must not replay as the first drag
+    /// delta, while travel after the press still counts.
+    #[test]
+    fn a_capture_press_discards_hover_travel() {
+        let mut input = Input::default();
+        input.cursor(Vec2::new(10.0, 10.0));
+        input.motion(Vec2::new(80.0, -40.0));
+        input.button(MouseButton::Left, ElementState::Pressed);
+        assert_eq!(input.pointer_travel(), Vec2::ZERO);
+        input.capture(true);
+        input.motion(Vec2::new(3.0, 2.0));
+        assert_eq!(input.cursor_position(), Vec2::new(13.0, 12.0));
+        assert_eq!(input.pointer_travel(), Vec2::new(3.0, 2.0));
+        input.button(MouseButton::Right, ElementState::Pressed);
+        assert_eq!(
+            input.pointer_travel(),
+            Vec2::new(3.0, 2.0),
+            "a press during a capture leaves the drag delta alone"
+        );
+
+        let mut keyed = Input::default();
+        keyed.motion(Vec2::new(50.0, 0.0));
+        keyed.key(KeyCode::KeyF, ElementState::Pressed, false, false, None);
+        assert_eq!(keyed.pointer_travel(), Vec2::ZERO);
+        keyed.motion(Vec2::new(1.0, 1.0));
+        assert_eq!(keyed.pointer_travel(), Vec2::new(1.0, 1.0));
     }
 
     /// A capture turns the raw travel into the pointer's motion, and the

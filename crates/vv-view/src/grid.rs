@@ -55,6 +55,7 @@ use std::{
 };
 
 use derive_more::{Display, Error, From};
+use vv_core::wake::Wake;
 use winit::{event::MouseButton, keyboard::KeyCode};
 
 use crate::{
@@ -597,6 +598,8 @@ pub struct Grid {
     /// The `VV_BLUR_BG` gimmick settings, read once.
     blur: Option<blurbg::Config>,
     cache: Arc<Cache>,
+    /// The host callback every decode worker calls when it sends a result.
+    wake: Wake,
 }
 
 /// Run one decode job on a worker: the cache first, the file on a miss.
@@ -866,10 +869,12 @@ impl Grid {
                 let cache = Arc::clone(&self.cache);
                 let tx = self.placeholder_tx.clone();
                 let uploader = uploader.clone();
+                let wake = self.wake.clone();
                 rayon::spawn(move || {
                     let (image, rgba) = run_placeholder(&cache, &path);
                     let ready = rgba.map(|rgba| ready(rgba, Some(&uploader)));
                     let _ = tx.send(PlaceholderResult { id, image, ready });
+                    wake.wake();
                 });
             }
         }
@@ -902,7 +907,20 @@ impl Grid {
             scroll: 0.0,
             blur: blurbg::Config::from_env_if_enabled(),
             cache,
+            wake: Wake::default(),
         }
+    }
+
+    /// Install the host callback every decode worker calls when it sends a
+    /// result.
+    pub fn set_wake(&mut self, wake: Wake) {
+        self.wake = wake;
+    }
+
+    /// Whether a free-pointer left drag is spanning a visual selection.
+    #[must_use]
+    pub const fn is_dragging(&self) -> bool {
+        self.drag.is_some()
     }
 
     /// Drain finished background decodes and hand out new jobs for one [`Plan`].
@@ -1223,11 +1241,13 @@ impl Grid {
             let tx = self.result_tx.clone();
             let cache = Arc::clone(&self.cache);
             let uploader = self.uploader.clone();
+            let wake = self.wake.clone();
             rayon::spawn(move || {
                 let id = job.id;
                 let want_full = job.want_full;
                 let res = run_job(&job, &cache, uploader.as_ref());
                 let _ = tx.send(DecodeResult { id, want_full, res });
+                wake.wake();
             });
         }
     }
@@ -1538,6 +1558,7 @@ impl Grid {
             self.ensure_visible(win.0, win.1);
         }
         if enter {
+            self.drag = None;
             return Some(GridAction::Open(self.selected));
         }
         if quit {
@@ -1558,6 +1579,7 @@ impl Grid {
         {
             self.drag = Some(Drag { anchor: idx });
             if idx == self.selected {
+                self.drag = None;
                 return Some(GridAction::Open(idx));
             }
             self.selected = idx;
@@ -1580,6 +1602,7 @@ impl Grid {
         if open_at_cursor && let Some(idx) = self.cell_at(mouse, win.0, win.1) {
             self.selected = idx;
             self.ensure_visible(win.0, win.1);
+            self.drag = None;
             return Some(GridAction::Open(idx));
         }
         None
@@ -2317,6 +2340,24 @@ mod tests {
             let last = ((shown.last().unwrap() + 2) * l.cols).min(n);
             assert_eq!(span, first.saturating_sub(l.cols)..last, "zoom {zoom}");
         }
+    }
+
+    /// Opening the selected cell by mouse clears the drag latch so image mode
+    /// does not keep repainting on every hover move.
+    #[test]
+    fn opening_a_cell_clears_the_drag_latch() {
+        let dir = TempDir::new().unwrap();
+        let mut grid = grid_of(1, dir.path());
+        let win = (WinW::new(800.0), WinH::new(600.0));
+        let l = grid.layout(win.0, win.1);
+        let mut input = crate::input::Input::default();
+        input.cursor(Vec2::new(MARGIN + l.cell_w / 2.0, MARGIN + l.cell_h / 2.0));
+        input.button(MouseButton::Left, winit::event::ElementState::Pressed);
+        assert!(matches!(
+            grid.handle_input(&input, win, 1),
+            Some(GridAction::Open(0))
+        ));
+        assert!(!grid.is_dragging());
     }
 
     /// Only the cells of the window decode, unless the image view holds one.

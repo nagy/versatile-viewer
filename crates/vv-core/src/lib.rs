@@ -21,8 +21,8 @@
 //! and the selection the `v` hold drags, [`camera`] the `f64` center and scale
 //! the map pans and zooms, [`theme`] the two colors a recolored picture maps
 //! onto, [`rotate`] the angle behind the `r` hold, [`keyrepeat`] and [`tween`]
-//! the two motion styles, and [`push`] the answer a caller outside the process
-//! reads.
+//! the two motion styles, [`wake`] the callback a worker uses to ask for a
+//! frame, and [`push`] the answer a caller outside the process reads.
 //!
 //! The constants below are the shared policy of both views, so no view tunes
 //! a speed or a dimness of its own.
@@ -39,6 +39,7 @@ pub mod rotate;
 pub mod scene;
 pub mod theme;
 pub mod tween;
+pub mod wake;
 
 use crate::draw::Color;
 

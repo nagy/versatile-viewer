@@ -612,7 +612,9 @@ their logical size on a HiDPI display. Four window actions travel back through `
 (`set_title`, `grab_pointer`, `release_pointer`, `place_pointer`), so the viewer
 never holds a window. `viewer::Event` is the input vocabulary. A host maps its
 own toolkit into it, and the held keys, the capture rule and the focus drop stay
-inside.
+inside. The host owns the frame clock too: `viewer.set_wake` wakes its event loop
+when a worker lands, `viewer.needs_continuous` and `viewer.next_deadline` tell
+it when another frame is due, and an idle viewer paints no frame.
 
 `cargo run --example viewer_host -- <path>` is a working host for the library
 path. It owns the window, the surface and the swapchain, and it gives the viewer
@@ -641,7 +643,7 @@ container, pane).
 |`VV_CACHE=0`|do not read or write the thumbnail cache under `$XDG_CACHE_HOME`|
 |`VV_MAP_ATTRIBUTION=0`|hide the map's OpenMapTiles and OpenStreetMap credit label|
 |`VV_CONVERTERS=`|path to one rule table; when set, skip the user and system files|
-|`VV_PRESENT=`|swapchain present mode: `fifo` (default), `relaxed`, `mailbox`, `immediate`|
+|`VV_PRESENT=`|swapchain present mode: `mailbox` (default), `fifo`, `relaxed`, `immediate`; unsupported modes fall back to `fifo`|
 |`VV_PAN_DRAG_SPEED=`|picture pixels per unit of drag travel (default 1.0, range 0.05..=16)|
 |`VV_PAGE_GLIDE=`|ease of a page step in milliseconds (default 50, range 0..=500; `0` lands the step at once)|
 

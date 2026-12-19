@@ -31,6 +31,7 @@ use std::{
 
 use derive_more::{Display, Error, From};
 use jxl_oxide::{InitializeResult, JxlImage};
+use vv_core::wake::Wake;
 
 use crate::{
     DecodedImage, blurbg, cap_texture_side,
@@ -158,7 +159,7 @@ impl Loader {
         preview_px: PreviewPx,
         uploader: &Option<Uploader>,
     ) -> Loader {
-        Self::start_plane(surface.into(), 0, preview_px, uploader)
+        Self::start_plane(surface.into(), 0, preview_px, uploader, Wake::default())
     }
 
     /// Start the worker for one plane of `surface`, of which [`Self::start`] is
@@ -175,6 +176,7 @@ impl Loader {
         plane: usize,
         preview_px: PreviewPx,
         uploader: &Option<Uploader>,
+        wake: Wake,
     ) -> Loader {
         let (tx, rx) = channel();
         let cancel = Arc::new(AtomicBool::new(false));
@@ -184,6 +186,10 @@ impl Loader {
         let blur = blurbg::Config::from_env_if_enabled();
         let uploader = uploader.clone();
         std::thread::spawn(move || {
+            let sink = Sink {
+                tx: &tx,
+                wake: &wake,
+            };
             // One span for the worker body, so every event a stream emits names
             // the decode it belongs to and not the frame that drained it.
             // The level is ERROR because a default run only shows the upload
@@ -195,19 +201,15 @@ impl Loader {
                 surface.as_ref(),
                 plane,
                 &worker_cancel,
-                &tx,
+                &sink,
                 blur,
                 preview_px,
                 uploader.as_ref(),
             ) {
-                Ok(Some(msg)) => {
-                    let _ = tx.send(Ok(msg));
-                }
+                Ok(Some(msg)) => sink.send(Ok(msg)),
                 // Cancelled: send nothing, just drop the channel.
                 Ok(None) => {}
-                Err(err) => {
-                    let _ = tx.send(Err(err));
-                }
+                Err(err) => sink.send(Err(err)),
             }
         });
         Loader { cancel, rx }
@@ -226,16 +228,30 @@ impl Drop for Loader {
     }
 }
 
+/// The loader answer channel and the host wake it rings after a send.
+struct Sink<'a> {
+    tx: &'a Sender<Result<DecodeMsg, LoadError>>,
+    wake: &'a Wake,
+}
+
+impl Sink<'_> {
+    fn send(&self, msg: Result<DecodeMsg, LoadError>) {
+        if self.tx.send(msg).is_ok() {
+            self.wake.wake();
+        }
+    }
+}
+
 /// The worker body.
 ///
 /// `Ok(Some(msg))` is a terminal success (`Done`), and `Ok(None)` means the
 /// worker stopped and sends nothing.
-/// Any other progress (`Header`, `Preview`) goes out through `tx` directly
+/// Any other progress (`Header`, `Preview`) goes out through `sink` directly
 fn stream(
     surface: &dyn Surface,
     plane: usize,
     cancel: &AtomicBool,
-    tx: &Sender<Result<DecodeMsg, LoadError>>,
+    sink: &Sink<'_>,
     blur: Option<blurbg::Config>,
     preview_px: PreviewPx,
     uploader: Option<&Uploader>,
@@ -246,7 +262,7 @@ fn stream(
         && let Some(mut source) = surface.progressive()?
     {
         // JPEG XL: the byte stream carries progressive previews.
-        return stream_jxl(source.as_mut(), cancel, tx, blur, preview_px, uploader);
+        return stream_jxl(source.as_mut(), cancel, sink, blur, preview_px, uploader);
     }
 
     // Dimensions first, so the view fits the plane before the render lands.
@@ -255,14 +271,14 @@ fn stream(
         ImgW::new(info.w.ceil() as u32),
         ImgH::new(info.h.ceil() as u32),
     );
-    let _ = tx.send(Ok(DecodeMsg::Header { width, height }));
+    sink.send(Ok(DecodeMsg::Header { width, height }));
 
     // A book holds every page in one plane, so a whole-plane render interprets
     // every page and its cost grows with the page count: render the spread the
     // fit frames first, and let the coarse whole-book render follow as the
     // zoom-out fallback.
     if surface.spread_count() > 0 {
-        return stream_book(surface, plane, info, tx, blur, preview_px, uploader);
+        return stream_book(surface, plane, info, sink, blur, preview_px, uploader);
     }
 
     // A slow rasterizer sends a cheap low-res render first.
@@ -275,7 +291,7 @@ fn stream(
             && let Ok(preview) = surface.render(View::whole(plane, scale))
         {
             let blur = blur.map(|config| config.blur(&preview));
-            let _ = tx.send(Ok(DecodeMsg::Preview {
+            sink.send(Ok(DecodeMsg::Preview {
                 frame: ready(preview, uploader),
                 blur,
                 patch: None,
@@ -306,7 +322,7 @@ fn stream_book(
     surface: &dyn Surface,
     plane: usize,
     info: crate::surface::Size,
-    tx: &Sender<Result<DecodeMsg, LoadError>>,
+    sink: &Sink<'_>,
     blur: Option<blurbg::Config>,
     preview_px: PreviewPx,
     uploader: Option<&Uploader>,
@@ -325,7 +341,7 @@ fn stream_book(
             let used = (image.width().raw() as f32 / spread.width().max(1.0))
                 .max(image.height().raw() as f32 / spread.height().max(1.0));
             if used.is_finite() && used > 0.0 {
-                let _ = tx.send(Ok(DecodeMsg::Preview {
+                sink.send(Ok(DecodeMsg::Preview {
                     frame: ready(image, uploader),
                     blur: None,
                     patch: Some(region::Patch::new(spread, used)),
@@ -353,7 +369,7 @@ fn stream_book(
 fn stream_jxl(
     source: &mut dyn ChunkSource,
     cancel: &AtomicBool,
-    tx: &Sender<Result<DecodeMsg, LoadError>>,
+    sink: &Sink<'_>,
     blur: Option<blurbg::Config>,
     preview_px: PreviewPx,
     uploader: Option<&Uploader>,
@@ -393,7 +409,7 @@ fn stream_jxl(
                             width: ImgW::new(img.width()),
                             height: ImgH::new(img.height()),
                         };
-                        let _ = tx.send(Ok(msg));
+                        sink.send(Ok(msg));
                         image = Some(img);
                     }
                 }
@@ -421,7 +437,7 @@ fn stream_jxl(
                     // per preview.
                     let image = downscale_rgba(image, LongSide::new(preview_px.raw()));
                     let blur = blur.map(|config| config.blur(&image));
-                    let _ = tx.send(Ok(DecodeMsg::Preview {
+                    sink.send(Ok(DecodeMsg::Preview {
                         frame: ready(image, uploader),
                         blur,
                         patch: None,

@@ -27,7 +27,11 @@
 //! pipeline exists; a host that composites the viewer into a scene of its own
 //! samples the same texture with its own pipeline instead.
 
-use std::{path::Path, sync::Arc, time::Instant};
+use std::{
+    path::Path,
+    sync::Arc,
+    time::{Duration, Instant},
+};
 
 use anyhow::{Context, Result, bail};
 use vv_core::draw::Vec2;
@@ -38,7 +42,7 @@ use winit::platform::x11::WindowAttributesExtX11 as _;
 use winit::{
     application::ApplicationHandler,
     event::{DeviceEvent, DeviceId, WindowEvent},
-    event_loop::{ActiveEventLoop, EventLoop},
+    event_loop::{ActiveEventLoop, ControlFlow, EventLoop, EventLoopProxy},
     keyboard::PhysicalKey,
     window::{CursorGrabMode, Window, WindowId},
 };
@@ -49,8 +53,10 @@ fn main() -> Result<()> {
     };
     // The launch runs before the window exists: a picture sizes its own window.
     let launch = Launch::open(Path::new(&path), false)?;
-    let event_loop = EventLoop::new().context("cannot create the event loop")?;
-    let mut host = HostApp::new(launch);
+    let mut builder = EventLoop::<()>::with_user_event();
+    let event_loop = builder.build().context("cannot create the event loop")?;
+    let proxy = event_loop.create_proxy();
+    let mut host = HostApp::new(launch, proxy);
     event_loop
         .run_app(&mut host)
         .context("the event loop failed")?;
@@ -103,11 +109,15 @@ struct HostApp {
     /// The title the viewer falls back to.
     launch_title: String,
     last_frame: Instant,
+    proxy: EventLoopProxy<()>,
+    idle: bool,
+    next_frame: Option<Instant>,
+    retry: Option<Duration>,
     fatal: Option<anyhow::Error>,
 }
 
 impl HostApp {
-    fn new(launch: Launch) -> Self {
+    fn new(launch: Launch, proxy: EventLoopProxy<()>) -> Self {
         Self {
             size: launch.window_size(),
             launch_title: launch.title().to_string(),
@@ -117,6 +127,10 @@ impl HostApp {
             viewer: None,
             target: None,
             last_frame: Instant::now(),
+            proxy,
+            idle: false,
+            next_frame: None,
+            retry: None,
             fatal: None,
         }
     }
@@ -130,8 +144,77 @@ impl HostApp {
         viewer.handle_event(event, &mut host);
     }
 
+    /// Ask for a frame now, as an input event or a worker wake does.
+    fn wake(&mut self) {
+        if self.idle {
+            self.last_frame = Instant::now();
+            self.idle = false;
+        }
+        self.next_frame = None;
+        if let Some(window) = &self.window {
+            window.request_redraw();
+        }
+    }
+
+    /// The display's frame interval for pacing continuous animation.
+    fn frame_interval(&self) -> Duration {
+        let Some(mhz) = self
+            .window
+            .as_ref()
+            .and_then(|window| window.current_monitor())
+            .and_then(|monitor| monitor.refresh_rate_millihertz())
+            .filter(|&mhz| mhz > 0)
+        else {
+            return Duration::from_millis(16);
+        };
+        Duration::from_secs_f64(1000.0 / f64::from(mhz))
+    }
+
+    /// Schedule the next frame, or go idle until an event or worker wake.
+    fn schedule_next(&mut self) {
+        let now = Instant::now();
+        if let Some(delay) = self.retry.take() {
+            self.idle = false;
+            self.next_frame = Some(now + delay);
+            return;
+        }
+        let Some(viewer) = self.viewer.as_ref() else {
+            self.idle = true;
+            self.next_frame = None;
+            return;
+        };
+        let continuous = viewer.needs_continuous();
+        let paced = matches!(
+            self.gpu.as_ref().map(Gpu::present),
+            Some(wgpu::PresentMode::Mailbox)
+        );
+        if continuous && !paced {
+            self.idle = false;
+            self.next_frame = None;
+            if let Some(window) = &self.window {
+                window.request_redraw();
+            }
+            return;
+        }
+        let mut deadline = viewer.next_deadline();
+        if continuous {
+            let tick = now + self.frame_interval();
+            deadline = Some(deadline.map_or(tick, |due| due.min(tick)));
+        }
+        if let Some(deadline) = deadline {
+            self.idle = false;
+            self.next_frame = Some(deadline);
+        } else {
+            self.idle = true;
+            self.next_frame = None;
+        }
+    }
+
     /// One frame: the viewer paints the texture, the host blits it and presents.
     fn frame(&mut self) -> Result<()> {
+        self.idle = false;
+        self.next_frame = None;
+        self.retry = None;
         let Some(window) = self.window.clone() else {
             return Ok(());
         };
@@ -174,24 +257,25 @@ impl HostApp {
                 gpu.queue().submit(Some(encoder.finish()));
                 gpu.queue().present(frame);
             }
-            Err(FrameError::Occluded | FrameError::Timeout) => {}
+            Err(FrameError::Occluded | FrameError::Timeout) => {
+                self.retry = Some(Duration::from_millis(50));
+            }
             Err(err) => {
                 if err.needs_reconfigure() {
                     gpu.reconfigure();
                 }
                 eprintln!("viewer host: frame: {err}");
+                self.retry = Some(Duration::from_millis(16));
             }
         }
         result
     }
 }
 
-impl ApplicationHandler for HostApp {
+impl ApplicationHandler<()> for HostApp {
     fn resumed(&mut self, event_loop: &ActiveEventLoop) {
         if self.viewer.is_some() {
-            if let Some(window) = &self.window {
-                window.request_redraw();
-            }
+            self.wake();
             return;
         }
         let Some(launch) = self.launch.take() else {
@@ -238,10 +322,16 @@ impl ApplicationHandler for HostApp {
             self.size,
         );
         viewer.set_scale_factor(window.scale_factor());
+        let proxy = self.proxy.clone();
+        viewer.set_wake(move || {
+            let _ = proxy.send_event(());
+        });
         self.window = Some(Arc::clone(&window));
         self.gpu = Some(gpu);
         self.viewer = Some(viewer);
         self.last_frame = Instant::now();
+        self.idle = false;
+        self.next_frame = None;
         window.request_redraw();
     }
 
@@ -256,8 +346,8 @@ impl ApplicationHandler for HostApp {
                 Ok(()) => {
                     if self.viewer.as_ref().is_some_and(Viewer::quit) {
                         event_loop.exit();
-                    } else if let Some(window) = &self.window {
-                        window.request_redraw();
+                    } else {
+                        self.schedule_next();
                     }
                 }
                 Err(err) => {
@@ -277,11 +367,13 @@ impl ApplicationHandler for HostApp {
                         self.target = Some(target_texture(gpu.device(), gpu.format(), self.size));
                     }
                 }
+                self.wake();
             }
             WindowEvent::ScaleFactorChanged { scale_factor, .. } => {
                 if let Some(viewer) = self.viewer.as_mut() {
                     viewer.set_scale_factor(scale_factor);
                 }
+                self.wake();
             }
             WindowEvent::KeyboardInput {
                 event,
@@ -299,18 +391,33 @@ impl ApplicationHandler for HostApp {
                     synthetic: is_synthetic,
                     text,
                 });
+                self.wake();
             }
             WindowEvent::MouseWheel { delta, .. } => {
                 self.send(Event::Wheel(vv_view::input::notches(delta)));
+                self.wake();
             }
-            WindowEvent::CursorMoved { position, .. } => self.send(Event::Pointer(Vec2::new(
-                position.x as f32,
-                position.y as f32,
-            ))),
+            WindowEvent::CursorMoved { position, .. } => {
+                self.send(Event::Pointer(Vec2::new(
+                    position.x as f32,
+                    position.y as f32,
+                )));
+                if self
+                    .viewer
+                    .as_ref()
+                    .is_some_and(Viewer::needs_pointer_moves)
+                {
+                    self.wake();
+                }
+            }
             WindowEvent::MouseInput { state, button, .. } => {
                 self.send(Event::Button { button, state });
+                self.wake();
             }
-            WindowEvent::Focused(focused) => self.send(Event::Focus(focused)),
+            WindowEvent::Focused(focused) => {
+                self.send(Event::Focus(focused));
+                self.wake();
+            }
             _ => {}
         }
     }
@@ -318,6 +425,29 @@ impl ApplicationHandler for HostApp {
     fn device_event(&mut self, _event_loop: &ActiveEventLoop, _id: DeviceId, event: DeviceEvent) {
         if let DeviceEvent::MouseMotion { delta } = event {
             self.send(Event::Travel(Vec2::new(delta.0 as f32, delta.1 as f32)));
+            if self.viewer.as_ref().is_some_and(Viewer::needs_travel) {
+                self.wake();
+            }
+        }
+    }
+
+    fn user_event(&mut self, _event_loop: &ActiveEventLoop, (): ()) {
+        self.wake();
+    }
+
+    fn about_to_wait(&mut self, event_loop: &ActiveEventLoop) {
+        if let Some(deadline) = self.next_frame {
+            if Instant::now() >= deadline {
+                self.next_frame = None;
+                if let Some(window) = &self.window {
+                    window.request_redraw();
+                }
+                event_loop.set_control_flow(ControlFlow::Wait);
+            } else {
+                event_loop.set_control_flow(ControlFlow::WaitUntil(deadline));
+            }
+        } else {
+            event_loop.set_control_flow(ControlFlow::Wait);
         }
     }
 }

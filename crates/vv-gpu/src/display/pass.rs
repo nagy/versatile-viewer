@@ -15,6 +15,8 @@ use std::{
     time::Instant,
 };
 
+use vv_core::wake::Wake;
+
 use super::scene::{
     Ask, Decision, Encoder, InlineEncode, Painted, Prepared, Request, SceneError, SceneView,
 };
@@ -176,19 +178,27 @@ pub struct DisplayPass {
     state: PassState<SceneView>,
     worker: Option<Worker>,
     building: Option<Receiver<Result<SceneView, SceneError>>>,
+    wake: Wake,
 }
 
 impl Default for DisplayPass {
     fn default() -> Self {
-        Self {
-            state: PassState::new(),
-            worker: None,
-            building: None,
-        }
+        Self::with_wake(Wake::default())
     }
 }
 
 impl DisplayPass {
+    /// Build a pass whose workers wake the host through `wake`.
+    #[must_use]
+    pub fn with_wake(wake: Wake) -> Self {
+        Self {
+            state: PassState::new(),
+            worker: None,
+            building: None,
+            wake,
+        }
+    }
+
     /// Forget the picture on screen, because the view took another picture over.
     ///
     /// The pass keeps painting the encode it holds while a worker writes the next
@@ -321,7 +331,7 @@ impl DisplayPass {
             }
         }
         if self.state.needs_build() {
-            let (building, worker) = ask_for_pass(device, r.uploader());
+            let (building, worker) = ask_for_pass(device, r.uploader(), &self.wake);
             let has_worker = worker.is_some();
             self.building = Some(building);
             self.worker = worker;
@@ -443,6 +453,7 @@ fn composite(r: &mut Renderer, painted: Painted<'_>) -> bool {
 fn ask_for_pass(
     device: &wgpu::Device,
     uploader: Uploader,
+    wake: &Wake,
 ) -> (Receiver<Result<SceneView, SceneError>>, Option<Worker>) {
     let (pass_tx, pass_rx) = mpsc::channel();
     let (ask_tx, ask_rx) = mpsc::channel();
@@ -451,6 +462,7 @@ fn ask_for_pass(
     // ones it draws with either way.
     let (worker_device, worker_uploader) = (device.clone(), uploader.clone());
     let worker_pass_tx = pass_tx.clone();
+    let worker_wake = wake.clone();
     let spawned = thread::Builder::new()
         .name("vv-scene".to_owned())
         .spawn(move || {
@@ -460,11 +472,13 @@ fn ask_for_pass(
                 &worker_pass_tx,
                 &ask_rx,
                 &answer_tx,
+                &worker_wake,
             );
         });
     if let Err(err) = spawned {
         tracing::warn!(err = %err, "display list worker");
         build_pass(device, uploader, &pass_tx);
+        wake.wake();
         return (pass_rx, None);
     }
     (
@@ -487,6 +501,7 @@ fn serve_pass(
     pass_tx: &Sender<Result<SceneView, SceneError>>,
     asks: &Receiver<Ask>,
     answers: &Sender<Prepared>,
+    wake: &Wake,
 ) {
     let started = Instant::now();
     let built = SceneView::new(device, uploader);
@@ -499,26 +514,37 @@ fn serve_pass(
             tracing::warn!(err = %err, "display list build");
             // A dropped receiver means the run ended while the build ran, and
             // the failure goes with this answer.
-            let _ = pass_tx.send(Err(err));
+            if pass_tx.send(Err(err)).is_ok() {
+                wake.wake();
+            }
             return;
         }
     };
     let Some(mut encoder) = view.take_encoder() else {
         return;
     };
-    if pass_tx.send(Ok(view)).is_err() {
+    if pass_tx.send(Ok(view)).is_ok() {
+        wake.wake();
+    } else {
         return;
     }
-    serve_encodes(&mut encoder, asks, answers);
+    serve_encodes(&mut encoder, asks, answers, wake);
 }
 
 /// Encode every frame the pass asks for, until the frame loop drops its end.
-fn serve_encodes(encoder: &mut Encoder, asks: &Receiver<Ask>, answers: &Sender<Prepared>) {
+fn serve_encodes(
+    encoder: &mut Encoder,
+    asks: &Receiver<Ask>,
+    answers: &Sender<Prepared>,
+    wake: &Wake,
+) {
     while let Ok(ask) = asks.recv() {
         let started = Instant::now();
         let prepared = ask.prepare(encoder);
         tracing::debug!(ms = ms_since(started), "display list encode");
-        if answers.send(prepared).is_err() {
+        if answers.send(prepared).is_ok() {
+            wake.wake();
+        } else {
             break;
         }
     }

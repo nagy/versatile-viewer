@@ -32,6 +32,7 @@ use vv_core::{
     camera::Camera,
     dim::{PlaneSize, SurfaceSize, WindowSize, WindowVector},
     region,
+    wake::Wake,
 };
 use vv_source::map::{ATTRIBUTION_TEXT, Map, TileKey, screen_label};
 use winit::keyboard::KeyCode;
@@ -273,6 +274,12 @@ impl MapView {
     /// Open a view over `map` at its archive center.
     #[must_use]
     pub fn new(map: Map) -> Self {
+        Self::new_with_wake(map, Wake::default())
+    }
+
+    /// Open a view whose workers wake the host through `wake`.
+    #[must_use]
+    pub fn new_with_wake(map: Map, wake: Wake) -> Self {
         let home = map.home();
         let scale = 2_f64.powf(home.zoom + 1.0);
         let mut camera = Camera::new(PlaneSize::new(256.0, 256.0), scale);
@@ -280,7 +287,7 @@ impl MapView {
         camera.target_center = home.center;
         camera.scale = scale;
         camera.target_scale = camera.scale;
-        let scene_worker = spawn_scene_worker(map.clone());
+        let scene_worker = spawn_scene_worker(map.clone(), wake.clone());
         let credit_enabled = map_attribution(std::env::var(CREDIT_ENV).ok().as_deref());
         let credit = if credit_enabled {
             credit_label(1.0)
@@ -305,9 +312,9 @@ impl MapView {
             rotation_anchor: None,
             list: None,
             labels: None,
-            label_pass: DisplayPass::default(),
+            label_pass: DisplayPass::with_wake(wake.clone()),
             credit,
-            credit_pass: DisplayPass::default(),
+            credit_pass: DisplayPass::with_wake(wake),
             scene_worker,
             epoch: 0,
             asked: None,
@@ -321,6 +328,27 @@ impl MapView {
     #[must_use]
     pub const fn quit(&self) -> bool {
         self.quit
+    }
+
+    /// Whether the camera ease or a held pan key still moves the map.
+    #[must_use]
+    pub fn is_animating(&self, input: &Input) -> bool {
+        !self.camera.settled()
+            || self.zoom_anchor.is_some()
+            || self.ease_bounds.is_some()
+            || held(
+                input,
+                &[
+                    KeyCode::KeyH,
+                    KeyCode::KeyL,
+                    KeyCode::KeyK,
+                    KeyCode::KeyJ,
+                    KeyCode::ArrowLeft,
+                    KeyCode::ArrowRight,
+                    KeyCode::ArrowUp,
+                    KeyCode::ArrowDown,
+                ],
+            )
     }
 
     /// Record the current window size for input anchors.
@@ -1003,7 +1031,7 @@ impl MapView {
 ///
 /// It coalesces queued requests down to the newest one, so a fast wheel or pan
 /// never builds lists the view has already left.
-fn spawn_scene_worker(map: Map) -> Option<SceneWorker> {
+fn spawn_scene_worker(map: Map, wake: Wake) -> Option<SceneWorker> {
     let (ask_tx, ask_rx) = mpsc::channel::<SceneAsk>();
     let (answer_tx, answer_rx) = mpsc::channel::<SceneAnswer>();
     let spawned = thread::Builder::new()
@@ -1043,6 +1071,7 @@ fn spawn_scene_worker(map: Map) -> Option<SceneWorker> {
                 if answer_tx.send(answer).is_err() {
                     break;
                 }
+                wake.wake();
             }
         });
     match spawned {

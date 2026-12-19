@@ -54,19 +54,24 @@ use winit::platform::x11::WindowAttributesExtX11 as _;
 use winit::{
     application::ApplicationHandler,
     event::{DeviceEvent, DeviceId, WindowEvent},
-    event_loop::{ActiveEventLoop, EventLoop},
+    event_loop::{ActiveEventLoop, ControlFlow, EventLoop, EventLoopProxy},
     keyboard::PhysicalKey,
     raw_window_handle::{HasWindowHandle as _, RawWindowHandle},
     window::{CursorGrabMode, Window, WindowId},
 };
 
-/// How long a frame sleeps when the window is off screen.
+/// How often a hidden window polls its map state.
 ///
-/// Fifo paces a visible window, and a frame that paints nothing has nothing to
-/// pace, so without this pause the loop would read the map state and ask for
-/// another frame as fast as the core allows. Twenty wakeups a second cost one X
+/// A hidden window paints nothing, so no frame wakes on its own; the poll is
+/// what notices a window manager returning it. Twenty reads a second cost one X
 /// round trip each and keep the return of the window immediate.
 const HIDDEN_PAUSE: Duration = Duration::from_millis(50);
+
+/// The frame interval when the monitor names no refresh rate.
+const FALLBACK_FRAME_INTERVAL: Duration = Duration::from_millis(16);
+
+/// How long a frame waits before retrying an acquire error.
+const RETRY_PAUSE: Duration = Duration::from_millis(16);
 
 /// How long one tool call waits for its picture.
 ///
@@ -107,6 +112,7 @@ impl Pane {
 /// channel travels inside it.
 struct Bridge {
     tx: mpsc::Sender<Push>,
+    proxy: EventLoopProxy<()>,
 }
 
 impl Bridge {
@@ -118,7 +124,9 @@ impl Bridge {
     fn send(&self, push: Push) -> Result<(), String> {
         self.tx
             .send(push)
-            .map_err(|_| "the viewer stopped".to_owned())
+            .map_err(|_| "the viewer stopped".to_owned())?;
+        let _ = self.proxy.send_event(());
+        Ok(())
     }
 }
 
@@ -290,11 +298,27 @@ struct App {
     obscured: bool,
     /// The requests a tool call queued for the view.
     pushes: mpsc::Receiver<Push>,
+    /// The event-loop handle workers and the MCP bridge wake the loop with.
+    proxy: EventLoopProxy<()>,
+    /// No frame, worker wake or timer is pending; a new input starts a fresh
+    /// frame clock so its ease begins at zero.
+    idle: bool,
+    /// The next timer-driven frame (an animation tick, a crop debounce or a
+    /// hidden-window poll).
+    next_frame: Option<Instant>,
+    /// A non-fatal swapchain acquire error asks for another frame after this
+    /// pause.
+    retry: Option<Duration>,
 }
 
 impl App {
     /// Hold the launch result until the window exists.
-    fn new(launch: Launch, pane: Pane, pushes: mpsc::Receiver<Push>) -> Self {
+    fn new(
+        launch: Launch,
+        pane: Pane,
+        pushes: mpsc::Receiver<Push>,
+        proxy: EventLoopProxy<()>,
+    ) -> Self {
         let (size, launch_title) = (launch.window_size(), launch.title().to_string());
         Self {
             window: None,
@@ -313,6 +337,10 @@ impl App {
             hidden: false,
             obscured: false,
             pushes,
+            proxy,
+            idle: false,
+            next_frame: None,
+            retry: None,
         }
     }
 
@@ -342,12 +370,94 @@ impl App {
         viewer.handle_event(event, &mut host);
     }
 
+    /// Ask for a frame now, as an input event or a worker wake does.
+    ///
+    /// A frame after an idle gap starts a fresh clock, so a newly pressed key
+    /// eases from where the picture stands instead of jumping by the idle
+    /// seconds. Animation ticks and timers keep the running clock.
+    fn wake(&mut self) {
+        if !self.started {
+            return;
+        }
+        if self.idle {
+            self.last_frame = Instant::now();
+            self.idle = false;
+        }
+        self.next_frame = None;
+        if let Some(window) = &self.window {
+            window.request_redraw();
+        }
+    }
+
+    /// The display's frame interval, for pacing continuous animation under a
+    /// present mode that does not block on refresh.
+    fn frame_interval(&self) -> Duration {
+        let Some(mhz) = self
+            .window
+            .as_ref()
+            .and_then(|window| window.current_monitor())
+            .and_then(|monitor| monitor.refresh_rate_millihertz())
+            .filter(|&mhz| mhz > 0)
+        else {
+            return FALLBACK_FRAME_INTERVAL;
+        };
+        Duration::from_secs_f64(1000.0 / f64::from(mhz))
+    }
+
+    /// Schedule the next frame after one just painted, or go idle.
+    fn schedule_next(&mut self) {
+        let now = Instant::now();
+        let Some(viewer) = self.viewer.as_ref() else {
+            self.idle = true;
+            self.next_frame = None;
+            return;
+        };
+        if self.hidden || self.occluded {
+            self.idle = false;
+            self.next_frame = Some(now + HIDDEN_PAUSE);
+            return;
+        }
+        if let Some(delay) = self.retry.take() {
+            self.idle = false;
+            self.next_frame = Some(now + delay);
+            return;
+        }
+        let continuous = viewer.needs_continuous();
+        let paced = matches!(
+            self.gpu.as_ref().map(Gpu::present),
+            Some(wgpu::PresentMode::Mailbox)
+        );
+        if continuous && !paced {
+            self.idle = false;
+            self.next_frame = None;
+            if let Some(window) = &self.window {
+                window.request_redraw();
+            }
+            return;
+        }
+        let mut deadline = viewer.next_deadline();
+        if continuous {
+            let tick = now + self.frame_interval();
+            deadline = Some(deadline.map_or(tick, |due| due.min(tick)));
+        }
+        if let Some(deadline) = deadline {
+            self.idle = false;
+            self.next_frame = Some(deadline);
+        } else {
+            self.idle = true;
+            self.next_frame = None;
+        }
+    }
+
     /// Run one frame: take the swapchain image, let the viewer paint it, and
     /// present it.
     ///
     /// The acquire and the present belong to the host that owns the surface and
     /// the batch to the viewer, which paints into any texture view.
     fn frame(&mut self) -> Result<()> {
+        self.idle = false;
+        self.next_frame = None;
+        self.retry = None;
         let Some(window) = self.window.clone() else {
             return Ok(());
         };
@@ -403,11 +513,13 @@ impl App {
                 // skips the frame, so a resize never kills the window.
                 if err.needs_reconfigure() {
                     gpu.reconfigure();
+                    self.retry = Some(RETRY_PAUSE);
                 } else if matches!(err, FrameError::Occluded | FrameError::Timeout) {
                     // No image came out: the loop paces itself instead of spinning.
                     self.occluded = true;
                 } else {
                     tracing::warn!(err = %err, "frame");
+                    self.retry = Some(RETRY_PAUSE);
                 }
                 Ok(())
             }
@@ -456,12 +568,10 @@ fn x11_window(window: &Window) -> Option<u32> {
     }
 }
 
-impl ApplicationHandler for App {
+impl ApplicationHandler<()> for App {
     fn resumed(&mut self, event_loop: &ActiveEventLoop) {
         if self.started {
-            if let Some(window) = &self.window {
-                window.request_redraw();
-            }
+            self.wake();
             return;
         }
         let Some(launch) = self.launch.take() else {
@@ -520,6 +630,10 @@ impl ApplicationHandler for App {
             self.size,
         );
         viewer.set_scale_factor(window.scale_factor());
+        let proxy = self.proxy.clone();
+        viewer.set_wake(move || {
+            let _ = proxy.send_event(());
+        });
         self.window = Some(Arc::clone(&window));
         self.gpu = Some(gpu);
         self.viewer = Some(viewer);
@@ -550,6 +664,8 @@ impl ApplicationHandler for App {
         tracing::debug!(scale_factor = window.scale_factor(), "window");
         self.started = true;
         self.last_frame = Instant::now();
+        self.idle = false;
+        self.next_frame = None;
         window.request_redraw();
     }
 
@@ -565,14 +681,8 @@ impl ApplicationHandler for App {
                 Ok(()) => {
                     if self.viewer.as_ref().is_some_and(Viewer::quit) {
                         event_loop.exit();
-                    } else if let Some(window) = &self.window {
-                        // A hidden window paints nothing, so the loop sleeps.
-                        if self.hidden || self.occluded {
-                            std::thread::sleep(HIDDEN_PAUSE);
-                        }
-                        // A continuous loop, as the ramps and the eases need: a
-                        // held key or a running ease draws the next frame.
-                        window.request_redraw();
+                    } else {
+                        self.schedule_next();
                     }
                 }
                 Err(err) => {
@@ -587,6 +697,7 @@ impl ApplicationHandler for App {
                 if let Some(window) = &self.window {
                     self.size = window.inner_size().into();
                 }
+                self.wake();
             }
             WindowEvent::ScaleFactorChanged { scale_factor, .. } => {
                 if let Some(viewer) = self.viewer.as_mut() {
@@ -598,6 +709,7 @@ impl ApplicationHandler for App {
                         gpu.resize(self.size.0, self.size.1);
                     }
                 }
+                self.wake();
             }
             WindowEvent::KeyboardInput {
                 event,
@@ -615,19 +727,39 @@ impl ApplicationHandler for App {
                     synthetic: is_synthetic,
                     text,
                 });
+                self.wake();
             }
-            WindowEvent::MouseWheel { delta, .. } => self.send(Event::Wheel(input::notches(delta))),
-            WindowEvent::CursorMoved { position, .. } => self.send(Event::Pointer(Vec2::new(
-                position.x as f32,
-                position.y as f32,
-            ))),
+            WindowEvent::MouseWheel { delta, .. } => {
+                self.send(Event::Wheel(input::notches(delta)));
+                self.wake();
+            }
+            WindowEvent::CursorMoved { position, .. } => {
+                self.send(Event::Pointer(Vec2::new(
+                    position.x as f32,
+                    position.y as f32,
+                )));
+                if self
+                    .viewer
+                    .as_ref()
+                    .is_some_and(Viewer::needs_pointer_moves)
+                {
+                    self.wake();
+                }
+            }
             WindowEvent::MouseInput { state, button, .. } => {
                 self.send(Event::Button { button, state });
+                self.wake();
             }
-            WindowEvent::Focused(focused) => self.send(Event::Focus(focused)),
+            WindowEvent::Focused(focused) => {
+                self.send(Event::Focus(focused));
+                self.wake();
+            }
             // The X server says the window covers no pixel: it stays mapped, and
             // a window manager above it hides it whole.
-            WindowEvent::Occluded(obscured) => self.obscured = obscured,
+            WindowEvent::Occluded(obscured) => {
+                self.obscured = obscured;
+                self.wake();
+            }
             _ => {}
         }
     }
@@ -637,6 +769,29 @@ impl ApplicationHandler for App {
             // The raw travel of the device: no pointer acceleration and no
             // desktop scale, which the view reads for a drag.
             self.send(Event::Travel(Vec2::new(delta.0 as f32, delta.1 as f32)));
+            if self.viewer.as_ref().is_some_and(Viewer::needs_travel) {
+                self.wake();
+            }
+        }
+    }
+
+    fn user_event(&mut self, _event_loop: &ActiveEventLoop, (): ()) {
+        self.wake();
+    }
+
+    fn about_to_wait(&mut self, event_loop: &ActiveEventLoop) {
+        if let Some(deadline) = self.next_frame {
+            if Instant::now() >= deadline {
+                self.next_frame = None;
+                if let Some(window) = &self.window {
+                    window.request_redraw();
+                }
+                event_loop.set_control_flow(ControlFlow::Wait);
+            } else {
+                event_loop.set_control_flow(ControlFlow::WaitUntil(deadline));
+            }
+        } else {
+            event_loop.set_control_flow(ControlFlow::Wait);
         }
     }
 }
@@ -723,8 +878,14 @@ fn main() -> Result<()> {
     // A run without `--mcp` keeps the sender dropped, so the drain never sees a
     // request.
     let (push_tx, push_rx) = mpsc::channel();
+    let mut builder = EventLoop::<()>::with_user_event();
+    let event_loop = builder.build().context("cannot create the event loop")?;
+    let proxy = event_loop.create_proxy();
     if cli.mcp {
-        start_mcp(Bridge { tx: push_tx })?;
+        start_mcp(Bridge {
+            tx: push_tx,
+            proxy: proxy.clone(),
+        })?;
     }
     let pane = match cli.wid {
         Some(wid) => Pane::Embedded(wid),
@@ -737,8 +898,7 @@ fn main() -> Result<()> {
         }
         (None, None) => Launch::blank(pane.shows_grid()),
     };
-    let event_loop = EventLoop::new().context("cannot create the event loop")?;
-    let mut app = App::new(launch, pane, push_rx);
+    let mut app = App::new(launch, pane, push_rx, proxy);
     event_loop
         .run_app(&mut app)
         .context("the event loop failed")?;

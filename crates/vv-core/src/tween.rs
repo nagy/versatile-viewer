@@ -22,6 +22,13 @@ pub struct Ramp {
 }
 
 impl Ramp {
+    /// Whether the ramp carries any speed left, whether it is still easing in
+    /// or out.
+    #[must_use]
+    pub fn is_active(self) -> bool {
+        self.level > 0.0
+    }
+
     /// Advance one frame and return this frame's speed weight, 0.0 to 1.0.
     ///
     /// `dt` is the frame time in seconds and `ramp` the time a full ease-in or
@@ -101,6 +108,19 @@ mod tests {
         let ramp = Duration::from_millis(180);
         assert!(r.tick(false, 0.016, ramp) <= 0.0);
         assert!(r.tick(false, 0.016, ramp) <= 0.0);
+        assert!(!r.is_active());
+    }
+
+    #[test]
+    fn a_ramp_stays_active_until_it_eases_out() {
+        let mut r = Ramp::default();
+        let ramp = Duration::from_millis(200);
+        assert!(r.tick(true, 0.05, ramp) > 0.0);
+        assert!(r.is_active());
+        assert!(r.tick(false, 0.025, ramp) > 0.0);
+        assert!(r.is_active());
+        assert!(r.tick(false, 0.2, ramp) <= 0.0);
+        assert!(!r.is_active());
     }
 
     #[test]

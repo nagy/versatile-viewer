@@ -39,10 +39,11 @@
 use std::{
     path::Path,
     sync::mpsc::{Receiver, Sender, channel},
-    time::Instant,
+    time::{Duration, Instant},
 };
 
 use anyhow::Result;
+use vv_core::wake::Wake;
 use winit::{
     event::{ElementState, MouseButton},
     keyboard::KeyCode,
@@ -466,6 +467,15 @@ pub struct Viewer {
     /// The seconds since the viewer started, summed from the frame times the host
     /// reports.
     elapsed: f64,
+    /// The last frame was the first at a new window size.
+    ///
+    /// Resize work is deferred to the next frame: `refresh_plane` waits out a
+    /// drag and a display-list pass places its old paint for the moving window.
+    /// The host asks for that next frame at once, even when nothing else is
+    /// animating.
+    resize_followup: bool,
+    /// The callback every async worker calls when its answer is ready.
+    wake: Wake,
 }
 
 /// The window and time facts of one frame, shared by its stages.
@@ -502,6 +512,7 @@ impl Viewer {
         let launch_title = launch.title.clone();
         let label = launch.label.clone();
         let (pushed_tx, pushed_rx) = channel();
+        let wake = Wake::default();
         let mut viewer = Self {
             device,
             queue,
@@ -551,13 +562,14 @@ impl Viewer {
                 crop_quiet_at: Instant::now(),
                 crop_tx,
                 crop_rx,
+                wake: wake.clone(),
                 scene: None,
                 scene_box: None,
                 asked_box: None,
                 scene_wanted: false,
                 scene_pending: false,
             },
-            scene_pass: DisplayPass::default(),
+            scene_pass: DisplayPass::with_wake(wake.clone()),
             grid: None,
             map: None,
             map_title: None,
@@ -580,6 +592,8 @@ impl Viewer {
             pushed_tx,
             pushed_rx,
             elapsed: 0.0,
+            resize_followup: false,
+            wake,
         };
         viewer.start_launch(launch, size);
         viewer
@@ -603,6 +617,122 @@ impl Viewer {
         if let Some(map) = self.map.as_mut() {
             map.set_scale_factor(factor);
         }
+    }
+
+    /// Install the callback every async worker calls when its answer is ready.
+    ///
+    /// The host wakes its event loop there and asks for one frame. A host with
+    /// no event loop leaves the callback unset, and workers stay polled through
+    /// [`Viewer::render`].
+    pub fn set_wake(&self, callback: impl Fn() + Send + Sync + 'static) {
+        self.wake.set(callback);
+    }
+
+    /// Whether a cursor move can change the picture.
+    ///
+    /// The free-pointer `v` region drag reads the pointer position each frame;
+    /// the captured gestures read raw travel instead. A hover over a still
+    /// window therefore asks for no frame.
+    #[must_use]
+    pub fn needs_pointer_moves(&self) -> bool {
+        self.gesture.region_drag.is_some()
+            || self.gesture.capture.pending_restore.is_some()
+            || (self.st.mode == Mode::Grid && self.grid.as_ref().is_some_and(Grid::is_dragging))
+    }
+
+    /// Whether raw pointer travel can change the picture.
+    #[must_use]
+    pub fn needs_travel(&self) -> bool {
+        self.gesture.capture.pointer_captured
+    }
+
+    /// Whether the next frame has to advance an ease, a ramp, a repeat or a
+    /// fade even when no event arrives.
+    #[must_use]
+    pub fn needs_continuous(&self) -> bool {
+        if self.quit {
+            return false;
+        }
+        if self.st.mode != Mode::Map && self.st.blur_bg.as_ref().is_some_and(BlurBg::is_animating) {
+            return true;
+        }
+        if self.gesture.capture.pending_restore.is_some() {
+            return true;
+        }
+        if let Some(map) = self.map.as_ref() {
+            return map.is_animating(&self.input);
+        }
+        if self.st.mode != Mode::Image {
+            return false;
+        }
+        self.image_nav_held()
+            || self
+                .last_win
+                .is_some_and(|win| self.st.is_animating(Vec2::new(win.0, win.1)))
+    }
+
+    /// Whether a held key or mouse button drives a continuous image motion.
+    fn image_nav_held(&self) -> bool {
+        const KEYS: [KeyCode; 16] = [
+            KeyCode::KeyH,
+            KeyCode::KeyJ,
+            KeyCode::KeyK,
+            KeyCode::KeyL,
+            KeyCode::ArrowLeft,
+            KeyCode::ArrowRight,
+            KeyCode::ArrowUp,
+            KeyCode::ArrowDown,
+            KeyCode::KeyN,
+            KeyCode::KeyP,
+            KeyCode::Backspace,
+            KeyCode::Space,
+            KeyCode::Equal,
+            KeyCode::NumpadAdd,
+            KeyCode::Minus,
+            KeyCode::NumpadSubtract,
+        ];
+        KEYS.iter().any(|&key| self.input.is_key_down(key))
+            || self
+                .gesture
+                .zoom_keys
+                .zoom_in_key()
+                .is_some_and(|key| self.input.is_key_down(key))
+            || self
+                .gesture
+                .zoom_keys
+                .zoom_out_key()
+                .is_some_and(|key| self.input.is_key_down(key))
+            || [
+                MouseButton::Back,
+                MouseButton::Forward,
+                MouseButton::Other(8),
+                MouseButton::Other(9),
+            ]
+            .iter()
+            .any(|&button| self.input.is_button_down(button))
+    }
+
+    /// The next wall-clock instant a timer-driven frame is due, or `None` when
+    /// the host can sleep until an event or a worker wake arrives.
+    #[must_use]
+    pub fn next_deadline(&self) -> Option<Instant> {
+        let now = Instant::now();
+        let mut next: Option<Instant> = self.resize_followup.then_some(now);
+        if self.opening {
+            let remaining = OPENING_WAIT - self.elapsed;
+            if remaining > 0.0 {
+                next = Some(now + Duration::from_secs_f64(remaining));
+            }
+        }
+        if self.st.mode == Mode::Image
+            && let Some((w, h)) = self.last_win
+        {
+            let crop = self.st.crop_deadline(now, Vec2::new(w, h));
+            if let Some(crop) = crop {
+                next = Some(next.map_or(crop, |deadline| deadline.min(crop)));
+            }
+        }
+        next
     }
 
     /// Hand the viewer's own keys to the host, or take them back.

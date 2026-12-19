@@ -26,6 +26,7 @@ use std::{
 
 use derive_more::{Display, Error, From};
 use kurbo::{Affine, BezPath, PathEl};
+use vv_core::wake::Wake;
 
 use crate::{
     draw::Color,
@@ -119,6 +120,7 @@ struct Inner {
     cache: Mutex<Cache>,
     tx: Sender<TileMsg>,
     rx: Mutex<Receiver<TileMsg>>,
+    wake: Mutex<Wake>,
 }
 
 /// One open local map.
@@ -207,8 +209,16 @@ impl Map {
                 cache: Mutex::new(Cache::default()),
                 tx,
                 rx: Mutex::new(rx),
+                wake: Mutex::new(Wake::default()),
             }),
         })
+    }
+
+    /// Install the host callback the tile workers call when a decode lands.
+    pub fn set_wake(&self, wake: Wake) {
+        if let Ok(mut slot) = self.inner.wake.lock() {
+            *slot = wake;
+        }
     }
 
     /// The smallest and largest camera zoom this map allows.
@@ -295,6 +305,9 @@ impl Map {
                     Err(err) => Err(err.to_string()),
                 };
                 let _ = inner.tx.send(TileMsg { key, tile });
+                if let Ok(wake) = inner.wake.lock() {
+                    wake.wake();
+                }
             });
         }
     }

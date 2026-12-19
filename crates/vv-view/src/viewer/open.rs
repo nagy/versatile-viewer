@@ -282,6 +282,7 @@ impl Viewer {
 
         let resized = track_resize(&mut self.last_win, win);
         ctx.resized = resized;
+        self.resize_followup = resized;
 
         // A map owns its own tiles, input and title; the picture loader and grid
         // have nothing to drain while it is on screen.
@@ -668,6 +669,32 @@ impl Viewer {
         }
     }
 
+    /// Show a `.pmtiles` launch as a local map.
+    fn start_map(&mut self, map: crate::map::Map, label: String) {
+        map.set_wake(self.wake.clone());
+        let mut view = MapView::new_with_wake(map, self.wake.clone());
+        view.set_scale_factor(self.scale_factor);
+        self.map = Some(view);
+        self.map_title = None;
+        self.st.mode = Mode::Map;
+        self.st.open_id = None;
+        self.st.view_from_grid = None;
+        self.st.loader = None;
+        self.st.view_loading = false;
+        self.st.view_tex = None;
+        self.st.img = Size { w: 0.0, h: 0.0 };
+        self.st.open_box = None;
+        self.st.cell_box = None;
+        self.st.adopt_source(None);
+        self.st.reset_view();
+        if let Some(blur) = self.st.blur_bg.as_mut() {
+            blur.settle();
+        }
+        self.opening = false;
+        self.label = label;
+        self.planes = 1;
+    }
+
     /// Upload the launch frame and start the background passes.
     ///
     /// The decode ran before a window existed, so this is the first moment a texture
@@ -686,23 +713,7 @@ impl Viewer {
             ..
         } = launch;
         if let Some(map) = map {
-            let mut view = MapView::new(map);
-            view.set_scale_factor(self.scale_factor);
-            self.map = Some(view);
-            self.map_title = None;
-            self.st.mode = Mode::Map;
-            self.st.open_id = None;
-            self.st.view_from_grid = None;
-            self.st.loader = None;
-            self.st.view_loading = false;
-            self.st.view_tex = None;
-            self.st.img = Size { w: 0.0, h: 0.0 };
-            self.st.open_box = None;
-            self.st.cell_box = None;
-            self.st.adopt_source(None);
-            self.st.reset_view();
-            self.label = label;
-            self.planes = 1;
+            self.start_map(map, label);
             return;
         }
         self.map = None;
@@ -761,11 +772,13 @@ impl Viewer {
                 0,
                 PreviewPx::new(size.0.max(size.1).max(1)),
                 &Some(self.renderer.uploader()),
+                self.wake.clone(),
             ));
         }
         // The grid listed its directory before the window existed; the decodes and
         // the placeholder pass upload their own textures, so they start here.
         if let Some(grid) = self.grid.as_mut() {
+            grid.set_wake(self.wake.clone());
             grid.start(self.renderer.uploader());
         }
         // A one-image directory skips the grid and jumps straight into that image,
@@ -832,6 +845,7 @@ impl Viewer {
         let uploader = self.renderer.uploader();
         let tx = self.pushed_tx.clone();
         let label = opening.label();
+        let wake = self.wake.clone();
         rayon::spawn(move || {
             let surface = match opening.open() {
                 Ok(surface) => surface,
@@ -870,15 +884,20 @@ impl Viewer {
             };
             let cell_box = surface.page_box(0);
             let source = surface.can_refine().then_some(Arc::clone(&surface));
-            let _ = tx.send(Pushed {
-                texture,
-                source,
-                size,
-                planes,
-                open_box,
-                cell_box,
-                label,
-            });
+            if tx
+                .send(Pushed {
+                    texture,
+                    source,
+                    size,
+                    planes,
+                    open_box,
+                    cell_box,
+                    label,
+                })
+                .is_ok()
+            {
+                wake.wake();
+            }
             let _ = reply.send(Ok(Shown {
                 planes,
                 width: size.w,

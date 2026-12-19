@@ -118,6 +118,7 @@ pub(crate) fn view_state() -> ViewState {
         crop_quiet_at: std::time::Instant::now(),
         crop_tx,
         crop_rx,
+        wake: vv_core::wake::Wake::default(),
         scene: None,
         scene_box: None,
         asked_box: None,
