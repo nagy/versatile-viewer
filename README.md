@@ -154,9 +154,10 @@ it, or the file named by `--style`. The sidecar gives the opening center and
 zoom, background, and the fill and line layers. Symbol layers, glyphs, sprites
 and fill patterns are skipped; labels and icons are not drawn in this cut.
 
-Tile decoding stays off the main thread, and the display-list pass encodes and
-paints vectors off it too. The map paints through that pass, so zooming past the
-archive's deepest tile level stays sharp and no texture is kept per tile. `h j k l` or the arrows pan, a left
+Tile decoding, scene-list styling and assembly, and the display-list encode all
+stay off the main thread, so the frame keeps moving the old list while newer
+tiles decode. The map paints through that pass, so zooming past the archive's
+deepest tile level stays sharp and no texture is kept per tile. `h j k l` or the arrows pan, a left
 drag or a held `f` pans with the captured pointer, an `f` tap toggles fill at the
 cursor, `Shift+f` and the right button free-zoom, the wheel, `+`, `-`, `Space`
 and `Shift+Space` zoom, `g` returns to the archive home, and `q` quits. A

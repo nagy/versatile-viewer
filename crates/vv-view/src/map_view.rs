@@ -13,9 +13,17 @@
 //! ancestor tile until the exact one lands. A discrete zoom eases toward its
 //! target with the anchored point held under the cursor, builds one list at the
 //! target level and scales that list through the frame transform until it lands.
+//! The scene list itself is styled and assembled on a worker, so the frame keeps
+//! moving the old list while new tiles decode and the sharper one is written.
 //! No texture per tile exists.
 
-use std::sync::Arc;
+use std::{
+    sync::{
+        Arc,
+        mpsc::{self, Receiver, Sender},
+    },
+    thread,
+};
 
 use vv_core::{
     camera::Camera,
@@ -118,6 +126,48 @@ struct ZoomAnchor {
 
 type Bounds = (f64, f64, f64, f64);
 
+/// What a scene build was asked for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct SceneKey {
+    range: Range,
+    zoom: u64,
+    origin: (u64, u64),
+}
+
+impl SceneKey {
+    fn new(range: Range, zoom: f64, origin: (f64, f64)) -> Self {
+        Self {
+            range,
+            zoom: zoom.to_bits(),
+            origin: (origin.0.to_bits(), origin.1.to_bits()),
+        }
+    }
+}
+
+struct SceneAsk {
+    epoch: u64,
+    keys: Vec<TileKey>,
+    zoom: f64,
+    origin: (f64, f64),
+}
+
+struct SceneAnswer {
+    epoch: u64,
+    origin: (f64, f64),
+    list: Arc<[Primitive]>,
+}
+
+struct SceneWorker {
+    asks: Sender<SceneAsk>,
+    answers: Receiver<SceneAnswer>,
+}
+
+/// One scene list and the local origin it was built against.
+struct Displayed {
+    list: Arc<[Primitive]>,
+    origin: (f64, f64),
+}
+
 /// One live map: camera, local anchor and the display list it built.
 pub struct MapView {
     map: Map,
@@ -128,9 +178,10 @@ pub struct MapView {
     ease_bounds: Option<Bounds>,
     loaded: Option<Range>,
     visible: Option<Range>,
-    list: Option<Arc<[Primitive]>>,
-    built_zoom: Option<f64>,
-    built_range: Option<Range>,
+    list: Option<Displayed>,
+    scene_worker: Option<SceneWorker>,
+    epoch: u64,
+    asked: Option<SceneKey>,
     dirty: bool,
     reset_pass: bool,
     last_size: (u32, u32),
@@ -147,6 +198,7 @@ impl MapView {
         camera.target_center = home.center;
         camera.scale = scale;
         camera.target_scale = camera.scale;
+        let scene_worker = spawn_scene_worker(map.clone());
         Self {
             map,
             camera,
@@ -160,8 +212,9 @@ impl MapView {
             loaded: None,
             visible: None,
             list: None,
-            built_zoom: None,
-            built_range: None,
+            scene_worker,
+            epoch: 0,
+            asked: None,
             dirty: true,
             reset_pass: true,
             last_size: (1024, 768),
@@ -210,11 +263,30 @@ impl MapView {
         self.anchor.origin = home.center;
         self.zoom_anchor = None;
         self.ease_bounds = None;
+        self.invalidate_scene();
         self.loaded = None;
         self.visible = None;
-        self.built_range = None;
         self.dirty = true;
-        self.reset_pass = true;
+    }
+
+    /// Start a new anchor epoch, so answers built against the previous local
+    /// origin drop while its list keeps drawing until the new one lands.
+    fn invalidate_scene(&mut self) {
+        self.epoch = self.epoch.wrapping_add(1);
+        self.asked = None;
+    }
+
+    /// Show a scene list built against `origin`, forgetting the display pass
+    /// when that origin differs from the list on screen.
+    fn install_scene(&mut self, list: Arc<[Primitive]>, origin: (f64, f64)) {
+        let origin_changed = self.list.as_ref().is_some_and(|shown| {
+            shown.origin.0.to_bits() != origin.0.to_bits()
+                || shown.origin.1.to_bits() != origin.1.to_bits()
+        });
+        if origin_changed {
+            self.reset_pass = true;
+        }
+        self.list = Some(Displayed { list, origin });
     }
 
     /// A window point relative to the window center, in pixels.
@@ -430,8 +502,8 @@ impl MapView {
         let error_px = reach_x.max(reach_y) * scale * f64::from(f32::EPSILON);
         if error_px > ANCHOR_SLACK_PX {
             self.anchor.origin = self.camera.center;
+            self.invalidate_scene();
             self.dirty = true;
-            self.reset_pass = true;
         }
     }
 
@@ -512,19 +584,69 @@ impl MapView {
     /// Rebuild the local display list when the visible range, zoom, anchor or a
     /// tile changed.
     ///
-    /// The style and tile level follow the ease's target, so one glide builds
-    /// one list; the frame transform moves and scales it until the camera lands.
+    /// The style and tile level follow the ease's target, so one glide asks for
+    /// one list; the frame transform moves and scales the old list until the
+    /// worker answers, and the display pass keeps its own last paint until that
+    /// list encodes.
     fn rebuild(&mut self) {
+        self.poll_scene();
         let zoom = self.target_zoom();
         let range = self.range_at(self.last_size, LIST_LEAD);
-        if !self.dirty && self.built_zoom == Some(zoom) && self.built_range == Some(range) {
+        let key = SceneKey::new(range, zoom, self.anchor.origin);
+        if !self.dirty && self.asked == Some(key) {
             return;
         }
-        let keys = range.keys();
-        self.list = Some(self.map.scene(&keys, zoom, self.anchor.origin));
-        self.built_zoom = Some(zoom);
-        self.built_range = Some(range);
+        if let Some(worker) = &self.scene_worker {
+            let ask = SceneAsk {
+                epoch: self.epoch,
+                keys: range.keys(),
+                zoom,
+                origin: self.anchor.origin,
+            };
+            if worker.asks.send(ask).is_ok() {
+                self.asked = Some(key);
+                self.dirty = false;
+                return;
+            }
+            tracing::warn!("map scene worker gone");
+            self.scene_worker = None;
+        }
+        let list = self.map.scene(&range.keys(), zoom, self.anchor.origin);
+        self.install_scene(list, self.anchor.origin);
+        self.asked = Some(key);
         self.dirty = false;
+    }
+
+    /// Install the newest scene list the worker finished in this anchor epoch.
+    fn poll_scene(&mut self) {
+        let Some(worker) = self.scene_worker.as_ref() else {
+            return;
+        };
+        let mut answers = Vec::new();
+        let mut disconnected = false;
+        loop {
+            match worker.answers.try_recv() {
+                Ok(answer) => answers.push(answer),
+                Err(mpsc::TryRecvError::Empty) => break,
+                Err(mpsc::TryRecvError::Disconnected) => {
+                    disconnected = true;
+                    break;
+                }
+            }
+        }
+        if disconnected {
+            tracing::warn!("map scene worker gone");
+            self.scene_worker = None;
+            self.asked = None;
+            return;
+        }
+        if let Some(answer) = answers
+            .into_iter()
+            .rev()
+            .find(|answer| answer.epoch == self.epoch)
+        {
+            self.install_scene(answer.list, answer.origin);
+        }
     }
 
     /// Draw the map: its background, then the held local display list.
@@ -550,13 +672,15 @@ impl MapView {
             self.reset_pass = false;
         }
         let anchor = self.anchor;
-        let Some(list) = self.list.as_ref() else {
+        let Some(displayed) = self.list.as_ref() else {
             return;
         };
+        let list = &displayed.list;
+        let origin = displayed.origin;
         let scale = self.camera.scale as f32;
         let center_local = (
-            anchor.origin.0 + anchor.size.0 / 2.0,
-            anchor.origin.1 + anchor.size.1 / 2.0,
+            origin.0 + anchor.size.0 / 2.0,
+            origin.1 + anchor.size.1 / 2.0,
         );
         let pan = (
             ((center_local.0 - self.camera.center.0) * self.camera.scale) as f32,
@@ -582,6 +706,44 @@ impl MapView {
                 list_box: None,
             },
         );
+    }
+}
+
+/// Start the worker that styles and assembles map scene lists off the frame
+/// thread.
+///
+/// It coalesces queued requests down to the newest one, so a fast wheel or pan
+/// never builds lists the view has already left.
+fn spawn_scene_worker(map: Map) -> Option<SceneWorker> {
+    let (ask_tx, ask_rx) = mpsc::channel::<SceneAsk>();
+    let (answer_tx, answer_rx) = mpsc::channel::<SceneAnswer>();
+    let spawned = thread::Builder::new()
+        .name("vv-map-scene".to_owned())
+        .spawn(move || {
+            while let Ok(mut ask) = ask_rx.recv() {
+                while let Ok(newer) = ask_rx.try_recv() {
+                    ask = newer;
+                }
+                let list = map.scene(&ask.keys, ask.zoom, ask.origin);
+                let answer = SceneAnswer {
+                    epoch: ask.epoch,
+                    origin: ask.origin,
+                    list,
+                };
+                if answer_tx.send(answer).is_err() {
+                    break;
+                }
+            }
+        });
+    match spawned {
+        Ok(_) => Some(SceneWorker {
+            asks: ask_tx,
+            answers: answer_rx,
+        }),
+        Err(err) => {
+            tracing::warn!(err = %err, "map scene worker");
+            None
+        }
     }
 }
 
@@ -718,7 +880,8 @@ mod tests {
         view.handle_input(&input);
         view.update(&idle, (800, 600), 0.016);
         view.rebuild();
-        let frozen = view.built_range.expect("a built range");
+        let asked = view.asked.expect("the glide asks for its list");
+        let (frozen_range, frozen_zoom) = (asked.range, asked.zoom);
         let mut frames = 0;
         loop {
             view.update(&idle, (800, 600), 0.016);
@@ -726,10 +889,81 @@ mod tests {
                 break;
             }
             view.rebuild();
-            assert_eq!(view.built_range, Some(frozen), "frame {frames}");
+            let asked = view.asked.expect("the glide keeps its request");
+            assert_eq!(asked.range, frozen_range, "frame {frames}");
+            assert_eq!(asked.zoom, frozen_zoom, "frame {frames}");
             frames += 1;
         }
         assert!(frames > 1, "the ease spans frames");
+    }
+
+    #[test]
+    fn a_worker_answer_installs_the_list() {
+        let (_dir, map) = test_map();
+        let mut view = MapView::new(map);
+        view.set_window_size((800, 600));
+        let idle = Input::default();
+        view.update(&idle, (800, 600), 0.016);
+        view.rebuild();
+        let mut installed = false;
+        for _ in 0..2000 {
+            view.poll_scene();
+            if view.list.is_some() {
+                installed = true;
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+        assert!(installed, "the worker answer installs a list");
+    }
+
+    #[test]
+    fn a_stale_epoch_answer_is_ignored() {
+        let (_dir, map) = test_map();
+        let mut view = MapView::new(map);
+        let (asks, _ask_rx) = mpsc::channel::<SceneAsk>();
+        let (answers, answer_rx) = mpsc::channel::<SceneAnswer>();
+        view.scene_worker = Some(SceneWorker {
+            asks,
+            answers: answer_rx,
+        });
+        let first: Arc<[Primitive]> = Arc::from(vec![Primitive::PopClip]);
+        answers
+            .send(SceneAnswer {
+                epoch: view.epoch,
+                origin: view.anchor.origin,
+                list: Arc::clone(&first),
+            })
+            .expect("send current answer");
+        view.poll_scene();
+        assert_eq!(view.list.as_ref().expect("installed").list.len(), 1);
+
+        view.invalidate_scene();
+        let stale: Arc<[Primitive]> = Arc::from(Vec::new());
+        answers
+            .send(SceneAnswer {
+                epoch: view.epoch.wrapping_sub(1),
+                origin: view.anchor.origin,
+                list: Arc::clone(&stale),
+            })
+            .expect("send stale answer");
+        view.poll_scene();
+        assert_eq!(
+            view.list.as_ref().expect("old list stays").list.len(),
+            1,
+            "the previous epoch answer drops"
+        );
+
+        let fresh: Arc<[Primitive]> = Arc::from(vec![Primitive::PopClip, Primitive::PopClip]);
+        answers
+            .send(SceneAnswer {
+                epoch: view.epoch,
+                origin: view.anchor.origin,
+                list: fresh,
+            })
+            .expect("send fresh answer");
+        view.poll_scene();
+        assert_eq!(view.list.as_ref().expect("installed").list.len(), 2);
     }
 
     #[test]
