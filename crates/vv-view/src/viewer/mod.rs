@@ -995,7 +995,8 @@ impl Viewer {
         if outcome.recolor_toggle {
             self.recolor = !self.recolor;
             if let Some(map) = self.map.as_mut() {
-                map.set_dark(self.recolor);
+                let dark = !map.is_dark();
+                map.set_dark(dark);
             }
             tracing::debug!(on = self.recolor, "recolor toggled");
         }

@@ -156,9 +156,12 @@ exists: Nix builds it from the pinned upstream style snippets, merging them by
 `order` and keeping the archive's own opening center and zoom, and a dark
 naysayer variant from the same merged document through `nix/vv-dark-style.jq`.
 A source build bakes `VV_DEFAULT_STYLE` and `VV_DEFAULT_DARK_STYLE` at compile
-time when set, and otherwise has no bundled fallback. `Shift+T` switches the
-bundled style between light and dark and recolors pictures with the same
-palette; an explicit `--style` or sidecar style stays untouched. A fixed
+time when set, and otherwise has no bundled fallback. A `.pmtiles` launch starts
+the bundled style in its dark variant when `GTK_THEME` ends in `:dark` (for
+example `Adwaita:dark`); an explicit `--style` or sidecar style stays untouched.
+`Shift+T` switches the bundled style between light and dark and recolors
+pictures with the same palette; its first press on a dark-start map returns the
+map to light. A fixed
 lower-left label credits OpenMapTiles and OpenStreetMap contributors, taking the
 naysayer tan and paper with the dark style; `VV_MAP_ATTRIBUTION=0` hides it for
 local browsing and tests. A

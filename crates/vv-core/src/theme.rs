@@ -143,6 +143,21 @@ const fn channels_and_luma(color: Color) -> [f32; 4] {
     [r, g, b, LUMA[0] * r + LUMA[1] * g + LUMA[2] * b]
 }
 
+/// Whether the desktop currently prefers a dark appearance.
+///
+/// This is the single platform detection point for the framework. The current
+/// heuristic reads `GTK_THEME` and accepts only the `:dark` variant suffix, such
+/// as `Adwaita:dark`. Keeping it here lets a later portal query replace the
+/// heuristic without changing callers.
+#[must_use]
+pub fn system_prefers_dark() -> bool {
+    gtk_theme_is_dark(std::env::var("GTK_THEME").ok().as_deref())
+}
+
+fn gtk_theme_is_dark(theme: Option<&str>) -> bool {
+    theme.is_some_and(|theme| theme.ends_with(":dark"))
+}
+
 #[cfg(test)]
 #[allow(clippy::float_cmp)] // the asserted values are exact divisions by 255
 mod tests {
@@ -152,6 +167,17 @@ mod tests {
     fn the_theme_round_trips_through_its_channels() {
         assert_eq!(THEME.paper, Color::new(0x06, 0x23, 0x29, 255));
         assert_eq!(THEME.ink, Color::new(0xd1, 0xb8, 0x97, 255));
+    }
+
+    #[test]
+    fn gtk_theme_detection_accepts_only_the_dark_variant_suffix() {
+        assert!(gtk_theme_is_dark(Some("Adwaita:dark")));
+        assert!(gtk_theme_is_dark(Some("Breeze:dark")));
+        assert!(!gtk_theme_is_dark(Some("Adwaita")));
+        assert!(!gtk_theme_is_dark(Some("Adwaita:light")));
+        assert!(!gtk_theme_is_dark(Some("Adwaita:Dark")));
+        assert!(!gtk_theme_is_dark(Some("Adwaita-dark")));
+        assert!(!gtk_theme_is_dark(None));
     }
 
     #[test]

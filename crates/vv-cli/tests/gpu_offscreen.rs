@@ -6370,33 +6370,41 @@ fn shift_t_switches_the_bundled_map_style_to_dark() {
         canvas.size,
     );
     let mut host = NullHost;
-    let mut light = false;
+    let light = [242, 239, 233, 255];
+    let dark = [6, 35, 41, 255];
+    let starts_dark = vv_view::theme::system_prefers_dark();
+    let initial = if starts_dark { dark } else { light };
+    let first_toggle = if starts_dark { light } else { dark };
+    let mut started = false;
     let mut last = None;
     for _ in 0..240 {
         let frame = shot_frame_at(&canvas, &mut viewer, &mut host, 0.016);
         last = Some(frame.at(50, 50));
-        if frame.at(50, 50) == [242, 239, 233, 255] {
-            light = true;
+        if frame.at(50, 50) == initial {
+            started = true;
             break;
         }
         std::thread::sleep(std::time::Duration::from_millis(8));
     }
-    assert!(light, "the bundled light map paints its paper: {last:?}");
+    assert!(
+        started,
+        "the bundled map starts with its expected paper: {last:?}"
+    );
 
     press(&mut viewer, winit::keyboard::KeyCode::ShiftLeft);
     press(&mut viewer, winit::keyboard::KeyCode::KeyT);
-    let mut dark = false;
+    let mut toggled = false;
     let mut last = None;
     for _ in 0..60 {
         let frame = shot_frame_at(&canvas, &mut viewer, &mut host, 0.016);
         last = Some(frame.at(50, 50));
-        if frame.at(50, 50) == [6, 35, 41, 255] {
-            dark = true;
+        if frame.at(50, 50) == first_toggle {
+            toggled = true;
             break;
         }
         std::thread::sleep(std::time::Duration::from_millis(8));
     }
-    assert!(dark, "Shift+T paints the naysayer paper: {last:?}");
+    assert!(toggled, "Shift+T flips the map paper once: {last:?}");
 
     for key in [
         winit::keyboard::KeyCode::ShiftLeft,
@@ -6420,13 +6428,13 @@ fn shift_t_switches_the_bundled_map_style_to_dark() {
     for _ in 0..60 {
         let frame = shot_frame_at(&canvas, &mut viewer, &mut host, 0.016);
         last = Some(frame.at(50, 50));
-        if frame.at(50, 50) == [242, 239, 233, 255] {
+        if frame.at(50, 50) == initial {
             back = true;
             break;
         }
         std::thread::sleep(std::time::Duration::from_millis(8));
     }
-    assert!(back, "Shift+T restores the light style: {last:?}");
+    assert!(back, "Shift+T restores the starting style: {last:?}");
 }
 
 /// A `PMTiles` map paints text labels and turns its geometry under upright text.

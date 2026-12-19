@@ -360,6 +360,12 @@ impl MapView {
         self.quit
     }
 
+    /// Whether the bundled map style is in its dark variant.
+    #[must_use]
+    pub const fn is_dark(&self) -> bool {
+        self.dark
+    }
+
     /// Whether the camera ease or a held pan key still moves the map.
     #[must_use]
     pub fn is_animating(&self, input: &Input) -> bool {
@@ -1273,7 +1279,7 @@ mod tests {
         let (_dir, map) = test_map();
         let mut view = MapView::new(map);
         assert!(!view.set_dark(true));
-        assert!(!view.dark);
+        assert!(!view.is_dark());
     }
 
     #[test]

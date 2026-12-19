@@ -674,7 +674,7 @@ impl Viewer {
         map.set_wake(self.wake.clone());
         let mut view = MapView::new_with_wake(map, self.wake.clone());
         view.set_scale_factor(self.scale_factor);
-        if self.recolor {
+        if self.recolor || crate::theme::system_prefers_dark() {
             view.set_dark(true);
         }
         self.map = Some(view);
