@@ -174,6 +174,7 @@ pub(super) fn draw(viewer: &mut Viewer, ctx: &FrameCtx) {
                     // The box the list on screen answers, so the pass knows how
                     // wide its ink reaches.
                     list_box: st.scene_box,
+                    picture: true,
                 },
             ),
             _ => false,

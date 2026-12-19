@@ -304,6 +304,8 @@ pub(super) fn run_map(
 
     Outcome {
         quit: map.quit(),
+        // Shift+T toggles the recolor theme and the bundled dark map style.
+        recolor_toggle: ctx.shift && input.is_key_pressed(KeyCode::KeyT),
         ..Outcome::default()
     }
 }

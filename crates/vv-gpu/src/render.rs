@@ -228,7 +228,8 @@ impl QuadInstance {
 
     /// A textured quad over `src` pixels of a texture of `dims`.
     ///
-    /// Every texture the viewer draws is a picture, so the recolor theme maps it.
+    /// A textured quad is a picture, so the recolor theme maps it; a caller with
+    /// already-styled pixels clears the flag (see [`Renderer::texture_plain`]).
     #[must_use]
     pub fn textured(quad: Quad, src: Rect, dims: (u32, u32), tint: Color) -> Self {
         let (width, height) = (f64::from(dims.0.max(1)), f64::from(dims.1.max(1)));
@@ -556,6 +557,20 @@ impl Renderer {
         filter: Filter,
     ) {
         let inst = QuadInstance::textured(quad, src, texture.dims(), tint);
+        self.push(texture.group(filter).clone(), inst);
+    }
+
+    /// Draw a texture that already carries its final colors, so the theme leaves it alone.
+    pub fn texture_plain(
+        &mut self,
+        texture: &Texture,
+        src: Rect,
+        quad: Quad,
+        tint: Color,
+        filter: Filter,
+    ) {
+        let mut inst = QuadInstance::textured(quad, src, texture.dims(), tint);
+        inst.picture = PLAIN;
         self.push(texture.group(filter).clone(), inst);
     }
 

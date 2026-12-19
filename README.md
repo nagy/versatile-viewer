@@ -62,7 +62,7 @@ sections show the other launch modes.
 |`n` / `p`|next / previous image|
 |`g` / `G`|first / last image|
 |`f`|open the cell under the cursor / fill-zoom at the cursor|
-|`Shift+T`|toggle the dark recoloring theme|
+|`Shift+T`|toggle the dark recoloring theme and bundled dark map style|
 |`q`|quit|
 
 The [full key reference](#keys) covers fitting, books, visual selection, region
@@ -153,10 +153,15 @@ The archive carries no style, so `--style` wins when given; otherwise the viewer
 reads `<archive-stem>.style.json`, then `style.json`, beside the archive, and
 the packaged build falls back to the bundled OSM OpenMapTiles style when neither
 exists: Nix builds it from the pinned upstream style snippets, merging them by
-`order` and keeping the archive's own opening center and zoom. A source build
-bakes `VV_DEFAULT_STYLE` at compile time when set, and otherwise has no bundled
-fallback. A fixed lower-left label credits OpenMapTiles and OpenStreetMap
-contributors; `VV_MAP_ATTRIBUTION=0` hides it for local browsing and tests. A
+`order` and keeping the archive's own opening center and zoom, and a dark
+naysayer variant from the same merged document through `nix/vv-dark-style.jq`.
+A source build bakes `VV_DEFAULT_STYLE` and `VV_DEFAULT_DARK_STYLE` at compile
+time when set, and otherwise has no bundled fallback. `Shift+T` switches the
+bundled style between light and dark and recolors pictures with the same
+palette; an explicit `--style` or sidecar style stays untouched. A fixed
+lower-left label credits OpenMapTiles and OpenStreetMap contributors, taking the
+naysayer tan and paper with the dark style; `VV_MAP_ATTRIBUTION=0` hides it for
+local browsing and tests. A
 style gives the opening center and zoom, background, fill and line layers, and
 symbol text layers. Glyph PBFs, sprites and fill patterns are skipped; icons are
 not drawn in this cut. Text
@@ -301,7 +306,9 @@ ink on a dark blue-green page, and a color between the two keeps its hue as its
 lightness travels, so a chart's red line and its legend stay readable. The same
 key turns it back. Nothing decodes or uploads again either way: the map runs in
 the fragment stage as each picture is composited, so the toggle is one uniform
-write and the next frame, and the thumbnail cache keeps plain pixels.
+write and the next frame, and the thumbnail cache keeps plain pixels. On a map
+the same key also switches the bundled OpenMapTiles fallback to its dark
+naysayer style; an explicit or sidecar style stays untouched.
 
 The two colors are `THEME` in `crates/vv-core/src/theme.rs`: `paper` is what
 white becomes and `ink` what black becomes, and the paper is the window

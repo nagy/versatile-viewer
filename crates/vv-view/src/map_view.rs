@@ -77,17 +77,24 @@ const CREDIT_HALO_PX: f64 = 1.0;
 const CREDIT_MARGIN_PX: f64 = 8.0;
 const CREDIT_COLOR: Color = Color::new(35, 35, 35, 235);
 const CREDIT_HALO_COLOR: Color = Color::new(255, 255, 255, 220);
+const CREDIT_DARK_COLOR: Color = Color::new(0xd1, 0xb8, 0x97, 235);
+const CREDIT_DARK_HALO_COLOR: Color = Color::new(0x06, 0x23, 0x29, 220);
 
 fn map_attribution(value: Option<&str>) -> bool {
     value != Some("0")
 }
 
-fn credit_label(scale_factor: f64) -> Option<Arc<[Primitive]>> {
+fn credit_label(scale_factor: f64, dark: bool) -> Option<Arc<[Primitive]>> {
+    let (color, halo) = if dark {
+        (CREDIT_DARK_COLOR, CREDIT_DARK_HALO_COLOR)
+    } else {
+        (CREDIT_COLOR, CREDIT_HALO_COLOR)
+    };
     screen_label(
         ATTRIBUTION_TEXT,
         CREDIT_SIZE_PX * scale_factor,
-        CREDIT_COLOR,
-        Some((CREDIT_HALO_COLOR, CREDIT_HALO_PX * scale_factor)),
+        color,
+        Some((halo, CREDIT_HALO_PX * scale_factor)),
     )
 }
 
@@ -244,6 +251,7 @@ struct Displayed {
 }
 
 /// One live map: camera, local anchor and the display list it built.
+#[allow(clippy::struct_excessive_bools)]
 pub struct MapView {
     map: Map,
     camera: Camera,
@@ -255,6 +263,8 @@ pub struct MapView {
     visible: Option<Range>,
     tiles_rev: u64,
     scale_factor: f64,
+    /// Whether the bundled map style is in its dark variant.
+    dark: bool,
     angle: f32,
     rotation_anchor: Option<RotationAnchor>,
     list: Option<Displayed>,
@@ -290,7 +300,7 @@ impl MapView {
         let scene_worker = spawn_scene_worker(map.clone(), wake.clone());
         let credit_enabled = map_attribution(std::env::var(CREDIT_ENV).ok().as_deref());
         let credit = if credit_enabled {
-            credit_label(1.0)
+            credit_label(1.0, false)
         } else {
             None
         };
@@ -308,6 +318,7 @@ impl MapView {
             visible: None,
             tiles_rev: 0,
             scale_factor: 1.0,
+            dark: false,
             angle: 0.0,
             rotation_anchor: None,
             list: None,
@@ -372,10 +383,33 @@ impl MapView {
         }
         self.scale_factor = factor;
         if self.credit.is_some() {
-            self.credit = credit_label(factor);
+            self.credit = credit_label(factor, self.dark);
         }
         self.invalidate_scene();
         self.dirty = true;
+    }
+
+    /// Switch the bundled map style and its credit to the dark variant, or back.
+    ///
+    /// An explicit or sidecar style is left untouched, so the call answers
+    /// whether the view changed. A real switch drops the displayed lists so the
+    /// old light geometry never paints over the dark background while the worker
+    /// rebuilds them.
+    pub fn set_dark(&mut self, dark: bool) -> bool {
+        if !self.map.set_dark(dark) {
+            return false;
+        }
+        self.dark = dark;
+        if self.credit.is_some() {
+            self.credit = credit_label(self.scale_factor, dark);
+        }
+        self.list = None;
+        self.labels = None;
+        self.reset_pass = true;
+        self.invalidate_scene();
+        self.tiles_rev = self.tiles_rev.wrapping_add(1);
+        self.dirty = true;
+        true
     }
 
     /// The camera zoom in style levels, where a tile spans 512 screen pixels at
@@ -944,6 +978,7 @@ impl MapView {
                     fallback: Fallback::LastPaint,
                     ahead: [None, None],
                     list_box: None,
+                    picture: false,
                 },
             );
             if let Some(displayed) = self.labels.as_ref()
@@ -962,6 +997,7 @@ impl MapView {
                         fallback: Fallback::LastPaint,
                         ahead: [None, None],
                         list_box: None,
+                        picture: false,
                     },
                 );
             }
@@ -1001,6 +1037,7 @@ impl MapView {
                 fallback: Fallback::Nothing,
                 ahead: [None, None],
                 list_box: None,
+                picture: false,
             },
         );
     }
@@ -1168,11 +1205,11 @@ mod tests {
 
     #[test]
     fn the_map_credit_follows_the_window_scale() {
-        let Some(one) = credit_label(1.0) else {
+        let Some(one) = credit_label(1.0, false) else {
             eprintln!("no font resolves, so the credit scale is skipped");
             return;
         };
-        let two = credit_label(2.0).expect("the credit scales");
+        let two = credit_label(2.0, false).expect("the credit scales");
         let size = |list: &Arc<[Primitive]>| match list.last() {
             Some(Primitive::Glyphs { run, .. }) => run.size,
             _ => panic!("a credit run lands"),
@@ -1181,6 +1218,33 @@ mod tests {
             size(&two) > size(&one),
             "the credit text scales with the window"
         );
+    }
+
+    #[test]
+    fn the_map_credit_follows_the_dark_style() {
+        let Some(light) = credit_label(1.0, false) else {
+            eprintln!("no font resolves, so the credit colors are skipped");
+            return;
+        };
+        let dark = credit_label(1.0, true).expect("the dark credit lays out");
+        let color = |list: &Arc<[Primitive]>| match list.last() {
+            Some(Primitive::Glyphs {
+                paint: crate::scene::Paint::Solid(color),
+                ..
+            }) => *color,
+            _ => panic!("a credit run lands"),
+        };
+        assert_eq!(color(&light), CREDIT_COLOR);
+        assert_eq!(color(&dark), CREDIT_DARK_COLOR);
+        assert_ne!(color(&light), color(&dark));
+    }
+
+    #[test]
+    fn an_explicit_map_style_ignores_the_dark_switch() {
+        let (_dir, map) = test_map();
+        let mut view = MapView::new(map);
+        assert!(!view.set_dark(true));
+        assert!(!view.dark);
     }
 
     #[test]

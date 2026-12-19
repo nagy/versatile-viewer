@@ -98,7 +98,7 @@ struct Cache {
     pending: HashSet<TileKey>,
     failed: HashSet<TileKey>,
     missing: HashSet<TileKey>,
-    styled_key: Option<(u64, u64)>,
+    styled_key: Option<(u64, u64, u64)>,
     styled: HashMap<TileKey, Arc<Styled>>,
 }
 
@@ -110,9 +110,34 @@ struct Styled {
     labels: Arc<[Label]>,
 }
 
+struct Styles {
+    light: Arc<Style>,
+    dark: Option<Arc<Style>>,
+    dark_active: bool,
+    revision: u64,
+}
+
+impl Styles {
+    fn active(&self) -> Arc<Style> {
+        Arc::clone(
+            self.dark
+                .as_ref()
+                .filter(|_| self.dark_active)
+                .unwrap_or(&self.light),
+        )
+    }
+
+    fn active_ref(&self) -> &Style {
+        self.dark
+            .as_ref()
+            .filter(|_| self.dark_active)
+            .map_or_else(|| self.light.as_ref(), Arc::as_ref)
+    }
+}
+
 struct Inner {
     archive: Arc<Archive>,
-    style: Style,
+    styles: Mutex<Styles>,
     min_zoom: u8,
     max_zoom: u8,
     bounds: (f64, f64, f64, f64),
@@ -169,6 +194,17 @@ impl Map {
         }
         let archive = Archive::open(path)?;
         let style = Style::open(&style_path)?;
+        let dark = if using_default {
+            default_dark_style_path().and_then(|path| match Style::open(&path) {
+                Ok(style) => Some(Arc::new(style)),
+                Err(err) => {
+                    tracing::warn!(path = %path.display(), err = %err, "map dark style");
+                    None
+                }
+            })
+        } else {
+            None
+        };
         let header = *archive.header();
         let bounds = if header.max_lon > header.min_lon && header.max_lat > header.min_lat {
             (
@@ -201,7 +237,12 @@ impl Map {
         Ok(Self {
             inner: Arc::new(Inner {
                 archive: Arc::new(archive),
-                style,
+                styles: Mutex::new(Styles {
+                    light: Arc::new(style),
+                    dark,
+                    dark_active: false,
+                    revision: 0,
+                }),
                 min_zoom: header.min_zoom,
                 max_zoom: header.max_zoom,
                 bounds,
@@ -252,10 +293,37 @@ impl Map {
         self.inner.home
     }
 
+    /// Switch the bundled default style to its dark variant, or back.
+    ///
+    /// An explicit style or archive sidecar is never changed, and a build with
+    /// no bundled dark variant answers `false`. A real switch drops the styled
+    /// tile cache and bumps the style revision; decoded tiles and the camera
+    /// stay.
+    pub fn set_dark(&self, dark: bool) -> bool {
+        let Ok(mut styles) = self.inner.styles.lock() else {
+            return false;
+        };
+        if styles.dark.is_none() || styles.dark_active == dark {
+            return false;
+        }
+        styles.dark_active = dark;
+        styles.revision = styles.revision.wrapping_add(1);
+        drop(styles);
+        if let Ok(mut cache) = self.inner.cache.lock() {
+            cache.styled_key = None;
+            cache.styled.clear();
+        }
+        tracing::debug!(dark, "map dark style");
+        true
+    }
+
     /// The background color at `zoom`.
     #[must_use]
     pub fn background(&self, zoom: f64) -> Color {
-        self.inner.style.background(zoom)
+        let Ok(styles) = self.inner.styles.lock() else {
+            return Color::new(0x1a, 0x1a, 0x1a, 0xff);
+        };
+        styles.active_ref().background(zoom)
     }
 
     /// Latitude and longitude, in degrees, of a world-zero point.
@@ -409,8 +477,13 @@ impl Map {
                 tiles.push((clip, styled));
             }
         }
+        let layer_count = self
+            .inner
+            .styles
+            .lock()
+            .map_or(0, |styles| styles.active_ref().layer_count());
         let mut out = Vec::new();
-        for layer_index in 0..self.inner.style.layer_count() {
+        for layer_index in 0..layer_count {
             for (clip, styled) in &tiles {
                 let Some((_, primitives)) = styled
                     .layers
@@ -572,7 +645,11 @@ impl Map {
     }
 
     fn styled_layers(&self, key: TileKey, zoom: f64, pixel_ratio: f64) -> Option<Arc<Styled>> {
-        let styled_key = (zoom.to_bits(), pixel_ratio.to_bits());
+        let (revision, style) = {
+            let styles = self.inner.styles.lock().ok()?;
+            (styles.revision, styles.active())
+        };
+        let styled_key = (revision, zoom.to_bits(), pixel_ratio.to_bits());
         {
             let cache = self.inner.cache.lock().ok()?;
             if cache.styled_key == Some(styled_key)
@@ -587,9 +664,9 @@ impl Map {
         };
         let scale = 2_f64.powf(zoom + 1.0);
         let mut layers = Vec::new();
-        for index in 0..self.inner.style.layer_count() {
+        for index in 0..style.layer_count() {
             let mut primitives = Vec::new();
-            self.inner.style.paint_tile_layer(
+            style.paint_tile_layer(
                 index,
                 &tile,
                 key.z,
@@ -604,7 +681,7 @@ impl Map {
             }
         }
         let mut labels = Vec::new();
-        self.inner.style.paint_symbols(
+        style.paint_symbols(
             &tile,
             key.z,
             key.x,
@@ -829,6 +906,12 @@ fn translated_path(path: &BezPath, dx: f64, dy: f64) -> BezPath {
 }
 
 const DEFAULT_STYLE: Option<&str> = option_env!("VV_DEFAULT_STYLE");
+const DEFAULT_DARK_STYLE: Option<&str> = option_env!("VV_DEFAULT_DARK_STYLE");
+
+fn baked_style_path(path: Option<&str>) -> Option<PathBuf> {
+    let path = PathBuf::from(path?);
+    path.is_file().then_some(path)
+}
 
 /// The style the viewer falls back to when the archive carries none.
 ///
@@ -836,13 +919,12 @@ const DEFAULT_STYLE: Option<&str> = option_env!("VV_DEFAULT_STYLE");
 /// direct build bakes the same variable when set at compile time, or has no
 /// fallback.
 pub(crate) fn default_style_path() -> Option<PathBuf> {
-    if let Some(path) = DEFAULT_STYLE {
-        let path = PathBuf::from(path);
-        if path.is_file() {
-            return Some(path);
-        }
-    }
-    None
+    baked_style_path(DEFAULT_STYLE)
+}
+
+/// The dark naysayer variant of the bundled style, toggled with `Shift+T`.
+pub(crate) fn default_dark_style_path() -> Option<PathBuf> {
+    baked_style_path(DEFAULT_DARK_STYLE)
 }
 
 /// Lay out a screen-space text label for the map overlay.
@@ -1183,7 +1265,40 @@ mod tests {
         let (dir, _map) = test_map();
         std::fs::remove_file(dir.path().join("test.style.json")).expect("remove sidecar");
         let map = Map::open(&dir.path().join("test.pmtiles"), None).expect("default style opens");
-        assert!(map.inner.style.layer_count() >= 8);
+        assert!(
+            map.inner
+                .styles
+                .lock()
+                .expect("styles")
+                .active()
+                .layer_count()
+                >= 8
+        );
+    }
+
+    #[test]
+    fn map_switches_the_bundled_style_to_dark() {
+        if default_style_path().is_none() || default_dark_style_path().is_none() {
+            eprintln!("no bundled dark style, so the dark switch is skipped");
+            return;
+        }
+        let (dir, _map) = test_map();
+        std::fs::remove_file(dir.path().join("test.style.json")).expect("remove sidecar");
+        let map = Map::open(&dir.path().join("test.pmtiles"), None).expect("default style opens");
+        let light = map.background(0.0);
+        assert!(map.set_dark(true), "the bundled style switches dark");
+        assert_eq!(map.background(0.0), Color::from_hex("#062329"));
+        assert!(!map.set_dark(true), "the active style stays put");
+        assert!(map.set_dark(false), "the light style comes back");
+        assert_eq!(map.background(0.0), light);
+    }
+
+    #[test]
+    fn an_explicit_style_ignores_the_dark_switch() {
+        let (_dir, map) = test_map();
+        let before = map.background(0.0);
+        assert!(!map.set_dark(true));
+        assert_eq!(map.background(0.0), before);
     }
 
     #[test]

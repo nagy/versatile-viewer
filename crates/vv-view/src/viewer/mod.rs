@@ -992,6 +992,9 @@ impl Viewer {
         };
         if outcome.recolor_toggle {
             self.recolor = !self.recolor;
+            if let Some(map) = self.map.as_mut() {
+                map.set_dark(self.recolor);
+            }
             tracing::debug!(on = self.recolor, "recolor toggled");
         }
         advance::apply_gesture(&mut self.st, &outcome, win);

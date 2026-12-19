@@ -269,7 +269,7 @@ impl DisplayPass {
         );
         let listed = self.state.view().is_some_and(|view| {
             view.painted(&decision, request.frame)
-                .is_some_and(|painted| composite(r, painted))
+                .is_some_and(|painted| composite(r, painted, request.picture))
         });
         if self.state.ahead_allowed(&decision)
             && let Some(view) = self.state.view()
@@ -394,7 +394,7 @@ impl DisplayPass {
                                 .view()
                                 .expect("a built display pass")
                                 .painted(&Decision::Needs(ask), request.frame)
-                                .is_some_and(|painted| composite(r, painted));
+                                .is_some_and(|painted| composite(r, painted, request.picture));
                         }
                         InlineEncode::Prepared(prepared) => {
                             self.state
@@ -409,7 +409,7 @@ impl DisplayPass {
                                     .view()
                                     .expect("a built display pass")
                                     .painted(&Decision::Nothing, request.frame)
-                                    .is_some_and(|painted| composite(r, painted));
+                                    .is_some_and(|painted| composite(r, painted, request.picture));
                             }
                             continue;
                         }
@@ -422,7 +422,7 @@ impl DisplayPass {
                 .view()
                 .expect("a built display pass")
                 .painted(&decision, request.frame)
-                .is_some_and(|painted| composite(r, painted));
+                .is_some_and(|painted| composite(r, painted, request.picture));
         }
     }
 }
@@ -432,14 +432,24 @@ impl DisplayPass {
 /// The draw takes the placement the pass answers instead of the whole window, so a
 /// frame the pass reused lands where the window it was painted for puts the same
 /// surface units (see [`SceneView::frame`]).
-fn composite(r: &mut Renderer, painted: Painted<'_>) -> bool {
-    r.texture(
-        painted.texture,
-        painted.src,
-        painted.quad,
-        Color::WHITE,
-        Filter::Linear,
-    );
+fn composite(r: &mut Renderer, painted: Painted<'_>, picture: bool) -> bool {
+    if picture {
+        r.texture(
+            painted.texture,
+            painted.src,
+            painted.quad,
+            Color::WHITE,
+            Filter::Linear,
+        );
+    } else {
+        r.texture_plain(
+            painted.texture,
+            painted.src,
+            painted.quad,
+            Color::WHITE,
+            Filter::Linear,
+        );
+    }
     true
 }
 

@@ -674,6 +674,9 @@ impl Viewer {
         map.set_wake(self.wake.clone());
         let mut view = MapView::new_with_wake(map, self.wake.clone());
         view.set_scale_factor(self.scale_factor);
+        if self.recolor {
+            view.set_dark(true);
+        }
         self.map = Some(view);
         self.map_title = None;
         self.st.mode = Mode::Map;

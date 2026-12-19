@@ -3265,6 +3265,7 @@ fn show_list_frame_sized(
                 fallback,
                 ahead: [None; 2],
                 list_box: None,
+                picture: true,
             },
         );
         if painted {
@@ -3350,6 +3351,7 @@ fn list_frame_refuses(
                 fallback,
                 ahead: [None; 2],
                 list_box: None,
+                picture: true,
             },
         );
         if !painted {
@@ -5598,6 +5600,7 @@ fn a_waiting_frame_drops_another_lists_paint() {
             fallback: Fallback::Nothing,
             ahead: [None; 2],
             list_box: None,
+            picture: true,
         },
     );
     assert!(!painted, "another list's paint is not this list's picture");
@@ -6128,6 +6131,64 @@ fn a_pmtiles_map_paints_its_vector_tile() {
         );
     }
 
+    // Shift+T leaves this explicit style alone, geometry and credit included.
+    press(&mut viewer, winit::keyboard::KeyCode::ShiftLeft);
+    press(&mut viewer, winit::keyboard::KeyCode::KeyT);
+    for _ in 0..4 {
+        let _ = shot_frame_at(&canvas, &mut viewer, &mut host, 0.016);
+    }
+    let themed = shot_frame_at(&canvas, &mut viewer, &mut host, 0.016);
+    assert_eq!(
+        themed.at(50, 50),
+        [0x10, 0x20, 0x30, 255],
+        "a themed explicit map keeps its background"
+    );
+    assert_eq!(
+        themed.at(330, 200),
+        [0, 255, 0, 255],
+        "a themed explicit map keeps its fill"
+    );
+    assert_eq!(
+        themed.at(400, 300),
+        [255, 0, 0, 255],
+        "a themed explicit map keeps its road"
+    );
+    for key in [
+        winit::keyboard::KeyCode::ShiftLeft,
+        winit::keyboard::KeyCode::KeyT,
+    ] {
+        viewer.handle_event(
+            vv_view::viewer::Event::Key {
+                key,
+                state: winit::event::ElementState::Released,
+                repeat: false,
+                synthetic: false,
+                text: None,
+            },
+            &mut host,
+        );
+    }
+    press(&mut viewer, winit::keyboard::KeyCode::ShiftLeft);
+    press(&mut viewer, winit::keyboard::KeyCode::KeyT);
+    for _ in 0..4 {
+        let _ = shot_frame_at(&canvas, &mut viewer, &mut host, 0.016);
+    }
+    for key in [
+        winit::keyboard::KeyCode::ShiftLeft,
+        winit::keyboard::KeyCode::KeyT,
+    ] {
+        viewer.handle_event(
+            vv_view::viewer::Event::Key {
+                key,
+                state: winit::event::ElementState::Released,
+                repeat: false,
+                synthetic: false,
+                text: None,
+            },
+            &mut host,
+        );
+    }
+
     // A zoom step doubles the world on screen, so a point that was outside the
     // world at zoom zero lands inside the fill at zoom one.
     viewer.handle_event(
@@ -6244,6 +6305,128 @@ fn a_pmtiles_map_paints_its_vector_tile() {
         std::thread::sleep(std::time::Duration::from_millis(8));
     }
     assert!(filled, "`f` tap fills the window at the cursor");
+}
+
+/// `Shift+T` switches the bundled map style to its dark naysayer variant, and back.
+#[test]
+#[ignore = "needs a Vulkan device"]
+#[allow(clippy::too_many_lines)]
+fn shift_t_switches_the_bundled_map_style_to_dark() {
+    fn varint(out: &mut Vec<u8>, mut value: u64) {
+        while value >= 0x80 {
+            out.push((value as u8 & 0x7f) | 0x80);
+            value >>= 7;
+        }
+        out.push(value as u8);
+    }
+    let Some(style) = std::env::var_os("VV_DEFAULT_STYLE").map(std::path::PathBuf::from) else {
+        eprintln!("no bundled style, so the map dark switch is skipped");
+        return;
+    };
+    if !style.is_file()
+        || !std::env::var_os("VV_DEFAULT_DARK_STYLE")
+            .is_some_and(|path| std::path::Path::new(&path).is_file())
+    {
+        eprintln!("no bundled dark style, so the map dark switch is skipped");
+        return;
+    }
+    let dir = tempfile::tempdir().expect("a temp dir");
+    let mut root = Vec::new();
+    varint(&mut root, 1);
+    varint(&mut root, 0);
+    varint(&mut root, 1);
+    varint(&mut root, 0);
+    varint(&mut root, 1);
+    let mut header = [0_u8; 127];
+    header[..7].copy_from_slice(b"PMTiles");
+    header[7] = 3;
+    header[8..16].copy_from_slice(&127_u64.to_le_bytes());
+    header[16..24].copy_from_slice(&(root.len() as u64).to_le_bytes());
+    header[56..64].copy_from_slice(&((127 + root.len()) as u64).to_le_bytes());
+    header[96] = 1;
+    header[97] = 1;
+    header[98] = 1;
+    header[99] = 1;
+    header[100] = 0;
+    header[101] = 2;
+    header[102..106].copy_from_slice(&(-1_800_000_000_i32).to_le_bytes());
+    header[106..110].copy_from_slice(&(-850_000_000_i32).to_le_bytes());
+    header[110..114].copy_from_slice(&1_800_000_000_i32.to_le_bytes());
+    header[114..118].copy_from_slice(&850_000_000_i32.to_le_bytes());
+    header[118] = 1;
+    let mut archive = header.to_vec();
+    archive.extend_from_slice(&root);
+    let path = dir.path().join("test.pmtiles");
+    std::fs::write(&path, archive).expect("write archive");
+
+    let canvas = canvas!(800, 600);
+    let launch = vv_view::viewer::Launch::open(&path, false).expect("map launch opens");
+    let mut viewer = vv_view::viewer::Viewer::new(
+        canvas.device.clone(),
+        canvas.queue.clone(),
+        FORMAT,
+        canvas.device.limits().max_texture_dimension_2d,
+        launch,
+        canvas.size,
+    );
+    let mut host = NullHost;
+    let mut light = false;
+    let mut last = None;
+    for _ in 0..240 {
+        let frame = shot_frame_at(&canvas, &mut viewer, &mut host, 0.016);
+        last = Some(frame.at(50, 50));
+        if frame.at(50, 50) == [242, 239, 233, 255] {
+            light = true;
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(8));
+    }
+    assert!(light, "the bundled light map paints its paper: {last:?}");
+
+    press(&mut viewer, winit::keyboard::KeyCode::ShiftLeft);
+    press(&mut viewer, winit::keyboard::KeyCode::KeyT);
+    let mut dark = false;
+    let mut last = None;
+    for _ in 0..60 {
+        let frame = shot_frame_at(&canvas, &mut viewer, &mut host, 0.016);
+        last = Some(frame.at(50, 50));
+        if frame.at(50, 50) == [6, 35, 41, 255] {
+            dark = true;
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(8));
+    }
+    assert!(dark, "Shift+T paints the naysayer paper: {last:?}");
+
+    for key in [
+        winit::keyboard::KeyCode::ShiftLeft,
+        winit::keyboard::KeyCode::KeyT,
+    ] {
+        viewer.handle_event(
+            vv_view::viewer::Event::Key {
+                key,
+                state: winit::event::ElementState::Released,
+                repeat: false,
+                synthetic: false,
+                text: None,
+            },
+            &mut host,
+        );
+    }
+    press(&mut viewer, winit::keyboard::KeyCode::ShiftLeft);
+    press(&mut viewer, winit::keyboard::KeyCode::KeyT);
+    let mut back = false;
+    let mut last = None;
+    for _ in 0..60 {
+        let frame = shot_frame_at(&canvas, &mut viewer, &mut host, 0.016);
+        last = Some(frame.at(50, 50));
+        if frame.at(50, 50) == [242, 239, 233, 255] {
+            back = true;
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(8));
+    }
+    assert!(back, "Shift+T restores the light style: {last:?}");
 }
 
 /// A `PMTiles` map paints text labels and turns its geometry under upright text.

@@ -317,11 +317,11 @@ pub enum Fallback {
 }
 
 /// What one frame asks the pass for: where the list lands, at what size, what a
-/// frame the renderer cannot hold answers, and where a page step would take the
-/// window.
+/// frame the renderer cannot hold answers, where a page step would take the
+/// window, and whether the recolor theme maps the list.
 ///
-/// The four travel together because every one of them is a fact about that frame
-/// alone.
+/// The fields travel together because every one of them is a fact about that
+/// frame alone.
 #[derive(Clone, Copy)]
 pub struct Request<'a> {
     /// The transform that maps surface units onto the window.
@@ -345,6 +345,11 @@ pub struct Request<'a> {
     /// window too (see `SceneView::holding`). A list of the whole plane answers
     /// no box, and then only the list the frame holds may paint it.
     pub list_box: Option<region::Crop>,
+    /// Whether the pass is a picture the recolor theme maps.
+    ///
+    /// A map styles its own colors, so its passes composite plain; a document
+    /// shown through the pass stays a picture.
+    pub picture: bool,
 }
 
 /// What one display pass answers: the texture to composite, the part of it the
@@ -915,6 +920,7 @@ impl SceneView {
             // this frame is painted (see `SceneView::ahead`).
             ahead: _,
             list_box,
+            picture: _,
         } = request;
         let to_window = to_window(frame);
         let moved = self.asked != Some(size);

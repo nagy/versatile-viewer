@@ -61,17 +61,18 @@
           # The fallback style is the upstream OSM OpenMapTiles style, built
           # from the pinned source tree: the header and every layer snippet are
           # merged by `order`, with the upstream center/zoom stripped so the
-          # PMTiles archive keeps its own opening view. The fetched tree is
-          # replaced by that style and its upstream license; the build bakes the
-          # path in through `option_env!`, so an explicit `--style` or archive
-          # sidecar still wins and the binary reads the style without embedding
-          # its bytes.
+          # PMTiles archive keeps its own opening view. A dark naysayer variant
+          # recolors the merged style through `nix/vv-dark-style.jq`; both live
+          # beside the upstream license. The fetched tree is replaced by those
+          # styles; the build bakes both paths in through `option_env!`, so an
+          # explicit `--style` or archive sidecar still wins and the binary reads
+          # the styles without embedding their bytes.
           openmaptilesStyle = pkgs.fetchFromGitHub {
             owner = "openmaptiles";
             repo = "openmaptiles";
             rev = "2926ede4962a867088218c10f7c00ad1537b259b";
             name = "vv-default-style";
-            hash = "sha256-Hx1Ie7/Jb/pCMNRkLYr6oJrOMat3I8TZk3TJbCQWWXI=";
+            hash = "sha256-LAkoA/w1flwHm58GgUulmIAqtRRcH/WgST28ePt/ORE=";
             postFetch = ''
               ${pkgs.jq}/bin/jq -s '
                 .[0] as $header
@@ -80,14 +81,17 @@
                 | del(.center, .zoom)
                 | .layers = ((.layers // []) + $layers)
               ' "$out/style/style-header.json" "$out"/layers/*/style.json > "$TMPDIR/vv-default-style.json"
+              ${pkgs.jq}/bin/jq -f ${./nix/vv-dark-style.jq} "$TMPDIR/vv-default-style.json" > "$TMPDIR/vv-naysayer-dark.style.json"
               cp "$out/LICENSE.md" "$TMPDIR/OPENMAPTILES-LICENSE.md"
               rm -rf "$out"
               mkdir -p "$out"
               mv "$TMPDIR/vv-default-style.json" "$out/style.json"
+              mv "$TMPDIR/vv-naysayer-dark.style.json" "$out/naysayer-dark.style.json"
               mv "$TMPDIR/OPENMAPTILES-LICENSE.md" "$out/OPENMAPTILES-LICENSE.md"
             '';
           };
           defaultStyle = "${openmaptilesStyle}/style.json";
+          darkStyle = "${openmaptilesStyle}/naysayer-dark.style.json";
 
           # The environment every derivation and the devshell reads.
           #
@@ -108,6 +112,7 @@
             VK_DRIVER_FILES = "${pkgs.mesa}/share/vulkan/icd.d/lvp_icd.x86_64.json";
             VV_GPU_REQUIRED = "1";
             VV_DEFAULT_STYLE = "${defaultStyle}";
+            VV_DEFAULT_DARK_STYLE = "${darkStyle}";
             FONTCONFIG_FILE = "${pkgs.makeFontsConf {
               fontDirectories = [ pkgs.dejavu_fonts ];
             }}";

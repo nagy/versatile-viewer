@@ -1966,6 +1966,21 @@ mod tests {
     }
 
     #[test]
+    fn the_dark_default_style_parses_onto_the_naysayer_paper() {
+        let Some(path) = crate::map::default_dark_style_path() else {
+            eprintln!("no VV_DEFAULT_DARK_STYLE file, so its parse is skipped");
+            return;
+        };
+        let style = Style::open(&path).expect("the dark style parses");
+        assert!(
+            style.layer_count() >= 190,
+            "the full upstream geometry lands"
+        );
+        assert!(!style.symbols.is_empty(), "symbol labels land");
+        assert_eq!(style.background(0.0), Color::from_hex("#062329"));
+    }
+
+    #[test]
     fn colors_parse_the_style_forms() {
         assert_eq!(parse_color("#fff"), Some(Color::new(255, 255, 255, 255)));
         assert_eq!(
