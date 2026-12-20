@@ -49,6 +49,9 @@ pub const ATTRIBUTION_TEXT: &str = "© OpenMapTiles © OpenStreetMap contributor
 /// How many parsed tiles the session keeps.
 const TILE_CAP: usize = 256;
 
+/// The spatial grid cell used to test label rectangle overlap.
+const COLLISION_CELL_PX: f64 = 128.0;
+
 /// How far past the archive's deepest tile level the camera may zoom.
 const OVERZOOM: f64 = 3.0;
 
@@ -621,11 +624,12 @@ impl Map {
         });
         let mut placed: Vec<&Label> = Vec::new();
         let mut rects: Vec<TileRect> = Vec::new();
-        let mut dedupe = HashSet::new();
+        let mut cells: HashMap<(i64, i64), Vec<usize>> = HashMap::new();
+        let mut dedupe: HashSet<(&str, i64, i64, u64)> = HashSet::new();
         for index in order {
             let (label, rect) = candidates[index];
             let key = (
-                label.text.clone(),
+                label.text.as_str(),
                 (label.anchor.0 * 1e5).round() as i64,
                 (label.anchor.1 * 1e5).round() as i64,
                 label.layer_order.to_bits(),
@@ -633,12 +637,12 @@ impl Map {
             if !dedupe.insert(key) {
                 continue;
             }
-            if rects.iter().any(|other| {
-                other.0 <= rect.2 && rect.0 <= other.2 && other.1 <= rect.3 && rect.1 <= other.3
-            }) {
+            if grid_overlaps(rect, &rects, &cells) {
                 continue;
             }
+            let slot = rects.len();
             rects.push(rect);
+            grid_insert(rect, slot, &mut cells);
             placed.push(label);
         }
         let mut out = Vec::with_capacity(placed.len() * 2);
@@ -815,6 +819,46 @@ fn label_screen_rect(label: &Label, origin: (f64, f64), scale: f64, map_angle: f
     (min_x - pad, min_y - pad, max_x + pad, max_y + pad)
 }
 
+fn grid_bounds(rect: TileRect) -> ((i64, i64), (i64, i64)) {
+    let to_cell = |value: f64| (value / COLLISION_CELL_PX).floor() as i64;
+    (
+        (to_cell(rect.0), to_cell(rect.1)),
+        (to_cell(rect.2), to_cell(rect.3)),
+    )
+}
+
+fn grid_insert(rect: TileRect, index: usize, cells: &mut HashMap<(i64, i64), Vec<usize>>) {
+    let ((x0, y0), (x1, y1)) = grid_bounds(rect);
+    for y in y0..=y1 {
+        for x in x0..=x1 {
+            cells.entry((x, y)).or_default().push(index);
+        }
+    }
+}
+
+fn grid_overlaps(
+    rect: TileRect,
+    placed: &[TileRect],
+    cells: &HashMap<(i64, i64), Vec<usize>>,
+) -> bool {
+    let ((x0, y0), (x1, y1)) = grid_bounds(rect);
+    for y in y0..=y1 {
+        for x in x0..=x1 {
+            let Some(indices) = cells.get(&(x, y)) else {
+                continue;
+            };
+            for &index in indices {
+                let other = placed[index];
+                if other.0 <= rect.2 && rect.0 <= other.2 && other.1 <= rect.3 && rect.1 <= other.3
+                {
+                    return true;
+                }
+            }
+        }
+    }
+    false
+}
+
 fn emit_label(
     label: &Label,
     origin: (f64, f64),
@@ -916,7 +960,7 @@ pub(crate) fn local_primitive(primitive: &Primitive, origin: (f64, f64)) -> Prim
     }
 }
 
-fn translated_path(path: &BezPath, dx: f64, dy: f64) -> BezPath {
+pub(crate) fn translated_path(path: &BezPath, dx: f64, dy: f64) -> BezPath {
     let shift = Affine::translate((dx, dy));
     let mut out = BezPath::new();
     for element in path.elements() {

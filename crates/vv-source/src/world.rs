@@ -7,17 +7,20 @@
 //! archive's styled geometry and fades out before the archive's detailed tiles
 //! need the whole window.
 
-use std::sync::LazyLock;
+use std::{
+    collections::HashMap,
+    sync::{LazyLock, Mutex, OnceLock, PoisonError},
+};
 
 use derive_more::{Display, Error, From};
-use kurbo::{Affine, BezPath, Cap, Join};
+use kurbo::{Affine, BezPath, Cap, Join, PathEl, Point};
 use vv_core::draw::Color;
 
 use crate::{
-    map::{MAX_LAT, WORLD as WORLD_SIDE, lat_to_world0, lon_to_world0},
-    map_label::{self, Anchor, Label, TextCase},
+    map::{MAX_LAT, WORLD as WORLD_SIDE, lat_to_world0, lon_to_world0, translated_path},
+    map_label::{self, Anchor, Label, Layout, MapFont, TextCase},
     scene::{FillRule, Paint, Primitive},
-    style::{apply_opacity, push_expanded_stroke},
+    style::{STROKE_FLATTEN_PX, apply_opacity, flattened_stroke, push_expanded_stroke},
 };
 
 /// The compile-time path to the packed Natural Earth blob.
@@ -77,7 +80,85 @@ struct World {
     land: BezPath,
     coast: BezPath,
     borders: BezPath,
+    coast_outline: Option<StrokedOutline>,
+    border_outline: Option<StrokedOutline>,
     labels: Vec<WorldLabel>,
+    font: OnceLock<Option<MapFont>>,
+    label_cache: Mutex<HashMap<(usize, u64), Option<Layout>>>,
+}
+
+/// A flattened stroke outline whose points move linearly with the stroke width.
+///
+/// Two outlines at widths one and two recover each point's base and unit offset,
+/// so a zoom rebuild only needs one multiply-add instead of stroking the whole
+/// world path again.
+struct StrokedOutline {
+    nodes: Vec<OutlineNode>,
+}
+
+#[derive(Clone, Copy)]
+enum OutlineNode {
+    Move(Point, Point),
+    Line(Point, Point),
+    Close,
+}
+
+impl StrokedOutline {
+    fn build(path: &BezPath, width_px: f64) -> Option<Self> {
+        let ratio = STROKE_FLATTEN_PX / width_px;
+        let style = |width: f64| {
+            kurbo::Stroke::new(width)
+                .with_caps(Cap::Round)
+                .with_join(Join::Round)
+        };
+        let one = flattened_stroke(path, &style(1.0), ratio)?;
+        let two = flattened_stroke(path, &style(2.0), ratio * 2.0)?;
+        let one = one.elements();
+        let two = two.elements();
+        if one.len() != two.len() {
+            return None;
+        }
+        let mut nodes = Vec::with_capacity(one.len());
+        for (first, second) in one.iter().zip(two) {
+            let points = |a: Point, b: Point| {
+                (
+                    Point::new(2.0 * a.x - b.x, 2.0 * a.y - b.y),
+                    Point::new(b.x - a.x, b.y - a.y),
+                )
+            };
+            nodes.push(match (*first, *second) {
+                (PathEl::MoveTo(a), PathEl::MoveTo(b)) => {
+                    let (base, offset) = points(a, b);
+                    OutlineNode::Move(base, offset)
+                }
+                (PathEl::LineTo(a), PathEl::LineTo(b)) => {
+                    let (base, offset) = points(a, b);
+                    OutlineNode::Line(base, offset)
+                }
+                (PathEl::ClosePath, PathEl::ClosePath) => OutlineNode::Close,
+                _ => return None,
+            });
+        }
+        Some(Self { nodes })
+    }
+
+    fn path(&self, width: f64, origin: (f64, f64)) -> BezPath {
+        let mut path = BezPath::new();
+        let at = |base: Point, offset: Point| {
+            (
+                base.x + offset.x * width - origin.0,
+                base.y + offset.y * width - origin.1,
+            )
+        };
+        for node in &self.nodes {
+            match *node {
+                OutlineNode::Move(base, offset) => path.move_to(at(base, offset)),
+                OutlineNode::Line(base, offset) => path.line_to(at(base, offset)),
+                OutlineNode::Close => path.close_path(),
+            }
+        }
+        path
+    }
 }
 
 struct WorldLabel {
@@ -284,11 +365,21 @@ impl World {
         if cursor != bytes.len() {
             return Err(WorldError::Format(FormatError("trailing bytes")));
         }
+        let coast_outline = (!coast.is_empty())
+            .then(|| StrokedOutline::build(&coast, COAST_STROKE_PX))
+            .flatten();
+        let border_outline = (!borders.is_empty())
+            .then(|| StrokedOutline::build(&borders, BORDER_STROKE_PX))
+            .flatten();
         Ok(Self {
             land,
             coast,
             borders,
+            coast_outline,
+            border_outline,
             labels,
+            font: OnceLock::new(),
+            label_cache: Mutex::new(HashMap::new()),
         })
     }
 }
@@ -396,6 +487,44 @@ fn local_primitive(primitive: &Primitive, origin: (f64, f64)) -> Primitive {
     crate::map::local_primitive(primitive, origin)
 }
 
+fn push_outline(
+    out: &mut Vec<Primitive>,
+    path: &BezPath,
+    cached: Option<&StrokedOutline>,
+    width_px: f64,
+    scale: f64,
+    origin: (f64, f64),
+    color: Color,
+) {
+    let width = width_px / scale;
+    if let Some(outline) = cached {
+        let path = outline.path(width, origin);
+        if !path.is_empty() {
+            out.push(Primitive::Path {
+                path,
+                transform: Affine::IDENTITY,
+                fill: Some(Paint::Solid(color)),
+                fill_rule: FillRule::NonZero,
+                stroke: None,
+            });
+        }
+        return;
+    }
+    let mut expanded = Vec::new();
+    push_expanded_stroke(
+        path,
+        &kurbo::Stroke::new(width)
+            .with_caps(Cap::Round)
+            .with_join(Join::Round),
+        color,
+        scale,
+        &mut expanded,
+    );
+    for primitive in expanded {
+        out.push(local_primitive(&primitive, origin));
+    }
+}
+
 /// The world land, coastline and country borders at `zoom`, already rebased
 /// into `origin`-local coordinates. Empty when the archive covers the world, no
 /// packed data is available, or the zoom is past the fade out.
@@ -421,42 +550,33 @@ pub(crate) fn backdrop(
     }
     let palette = Palette::for_background(background);
     let fade = |color: Color| apply_opacity(color, opacity);
-    let mut out = Vec::new();
-    let land = Primitive::Path {
-        path: world.land.clone(),
+    let mut out = Vec::with_capacity(3);
+    out.push(Primitive::Path {
+        path: translated_path(&world.land, -origin.0, -origin.1),
         transform: Affine::IDENTITY,
         fill: Some(Paint::Solid(fade(palette.land))),
         fill_rule: FillRule::EvenOdd,
         stroke: None,
-    };
-    out.push(local_primitive(&land, origin));
-    let mut coast = Vec::new();
-    push_expanded_stroke(
+    });
+    push_outline(
+        &mut out,
         &world.coast,
-        &kurbo::Stroke::new(COAST_STROKE_PX / scale)
-            .with_caps(Cap::Round)
-            .with_join(Join::Round),
-        fade(palette.coast),
+        world.coast_outline.as_ref(),
+        COAST_STROKE_PX,
         scale,
-        &mut coast,
+        origin,
+        fade(palette.coast),
     );
-    for primitive in coast {
-        out.push(local_primitive(&primitive, origin));
-    }
-    let mut borders = Vec::new();
     if !world.borders.is_empty() {
-        push_expanded_stroke(
+        push_outline(
+            &mut out,
             &world.borders,
-            &kurbo::Stroke::new(BORDER_STROKE_PX / scale)
-                .with_caps(Cap::Round)
-                .with_join(Join::Round),
-            fade(palette.border),
+            world.border_outline.as_ref(),
+            BORDER_STROKE_PX,
             scale,
-            &mut borders,
+            origin,
+            fade(palette.border),
         );
-    }
-    for primitive in borders {
-        out.push(local_primitive(&primitive, origin));
     }
     out
 }
@@ -501,13 +621,13 @@ pub(crate) fn marker(
     path.line_to((rect.x0, rect.y1));
     path.close_path();
     let fill = Primitive::Path {
-        path: path.clone(),
+        path: translated_path(&path, -origin.0, -origin.1),
         transform: Affine::IDENTITY,
         fill: Some(Paint::Solid(fade(palette.marker_fill))),
         fill_rule: FillRule::NonZero,
         stroke: None,
     };
-    let mut out = vec![local_primitive(&fill, origin)];
+    let mut out = vec![fill];
     let mut outline = Vec::new();
     push_expanded_stroke(
         &path,
@@ -550,27 +670,43 @@ fn build_labels(world: &World, zoom: f64, background: Color, pixel_ratio: f64) -
     } else {
         1.0
     };
-    let Some(font) = map_label::resolve_font_stack(&[]) else {
+    let Some(font) = world
+        .font
+        .get_or_init(|| map_label::resolve_font_stack(&[]))
+        .clone()
+    else {
         return Vec::new();
     };
     let palette = Palette::for_background(background);
     let fade = |color: Color| apply_opacity(color, opacity);
+    let mut cache = world
+        .label_cache
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner);
     let mut out = Vec::new();
-    for country in &world.labels {
+    for (index, country) in world.labels.iter().enumerate() {
         if zoom < country.min_label || zoom > country.max_label {
             continue;
         }
         let size_px = label_size(country.rank) * pixel_ratio;
-        let Some(layout) = map_label::layout_text(
-            &font,
-            &country.text,
-            size_px,
-            10.0,
-            1.2,
-            0.0,
-            Anchor::Center,
-            TextCase::None,
-        ) else {
+        let key = (index, size_px.to_bits());
+        let layout = if let Some(layout) = cache.get(&key) {
+            layout.clone()
+        } else {
+            let layout = map_label::layout_text(
+                &font,
+                &country.text,
+                size_px,
+                10.0,
+                1.2,
+                0.0,
+                Anchor::Center,
+                TextCase::None,
+            );
+            cache.insert(key, layout.clone());
+            layout
+        };
+        let Some(layout) = layout else {
             continue;
         };
         out.push(Label {
@@ -669,6 +805,43 @@ mod tests {
     }
 
     #[test]
+    fn the_cached_outline_matches_a_stroke_at_any_zoom() {
+        let world = World::parse(&sample()).expect("sample parses");
+        let scale = 2_f64.powf(3.0 + 1.0);
+        let width = COAST_STROKE_PX / scale;
+        let cached = world
+            .coast_outline
+            .as_ref()
+            .expect("the sample coast caches")
+            .path(width, (0.0, 0.0));
+        let mut direct = Vec::new();
+        push_expanded_stroke(
+            &world.coast,
+            &kurbo::Stroke::new(width)
+                .with_caps(Cap::Round)
+                .with_join(Join::Round),
+            Color::new(1, 2, 3, 255),
+            scale,
+            &mut direct,
+        );
+        let Primitive::Path { path: expected, .. } = &direct[0] else {
+            panic!("the direct stroke emits a path");
+        };
+        let cached = cached.elements();
+        let expected = expected.elements();
+        assert_eq!(cached.len(), expected.len());
+        for (a, b) in cached.iter().zip(expected) {
+            match (*a, *b) {
+                (PathEl::MoveTo(a), PathEl::MoveTo(b)) | (PathEl::LineTo(a), PathEl::LineTo(b)) => {
+                    assert!((a.x - b.x).abs() < 1e-9 && (a.y - b.y).abs() < 1e-9);
+                }
+                (PathEl::ClosePath, PathEl::ClosePath) => {}
+                _ => panic!("the cached outline keeps the stroke element kinds"),
+            }
+        }
+    }
+
+    #[test]
     fn the_packed_world_parses_into_world_paths_and_labels() {
         let world = World::parse(&sample()).expect("sample parses");
         assert!(!world.land.is_empty());
@@ -721,6 +894,8 @@ mod tests {
             eprintln!("no packed world data, so the backdrop paint is skipped");
             return;
         };
+        assert!(world.coast_outline.is_some());
+        assert!(world.border_outline.is_some());
         let bounds = (10.0, 10.0, 20.0, 20.0);
         let background = Color::from_hex("#f2efe9");
         let backdrop_list = backdrop(bounds, 0.0, (128.0, 128.0), background);
@@ -760,6 +935,21 @@ mod tests {
         );
         assert!(!world.labels.is_empty());
         assert!(world.labels.iter().all(|label| label.min_label > 0.0));
+    }
+
+    #[test]
+    fn repeated_country_labels_reuse_their_layout() {
+        if !has_label_face() {
+            eprintln!("no face resolves, so the world label cache is skipped");
+            return;
+        }
+        let world = World::parse(&sample()).expect("sample parses");
+        let background = Color::from_hex("#f2efe9");
+        let first = build_labels(&world, 3.0, background, 1.0);
+        let second = build_labels(&world, 3.0, background, 1.0);
+        assert!(!first.is_empty());
+        assert_eq!(first.len(), second.len());
+        assert!(std::sync::Arc::ptr_eq(&first[0].glyphs, &second[0].glyphs));
     }
 
     #[test]

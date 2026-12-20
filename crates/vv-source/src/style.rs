@@ -1035,6 +1035,26 @@ fn paint_line(
     push_expanded_stroke(&path, &style, color, scale, out);
 }
 
+/// The deviation, in screen pixels, an expanded stroke may show when flattened.
+pub(crate) const STROKE_FLATTEN_PX: f64 = 0.25;
+
+/// Expand one stroke to a flattened filled outline.
+pub(crate) fn flattened_stroke(
+    path: &BezPath,
+    style: &kurbo::Stroke,
+    tolerance: f64,
+) -> Option<BezPath> {
+    let outline = kurbo::stroke(path.iter(), style, &kurbo::StrokeOpts::default(), tolerance);
+    let mut flat = BezPath::new();
+    kurbo::flatten(outline.iter(), tolerance, |element| match element {
+        kurbo::PathEl::MoveTo(point) => flat.move_to(point),
+        kurbo::PathEl::LineTo(point) => flat.line_to(point),
+        kurbo::PathEl::ClosePath => flat.close_path(),
+        kurbo::PathEl::QuadTo(..) | kurbo::PathEl::CurveTo(..) => {}
+    });
+    (!flat.is_empty()).then_some(flat)
+}
+
 /// Expand a stroke to a flattened filled outline.
 ///
 /// The display pass counts a stroke's every vertex as a fixed floor of curve
@@ -1049,18 +1069,9 @@ pub(crate) fn push_expanded_stroke(
     scale: f64,
     out: &mut Vec<Primitive>,
 ) {
-    let tolerance = 0.25 / scale;
-    let outline = kurbo::stroke(path.iter(), style, &kurbo::StrokeOpts::default(), tolerance);
-    let mut flat = BezPath::new();
-    kurbo::flatten(outline.iter(), tolerance, |element| match element {
-        kurbo::PathEl::MoveTo(point) => flat.move_to(point),
-        kurbo::PathEl::LineTo(point) => flat.line_to(point),
-        kurbo::PathEl::ClosePath => flat.close_path(),
-        kurbo::PathEl::QuadTo(..) | kurbo::PathEl::CurveTo(..) => {}
-    });
-    if flat.is_empty() {
+    let Some(flat) = flattened_stroke(path, style, STROKE_FLATTEN_PX / scale) else {
         return;
-    }
+    };
     out.push(Primitive::Path {
         path: flat,
         transform: Affine::IDENTITY,
