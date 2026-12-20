@@ -4,7 +4,8 @@
 //! One archive holds every tile; no tile server, network worker or disk cache
 //! sits behind it. Tile parsing and styling newly landed tiles run on the shared
 //! Rayon pool, and the frame thread only drains ready tiles and asks for styled
-//! primitives.
+//! primitives. Low zoom levels within the preload budget decode at map open and
+//! stay pinned in the cache outside the LRU cap.
 //!
 //! The map's plane is the Web-Mercator world at zoom zero: 256 units per side,
 //! in `f64`. Map zoom follows the `MapLibre` convention, where one tile spans 512
@@ -47,8 +48,14 @@ pub const WORLD: f64 = 256.0;
 /// The credit line the map view paints over the tiles.
 pub const ATTRIBUTION_TEXT: &str = "© OpenMapTiles © OpenStreetMap contributors";
 
-/// How many parsed tiles the session keeps.
+/// How many parsed tiles above the preloaded low-zoom set the session keeps.
 const TILE_CAP: usize = 256;
+
+/// The deepest zoom level the map preloads when it opens.
+const PRELOAD_MAX_ZOOM: u8 = 12;
+
+/// The largest number of low-zoom tiles the map preloads.
+const PRELOAD_TILE_BUDGET: usize = 256;
 
 /// The spatial grid cell used to test label rectangle overlap.
 const COLLISION_CELL_PX: f64 = 128.0;
@@ -144,6 +151,7 @@ struct Inner {
     styles: Mutex<Styles>,
     min_zoom: u8,
     max_zoom: u8,
+    preload_zoom: Option<u8>,
     bounds: (f64, f64, f64, f64),
     home: Home,
     cache: Mutex<Cache>,
@@ -237,6 +245,7 @@ impl Map {
             zoom: home_zoom,
             center,
         };
+        let preload_zoom = preload_zoom(bounds, header.min_zoom, header.max_zoom);
         let (tx, rx) = std::sync::mpsc::channel();
         Ok(Self {
             inner: Arc::new(Inner {
@@ -249,6 +258,7 @@ impl Map {
                 }),
                 min_zoom: header.min_zoom,
                 max_zoom: header.max_zoom,
+                preload_zoom,
                 bounds,
                 home,
                 cache: Mutex::new(Cache::default()),
@@ -264,6 +274,28 @@ impl Map {
         if let Ok(mut slot) = self.inner.wake.lock() {
             *slot = wake;
         }
+    }
+
+    /// Decode and pin the low-zoom levels the archive bounds allow.
+    ///
+    /// Whole levels load from the archive floor up to the deepest one whose
+    /// bounding tile count fits [`PRELOAD_TILE_BUDGET`], never past
+    /// [`PRELOAD_MAX_ZOOM`]. The pinned tiles stay in the cache while newer
+    /// tiles age out, so a zoom out finds an ancestor already on screen.
+    pub fn preload_low_zoom(&self) {
+        let Some(top) = self.inner.preload_zoom else {
+            return;
+        };
+        let mut keys = Vec::new();
+        for z in self.inner.min_zoom..=top {
+            let (x0, x1, y0, y1) = tile_bounds(self.inner.bounds, z);
+            for y in y0..=y1 {
+                for x in x0..=x1 {
+                    keys.push(TileKey { z, x, y });
+                }
+            }
+        }
+        self.request(&keys);
     }
 
     /// The smallest and largest camera zoom this map allows.
@@ -406,13 +438,20 @@ impl Map {
                 Ok(Some(tile)) => {
                     let tile = Arc::new(tile);
                     cache.tiles.insert(key, tile);
-                    cache.order.push_back(key);
-                    while cache.tiles.len() > TILE_CAP {
-                        if let Some(old) = cache.order.pop_front() {
+                    let pinned = is_preloaded_tile(
+                        self.inner.bounds,
+                        self.inner.min_zoom,
+                        self.inner.preload_zoom,
+                        key,
+                    );
+                    if !pinned {
+                        cache.order.push_back(key);
+                        while cache.order.len() > TILE_CAP {
+                            let Some(old) = cache.order.pop_front() else {
+                                break;
+                            };
                             cache.tiles.remove(&old);
                             cache.styled.remove(&old);
-                        } else {
-                            break;
                         }
                     }
                     changed = true;
@@ -434,10 +473,11 @@ impl Map {
     /// Style layers run in style order across every ready tile, and each requested
     /// tile's ink is clipped to its own extent so buffer strips of neighbouring
     /// tiles never overlap or double their alpha. A tile that is not ready yet
-    /// paints its nearest cached ancestor at the current zoom, so a zoom level
-    /// change keeps the old level on screen until the new tiles land. Several
-    /// requested tiles that share one ancestor emit that ancestor once, clipped
-    /// to the union of their extents.
+    /// paints cached descendants that cover it whole, else its nearest cached
+    /// ancestor, or any partial cached descendants when no ancestor is cached, so
+    /// a zoom level change keeps the old level on screen until the new tiles land.
+    /// Several requested tiles that share one ancestor emit that ancestor once,
+    /// clipped to the union of their extents.
     ///
     /// Paths are rebased into coordinates local to `origin` instead of carrying
     /// a world-zero translation in their transform: `vello` casts path points to
@@ -454,26 +494,26 @@ impl Map {
         let mut groups: Vec<(TileKey, BezPath)> = Vec::new();
         let mut by_source: HashMap<TileKey, usize> = HashMap::new();
         for key in keys {
-            let Some(source) = self.resolve(*key) else {
-                continue;
-            };
-            let slot = if let Some(&slot) = by_source.get(&source) {
-                slot
-            } else {
-                let slot = groups.len();
-                groups.push((source, BezPath::new()));
-                by_source.insert(source, slot);
-                slot
-            };
-            let span = 256.0 / 2_f64.powi(i32::from(key.z));
-            let x0 = f64::from(key.x) * span - origin.0;
-            let y0 = f64::from(key.y) * span - origin.1;
-            let clip = &mut groups[slot].1;
-            clip.move_to((x0, y0));
-            clip.line_to((x0 + span, y0));
-            clip.line_to((x0 + span, y0 + span));
-            clip.line_to((x0, y0 + span));
-            clip.close_path();
+            for (source, rect) in self.resolve(*key) {
+                let slot = if let Some(&slot) = by_source.get(&source) {
+                    slot
+                } else {
+                    let slot = groups.len();
+                    groups.push((source, BezPath::new()));
+                    by_source.insert(source, slot);
+                    slot
+                };
+                let x0 = rect.0 - origin.0;
+                let y0 = rect.1 - origin.1;
+                let x1 = rect.2 - origin.0;
+                let y1 = rect.3 - origin.1;
+                let clip = &mut groups[slot].1;
+                clip.move_to((x0, y0));
+                clip.line_to((x1, y0));
+                clip.line_to((x1, y1));
+                clip.line_to((x0, y1));
+                clip.close_path();
+            }
         }
         let sources: Vec<TileKey> = groups.iter().map(|(source, _)| *source).collect();
         self.prefetch_styled(&sources, zoom, pixel_ratio, origin);
@@ -545,21 +585,17 @@ impl Map {
         let mut groups: Vec<SourceLabels> = Vec::new();
         let mut by_source: HashMap<TileKey, usize> = HashMap::new();
         for key in keys {
-            let Some(source) = self.resolve(*key) else {
-                continue;
-            };
-            let span = 256.0 / 2_f64.powi(i32::from(key.z));
-            let x0 = f64::from(key.x) * span;
-            let y0 = f64::from(key.y) * span;
-            let slot = if let Some(&slot) = by_source.get(&source) {
-                slot
-            } else {
-                let slot = groups.len();
-                groups.push((source, Vec::new()));
-                by_source.insert(source, slot);
-                slot
-            };
-            groups[slot].1.push((x0, y0, x0 + span, y0 + span));
+            for (source, rect) in self.resolve(*key) {
+                let slot = if let Some(&slot) = by_source.get(&source) {
+                    slot
+                } else {
+                    let slot = groups.len();
+                    groups.push((source, Vec::new()));
+                    by_source.insert(source, slot);
+                    slot
+                };
+                groups[slot].1.push(rect);
+            }
         }
         let mut sources = Vec::new();
         for (source, extents) in groups {
@@ -653,12 +689,27 @@ impl Map {
         Arc::from(out)
     }
 
-    /// The tile whose geometry stands in for `key`: the tile itself when cached,
-    /// otherwise its nearest cached ancestor down to the archive's floor.
-    fn resolve(&self, key: TileKey) -> Option<TileKey> {
-        let cache = self.inner.cache.lock().ok()?;
+    /// The cached tiles whose geometry stands in for `key`, each with the
+    /// world-zero rectangle its ink is clipped to.
+    ///
+    /// The exact tile wins. Otherwise cached descendants that cover the whole
+    /// extent replace the tile. When they cover only part of it, the nearest
+    /// cached ancestor still covers the tile whole; without one, the cached
+    /// descendants paint their own extents and leave the rest to the pending
+    /// tile.
+    fn resolve(&self, key: TileKey) -> Vec<(TileKey, TileRect)> {
+        let Ok(cache) = self.inner.cache.lock() else {
+            return Vec::new();
+        };
         if cache.tiles.contains_key(&key) {
-            return Some(key);
+            return vec![(key, tile_rect(key))];
+        }
+        let descendants = cached_descendants(&cache, key);
+        if !descendants.is_empty() && descendants_cover(&descendants, key) {
+            return descendants
+                .into_iter()
+                .map(|child| (child, tile_rect(child)))
+                .collect();
         }
         let mut z = key.z;
         let mut x = key.x;
@@ -669,10 +720,13 @@ impl Map {
             y /= 2;
             let ancestor = TileKey { z, x, y };
             if cache.tiles.contains_key(&ancestor) {
-                return Some(ancestor);
+                return vec![(ancestor, tile_rect(key))];
             }
         }
-        None
+        descendants
+            .into_iter()
+            .map(|child| (child, tile_rect(child)))
+            .collect()
     }
 
     fn prefetch_styled(&self, keys: &[TileKey], zoom: f64, pixel_ratio: f64, origin: (f64, f64)) {
@@ -775,6 +829,103 @@ impl Map {
         cache.styled.insert(key, Arc::clone(&styled));
         Some(styled)
     }
+}
+
+fn tile_rect(key: TileKey) -> TileRect {
+    let span = 256.0 / 2_f64.powi(i32::from(key.z));
+    let x0 = f64::from(key.x) * span;
+    let y0 = f64::from(key.y) * span;
+    (x0, y0, x0 + span, y0 + span)
+}
+
+fn ancestor_at(key: TileKey, z: u8) -> TileKey {
+    let shift = u32::from(key.z - z);
+    TileKey {
+        z,
+        x: key.x >> shift,
+        y: key.y >> shift,
+    }
+}
+
+fn cached_descendants(cache: &Cache, key: TileKey) -> Vec<TileKey> {
+    let mut candidates: Vec<TileKey> = cache
+        .tiles
+        .keys()
+        .copied()
+        .filter(|tile| tile.z > key.z && ancestor_at(*tile, key.z) == key)
+        .collect();
+    candidates.sort_unstable_by_key(|tile| (tile.z, tile.y, tile.x));
+    let mut selected: Vec<TileKey> = Vec::new();
+    for tile in candidates {
+        let covered = selected
+            .iter()
+            .any(|chosen| chosen.z < tile.z && ancestor_at(tile, chosen.z) == *chosen);
+        if !covered {
+            selected.push(tile);
+        }
+    }
+    selected
+}
+
+fn descendants_cover(descendants: &[TileKey], key: TileKey) -> bool {
+    let (x0, y0, x1, y1) = tile_rect(key);
+    let area = (x1 - x0) * (y1 - y0);
+    let covered: f64 = descendants
+        .iter()
+        .map(|child| {
+            let (x0, y0, x1, y1) = tile_rect(*child);
+            (x1 - x0) * (y1 - y0)
+        })
+        .sum();
+    (covered - area).abs() <= area * 1e-9
+}
+
+fn tile_bounds(bounds: TileRect, z: u8) -> (u32, u32, u32, u32) {
+    let side = 1_u32 << z;
+    let coord = |value: f64| -> u32 {
+        let scaled = (value.clamp(0.0, WORLD) / WORLD) * f64::from(side);
+        scaled.floor().clamp(0.0, f64::from(side - 1)) as u32
+    };
+    let x0 = coord(bounds.0);
+    let x1 = coord(bounds.2);
+    let y0 = coord(bounds.1);
+    let y1 = coord(bounds.3);
+    (x0, x1, y0, y1)
+}
+
+fn is_preloaded_tile(
+    bounds: TileRect,
+    min_zoom: u8,
+    preload_zoom: Option<u8>,
+    key: TileKey,
+) -> bool {
+    let Some(top) = preload_zoom else {
+        return false;
+    };
+    if key.z < min_zoom || key.z > top {
+        return false;
+    }
+    let (x0, x1, y0, y1) = tile_bounds(bounds, key.z);
+    x0 <= key.x && key.x <= x1 && y0 <= key.y && key.y <= y1
+}
+
+fn preload_zoom(bounds: TileRect, min_zoom: u8, max_zoom: u8) -> Option<u8> {
+    let top = max_zoom.min(PRELOAD_MAX_ZOOM);
+    let mut total = 0_u64;
+    let mut chosen = None;
+    for z in min_zoom..=top {
+        let (x0, x1, y0, y1) = tile_bounds(bounds, z);
+        let count = u64::from(x1 - x0 + 1) * u64::from(y1 - y0 + 1);
+        let Some(next) = total.checked_add(count) else {
+            break;
+        };
+        if next > PRELOAD_TILE_BUDGET as u64 {
+            break;
+        }
+        total = next;
+        chosen = Some(z);
+    }
+    chosen
 }
 
 type StyledKey = (u64, u64, u64, u64, u64);
@@ -1269,6 +1420,25 @@ mod tests {
         (dir, map)
     }
 
+    fn land_tile() -> Tile {
+        Tile {
+            layers: vec![MvtLayer {
+                name: "land".to_owned(),
+                extent: 4096,
+                keys: Vec::new(),
+                values: Vec::new(),
+                features: vec![Feature {
+                    tags: Vec::new(),
+                    geometry: Geometry::Polygons(vec![vec![
+                        [0.0, 0.0],
+                        [4096.0, 0.0],
+                        [4096.0, 4096.0],
+                    ]]),
+                }],
+            }],
+        }
+    }
+
     fn gradient(from: (f64, f64), to: (f64, f64)) -> Paint {
         let stops: Arc<[Stop]> = Arc::from([
             Stop {
@@ -1311,6 +1481,94 @@ mod tests {
         assert!((got_from.1 - (from.1 - origin.1)).abs() < 1e-12);
         assert!((got_to.0 - (to.0 - origin.0)).abs() < 1e-12);
         assert!((got_to.1 - (to.1 - origin.1)).abs() < 1e-12);
+    }
+
+    #[test]
+    fn preload_zoom_fits_the_tile_budget() {
+        let saarland = (
+            lon_to_world0(6.350_17),
+            lat_to_world0(49.641_456),
+            lon_to_world0(7.406_287),
+            lat_to_world0(49.040_133),
+        );
+        assert_eq!(preload_zoom(saarland, 0, 19), Some(12));
+        let mut count = 0_u32;
+        for z in 0..=12 {
+            let (x0, x1, y0, y1) = tile_bounds(saarland, z);
+            count += (x1 - x0 + 1) * (y1 - y0 + 1);
+        }
+        assert_eq!(count, 215);
+        let (x0, _, y0, _) = tile_bounds(saarland, 12);
+        assert!(is_preloaded_tile(
+            saarland,
+            0,
+            Some(12),
+            TileKey {
+                z: 12,
+                x: x0,
+                y: y0
+            }
+        ));
+        assert!(!is_preloaded_tile(
+            saarland,
+            0,
+            Some(12),
+            TileKey {
+                z: 12,
+                x: x0 - 1,
+                y: y0,
+            }
+        ));
+        assert!(!is_preloaded_tile(
+            saarland,
+            0,
+            Some(12),
+            TileKey {
+                z: 13,
+                x: x0 * 2,
+                y: y0 * 2,
+            }
+        ));
+        assert_eq!(preload_zoom((0.0, 0.0, WORLD, WORLD), 0, 19), Some(3));
+    }
+
+    #[test]
+    fn preload_asks_for_the_low_zoom_tiles() {
+        let (_dir, map) = test_map();
+        map.preload_low_zoom();
+        let cache = map.inner.cache.lock().expect("cache");
+        assert_eq!(cache.pending.len(), 21);
+        assert!(cache.pending.contains(&TileKey { z: 2, x: 3, y: 3 }));
+        assert!(cache.pending.iter().all(|key| key.z <= 2));
+    }
+
+    #[test]
+    fn preloaded_low_zoom_tiles_do_not_age_out() {
+        let (_dir, map) = test_map();
+        let pinned = TileKey { z: 0, x: 0, y: 0 };
+        map.inner
+            .tx
+            .send(TileMsg {
+                key: pinned,
+                tile: Ok(Some(Tile::default())),
+            })
+            .expect("send pinned tile");
+        for x in 0..=256 {
+            map.inner
+                .tx
+                .send(TileMsg {
+                    key: TileKey { z: 9, x, y: 0 },
+                    tile: Ok(Some(Tile::default())),
+                })
+                .expect("send high zoom tile");
+        }
+        assert!(map.poll());
+        let cache = map.inner.cache.lock().expect("cache");
+        assert!(cache.tiles.contains_key(&pinned));
+        assert!(!cache.tiles.contains_key(&TileKey { z: 9, x: 0, y: 0 }));
+        assert!(cache.tiles.contains_key(&TileKey { z: 9, x: 256, y: 0 }));
+        assert_eq!(cache.order.len(), TILE_CAP);
+        assert_eq!(cache.tiles.len(), TILE_CAP + 1);
     }
 
     #[test]
@@ -1367,7 +1625,13 @@ mod tests {
             .tiles
             .insert(ancestor, Arc::new(tile));
         let children = [TileKey { z: 2, x: 0, y: 0 }, TileKey { z: 2, x: 1, y: 0 }];
-        assert_eq!(map.resolve(children[0]), Some(ancestor));
+        assert_eq!(
+            map.resolve(children[0])
+                .into_iter()
+                .map(|(source, _)| source)
+                .collect::<Vec<_>>(),
+            vec![ancestor]
+        );
         let list = map.scene(&children, 2.0, (0.0, 0.0), 1.0);
         assert!(!list.is_empty(), "the ancestor paints the child's hole");
         let clips = list
@@ -1375,6 +1639,96 @@ mod tests {
             .filter(|primitive| matches!(primitive, Primitive::PushClip { .. }))
             .count();
         assert_eq!(clips, 1, "two children share one ancestor clip");
+    }
+
+    #[test]
+    fn a_missing_tile_draws_its_covering_cached_descendants() {
+        let (_dir, map) = test_map();
+        let parent = TileKey { z: 0, x: 0, y: 0 };
+        let children = [
+            TileKey { z: 1, x: 0, y: 0 },
+            TileKey { z: 1, x: 1, y: 0 },
+            TileKey { z: 1, x: 0, y: 1 },
+            TileKey { z: 1, x: 1, y: 1 },
+        ];
+        {
+            let mut cache = map.inner.cache.lock().expect("cache");
+            for child in children {
+                cache.tiles.insert(child, Arc::new(land_tile()));
+            }
+        }
+        let resolved: Vec<TileKey> = map
+            .resolve(parent)
+            .into_iter()
+            .map(|(source, _)| source)
+            .collect();
+        assert_eq!(resolved, children);
+        let list = map.scene(&[parent], 0.0, (0.0, 0.0), 1.0);
+        let clips = list
+            .iter()
+            .filter(|primitive| matches!(primitive, Primitive::PushClip { .. }))
+            .count();
+        assert_eq!(clips, 4, "each cached child is clipped to its own extent");
+    }
+
+    #[test]
+    fn partial_descendants_keep_the_ancestor_fallback() {
+        let (_dir, map) = test_map();
+        let parent = TileKey { z: 1, x: 0, y: 0 };
+        let child = TileKey { z: 2, x: 0, y: 0 };
+        let ancestor = TileKey { z: 0, x: 0, y: 0 };
+        {
+            let mut cache = map.inner.cache.lock().expect("cache");
+            cache.tiles.insert(child, Arc::new(land_tile()));
+            cache.tiles.insert(ancestor, Arc::new(land_tile()));
+        }
+        assert_eq!(map.resolve(parent), vec![(ancestor, tile_rect(parent))]);
+        map.inner
+            .cache
+            .lock()
+            .expect("cache")
+            .tiles
+            .remove(&ancestor);
+        assert_eq!(map.resolve(parent), vec![(child, tile_rect(child))]);
+    }
+
+    #[test]
+    fn map_labels_draw_from_cached_descendants() {
+        if crate::svg::sans_serif_face().is_none() {
+            eprintln!("no font resolves, so the descendant label test is skipped");
+            return;
+        }
+        let style = r##"{"layers":[{"id":"place","type":"symbol","source-layer":"place","layout":{"text-field":"{name}","text-size":16},"paint":{"text-color":"#000000"}}]}"##;
+        let (_dir, map) = test_map_with_style(style);
+        let parent = TileKey { z: 0, x: 0, y: 0 };
+        let child = TileKey { z: 1, x: 0, y: 0 };
+        let tile = Tile {
+            layers: vec![MvtLayer {
+                name: "place".into(),
+                extent: 4096,
+                keys: vec!["name".into()],
+                values: vec![MvtValue::String("A".into())],
+                features: vec![Feature {
+                    tags: vec![0, 0],
+                    geometry: Geometry::Points(vec![[2048.0, 2048.0]]),
+                }],
+            }],
+        };
+        map.inner
+            .cache
+            .lock()
+            .expect("cache")
+            .tiles
+            .insert(child, Arc::new(tile));
+        let list = map.labels(
+            &[parent],
+            4.0,
+            (0.0, 0.0),
+            0.0,
+            (0.0, 0.0, 256.0, 256.0),
+            1.0,
+        );
+        assert_eq!(list.len(), 1, "the cached child carries its parent's label");
     }
 
     #[test]

@@ -316,6 +316,7 @@ impl MapView {
         camera.scale = scale;
         camera.target_scale = camera.scale;
         let scene_worker = spawn_scene_worker(map.clone(), wake.clone());
+        map.preload_low_zoom();
         let credit_enabled = map_attribution(std::env::var(CREDIT_ENV).ok().as_deref());
         let credit = if credit_enabled {
             credit_label(1.0, false)

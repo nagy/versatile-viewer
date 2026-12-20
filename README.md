@@ -199,8 +199,11 @@ the view center with a quarter-turn snap on release, `Shift+r` holds the point
 under the pointer, the wheel, `+`, `-`, `Space` and `Shift+Space` zoom, `g`
 returns to the archive home and clears the turn, and `q` quits. A discrete zoom
 eases toward its target like the image wheel zoom, and a tile that has not
-decoded yet draws its cached ancestor, so the last map stays on screen while new
-tiles land. The map pans freely past its archive bounds like a picture. The
+decoded yet draws covering cached descendants when they cover it whole, else its
+cached ancestor, or the cached descendants for the part they cover when no
+ancestor is cached, so the last map stays on screen while new tiles land. The map
+preloads and pins its low zoom levels within a bounded tile budget, so zooming
+out to them finds a decoded level already on screen. The map pans freely past its archive bounds like a picture. The
 window title shows the zoom and the geographic center. There is no tilt; the
 `r` turn is the only rotation.
 
