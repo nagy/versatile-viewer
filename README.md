@@ -324,6 +324,10 @@ write and the next frame, and the thumbnail cache keeps plain pixels. On a map
 the same key also switches the bundled OpenMapTiles fallback to its dark
 naysayer style; an explicit or sidecar style stays untouched.
 
+When recolor is off, the window and grid background is white in a light desktop
+session and the naysayer paper in a dark one, as `theme::system_prefers_dark()`
+reports it. Recolor always keeps the naysayer paper so its pages have no seam.
+
 The two colors are `THEME` in `crates/vv-core/src/theme.rs`: `paper` is what
 white becomes and `ink` what black becomes, and the paper is the window
 background itself, so a recolored page fills the window with no shade of another

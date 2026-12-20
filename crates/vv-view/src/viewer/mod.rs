@@ -66,8 +66,8 @@ use crate::{
     surface::{Crop, Size, Surface, View, open_book_surface},
     theme,
     view::{
-        BACKGROUND, Mode, OpenAlign, Prefetch, Ramps, ViewState, ZoomMode, page_glide,
-        pan_drag_speed,
+        Mode, OpenAlign, Prefetch, Ramps, ViewState, ZoomMode, page_glide, pan_drag_speed,
+        window_background,
     },
 };
 
@@ -188,8 +188,8 @@ impl Launch {
     /// A launch that opens no source at all.
     ///
     /// A caller that pushes its own content (`vv --mcp` with no path) starts here:
-    /// the window opens at the default size, the pane clears to `BACKGROUND`, and
-    /// the first [`Push`] fills it.
+    /// the window opens at the default size, the pane clears to the session's
+    /// window background, and the first [`Push`] fills it.
     #[must_use]
     pub fn blank(shows_grid: bool) -> Self {
         Self {
@@ -413,6 +413,8 @@ pub struct Viewer {
     /// The theme is a shader uniform and never a pixel, so flipping this costs one
     /// uniform write and no decode (see [`vv_core::theme`]).
     recolor: bool,
+    /// Whether the desktop preferred a dark appearance when the viewer opened.
+    dark: bool,
 
     // --- input ---
     input: Input,
@@ -583,6 +585,7 @@ impl Viewer {
             title_open_id: None,
             painted_gen: 0,
             recolor: false,
+            dark: theme::system_prefers_dark(),
             quit: false,
             last_win: None,
             opening: true,
@@ -807,7 +810,8 @@ impl Viewer {
     ) -> Result<()> {
         self.elapsed += f64::from(dt);
         self.renderer.begin(&self.queue, size);
-        self.renderer.set_clear(BACKGROUND);
+        self.renderer
+            .set_clear(window_background(self.dark, self.recolor));
         // The theme is one uniform, written only when the flag moved, so a
         // frame that changed nothing costs nothing.
         self.renderer

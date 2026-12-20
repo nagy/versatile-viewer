@@ -53,8 +53,17 @@ use vv_gpu::{
 use vv_source::surface::{View, open_surface};
 use winit::event::MouseButton;
 
-/// The window background, which the viewer clears to.
+/// The naysayer window background.
 const CLEAR: Color = Color::new(0x06, 0x23, 0x29, 0xff);
+
+/// The window background a viewer clears to in this desktop session.
+fn viewer_clear() -> Color {
+    if vv_view::theme::system_prefers_dark() {
+        CLEAR
+    } else {
+        Color::WHITE
+    }
+}
 
 /// One offscreen render target and the renderer that paints it.
 struct Canvas {
@@ -1234,7 +1243,7 @@ fn a_listed_treemap_draws_the_lines_its_plane_does() {
         .render(View::whole(0, 1.0))
         .expect("the plane paints");
 
-    let off = misses_the_pixels(&listed, &want, canvas.size);
+    let off = misses_the_pixels(&listed, &want, canvas.size, CLEAR.to_bytes());
     assert!(
         off * 50 < 1280 * 800,
         "{off} of 1024000 pixels miss the plane, so the list did not land on it"
@@ -1360,7 +1369,7 @@ fn a_launch_grows_no_picture_into_its_window() {
         canvas.size,
     );
     let mut host = NullHost;
-    let clear = [CLEAR.r, CLEAR.g, CLEAR.b, CLEAR.a];
+    let clear = viewer_clear().to_bytes();
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
     let mut boxes: Vec<Box> = Vec::new();
     while boxes.len() < 12 {
@@ -1441,7 +1450,7 @@ fn first_picture(
     viewer: &mut vv_view::viewer::Viewer,
     host: &mut NullHost,
 ) -> Pixels {
-    let clear = [CLEAR.r, CLEAR.g, CLEAR.b, CLEAR.a];
+    let clear = viewer_clear().to_bytes();
     let first = shot_frame_at(canvas, viewer, host, 0.0);
     assert_eq!(
         first.at(800, 800),
@@ -1699,7 +1708,7 @@ fn a_slow_drag_of_a_treemap_window_fills_it_on_every_frame() {
     }
     // A hand on the window border: a pixel every fourth frame, which leaves the
     // frames between two pixels for the list of a plane to land on.
-    let clear = [CLEAR.r, CLEAR.g, CLEAR.b, CLEAR.a];
+    let clear = viewer_clear().to_bytes();
     let mut width = canvas.size.0;
     for step in 0..30u32 {
         if step > 0 && step % 4 == 0 {
@@ -2148,7 +2157,7 @@ fn a_listed_svg_lands_where_its_plane_does() {
         canvas.size,
         "the plane paints at the window size"
     );
-    let off = misses_the_pixels(&pixels, &want, canvas.size);
+    let off = misses_the_pixels(&pixels, &want, canvas.size, CLEAR.to_bytes());
     assert!(
         off * 50 < 200 * 200,
         "{off} of 40000 pixels miss the plane, so the list did not land on it"
@@ -2224,7 +2233,7 @@ fn a_listed_document_paints_its_plane_until_the_pass_lands() {
     );
     let total = canvas.size.0 as usize * canvas.size.1 as usize;
     for (regime, pixels) in [("the raster", raster), ("the list", listed)] {
-        let off = misses_the_pixels(&pixels, &want, canvas.size);
+        let off = misses_the_pixels(&pixels, &want, canvas.size, viewer_clear().to_bytes());
         assert!(
             off * 50 < total,
             "{off} of {total} pixels miss the plane in {regime}"
@@ -2283,7 +2292,7 @@ fn a_scene_file_paints_its_list() {
         waiting.get_or_insert(pixels);
         std::thread::sleep(std::time::Duration::from_millis(4));
     };
-    let clear = [CLEAR.r, CLEAR.g, CLEAR.b, CLEAR.a];
+    let clear = viewer_clear().to_bytes();
     // A scene has no raster behind it, so a frame that draws no list falls back
     // to nothing: the background is the whole picture.
     let waiting = waiting.expect("a frame of the build drew no list");
@@ -2633,7 +2642,7 @@ fn a_pushed_scene_installs_its_list() {
         [255, 0, 0, 255],
         "the left half is red"
     );
-    let clear = [CLEAR.r, CLEAR.g, CLEAR.b, CLEAR.a];
+    let clear = viewer_clear().to_bytes();
     assert_eq!(
         listed.at(256, 8),
         clear,
@@ -2701,7 +2710,7 @@ fn a_second_pushed_scene_re_encodes_the_list() {
         [0, 0, 255, 255],
     );
     let after = shot_frame_read(&canvas, &mut viewer, &mut host);
-    let clear = [CLEAR.r, CLEAR.g, CLEAR.b, CLEAR.a];
+    let clear = viewer_clear().to_bytes();
     assert_eq!(
         after.at(768, 384),
         clear,
@@ -2781,8 +2790,12 @@ fn a_pushed_picture_replaces_a_scene_list() {
 /// A vector file paints no paper of its own, so the raster is transparent where
 /// the tree draws nothing and the frame shows the window color there.
 /// Partial alpha is an antialiased edge and answers to neither painter.
-fn misses_the_pixels(frame: &Pixels, want: &vv_source::DecodedImage, size: (u32, u32)) -> usize {
-    let clear = [CLEAR.r, CLEAR.g, CLEAR.b, CLEAR.a];
+fn misses_the_pixels(
+    frame: &Pixels,
+    want: &vv_source::DecodedImage,
+    size: (u32, u32),
+    clear: [u8; 4],
+) -> usize {
     let mut off = 0;
     for y in 0..size.1 as usize {
         for x in 0..size.0 as usize {
@@ -4211,12 +4224,12 @@ fn a_selected_cell_wears_a_two_tone_ring() {
     );
     assert_eq!(
         pixels.at(x0 - 1, mid_y),
-        CLEAR.to_bytes(),
+        viewer_clear().to_bytes(),
         "the gap outside the thumb"
     );
     assert_eq!(
         pixels.at(mid_x, y0 - 1),
-        CLEAR.to_bytes(),
+        viewer_clear().to_bytes(),
         "above the thumb"
     );
 }
@@ -4354,7 +4367,7 @@ fn a_document_opened_from_the_grid_keeps_its_page_in_its_slot() {
     // The sample sits in the empty slot and left of every page a correct draw
     // makes, so only a picture stretched over the whole plane reaches it.
     let (empty, cover) = ((30, 32), (112, 32));
-    let background = [0x06, 0x23, 0x29, 0xff];
+    let background = viewer_clear().to_bytes();
     let mut landed = false;
     for _ in 0..120 {
         let view = canvas
@@ -4452,7 +4465,7 @@ fn a_step_between_two_documents_keeps_the_file_before_it_out_of_the_window() {
     // pixel of the left slot is background until a stretched page reaches it.
     host.press(&mut viewer, winit::keyboard::KeyCode::KeyN);
     let (left_slot, right_slot) = ((320, 100), (600, 100));
-    let background = [0x06, 0x23, 0x29, 0xff];
+    let background = viewer_clear().to_bytes();
     let mut landed = false;
     for _ in 0..120 {
         let pixels = frame(&mut viewer, &canvas, &mut host);
@@ -5149,7 +5162,7 @@ fn a_pushed_picture_lands_in_a_blank_viewer() {
     };
 
     // A blank launch clears to the background and shows nothing.
-    assert_eq!(frame(&mut viewer).at(16, 16), [6, 0x23, 0x29, 0xff]);
+    assert_eq!(frame(&mut viewer).at(16, 16), viewer_clear().to_bytes());
     let status = viewer.status();
     assert_eq!(
         (status.grid, status.planes, status.source.as_str()),
@@ -5192,7 +5205,7 @@ fn a_pushed_picture_lands_in_a_blank_viewer() {
         .recv_timeout(std::time::Duration::from_secs(30))
         .expect("the clear answers");
     assert_eq!((status.grid, status.planes), (true, 0));
-    assert_eq!(frame(&mut viewer).at(16, 16), [6, 0x23, 0x29, 0xff]);
+    assert_eq!(frame(&mut viewer).at(16, 16), viewer_clear().to_bytes());
 }
 
 /// The height of one page of [`heavy_plane`], in surface units.
@@ -5824,7 +5837,7 @@ fn a_page_step_never_paints_the_window_background() {
     // placed a window up composites nothing, so this frame is the coarse plane.
     host.press(&mut viewer, winit::keyboard::KeyCode::PageDown);
     let press = shot_frame_read(&canvas, &mut viewer, &mut host);
-    let clear = count(&press, CLEAR);
+    let clear = count(&press, viewer_clear());
     assert!(
         clear * 2 < 128 * 64,
         "the frame of the press is a picture, not the window background: {clear} clear pixels"
@@ -5869,7 +5882,8 @@ fn a_page_step_paints_every_frame_from_the_display_list() {
     let path = dir.path().join("manual.pdf");
     // Fifteen spreads of two pages each: the cover, then fourteen more.
     let document = pdf_with_box(30, [0, 0, 64, 64], |_page| {
-        let mut content = String::from("0 0 0 rg\n");
+        // Yellow paper keeps the page distinct from the white day background.
+        let mut content = String::from("1 1 0 rg\n0 0 64 64 re f\n0 0 0 rg\n");
         for bar in 0..8 {
             let _ = writeln!(content, "{} 0 4 64 re f", bar * 8);
         }
@@ -5922,7 +5936,7 @@ fn a_page_step_paints_every_frame_from_the_display_list() {
             ink(&pixels)
         );
         assert_eq!(
-            count(&pixels, CLEAR),
+            count(&pixels, viewer_clear()),
             0,
             "frame {frame} of the step fills the window"
         );

@@ -48,6 +48,23 @@ use crate::{
 
 pub const BACKGROUND: Color = Color::new(0x06, 0x23, 0x29, 0xff);
 
+/// The window background in a light desktop session, when recolor is off.
+pub const DAY_BACKGROUND: Color = Color::new(0xff, 0xff, 0xff, 0xff);
+
+/// The window background for the current appearance.
+///
+/// A light session clears to [`DAY_BACKGROUND`]; a dark desktop keeps the
+/// naysayer [`BACKGROUND`]. Recolor also keeps it, because that is the paper a
+/// recolored picture already paints.
+#[must_use]
+pub const fn window_background(prefers_dark: bool, recolor: bool) -> Color {
+    if prefers_dark || recolor {
+        BACKGROUND
+    } else {
+        DAY_BACKGROUND
+    }
+}
+
 /// The border that marks a region selection.
 /// It stays bright over the veil, so a region reads on a dark picture too.
 pub const SELECTION_BORDER: Color = Color::new(0xff, 0xff, 0xff, 0xff);
@@ -2582,6 +2599,15 @@ mod tests {
     #[test]
     fn the_recolor_paper_is_the_window_background() {
         assert_eq!(theme::THEME.paper, BACKGROUND);
+    }
+
+    #[test]
+    fn the_window_background_follows_the_desktop_appearance() {
+        assert_eq!(window_background(false, false), DAY_BACKGROUND);
+        assert_eq!(window_background(true, false), BACKGROUND);
+        assert_eq!(window_background(false, true), BACKGROUND);
+        assert_eq!(window_background(true, true), BACKGROUND);
+        assert_eq!(DAY_BACKGROUND, Color::new(0xff, 0xff, 0xff, 0xff));
     }
 
     #[test]

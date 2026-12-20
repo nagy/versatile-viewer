@@ -63,7 +63,7 @@ A format this viewer does not parse arrives only as a converter's answer, which 
 - `vello` and `vello_encoding` 0.12.1 are patched in `flake.nix` through `nagy.rust.cargoVendorPatches`: `render_to_texture` reads the bump counters and retries with grown buffers up to the device binding limit, then returns an error instead of blanking. The patch keeps the vello public API unchanged, so a direct cargo build still compiles against the upstream crate; keep it that way. The patch files live in `nix/patches/`.
 - The backend is Vulkan only (`Backends::VULKAN`, features `vulkan` and `wgsl`). Keep that set fixed.
 - One color space and one alpha convention run from the decoder to the swapchain: a non-sRGB swapchain, every texture `Rgba8Unorm`, straight alpha. Do not mix them.
-- The recolor theme is a map the fragment stage runs on a sampled picture, so no texture, no decode and no cache entry ever holds a recolored byte.
+- The recolor theme is a map the fragment stage runs on a sampled picture, so no texture, no decode and no cache entry ever holds a recolored byte. With recolor off, the window and grid clear to white in a light desktop session and to the naysayer paper in a dark one (`theme::system_prefers_dark()`); recolor always keeps the naysayer paper.
 - `MAX_TEXTURE_SIDE` is the decode policy, and `texture::Uploader` clamps every upload to the adapter, so a decoded size never depends on the host.
 - `Renderer::render_into` paints the batch into any texture view, which is how a host without a window and the offscreen paints read pixels back.
 
