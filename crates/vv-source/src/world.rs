@@ -501,7 +501,7 @@ fn push_outline(
         let path = outline.path(width, origin);
         if !path.is_empty() {
             out.push(Primitive::Path {
-                path,
+                path: path.into(),
                 transform: Affine::IDENTITY,
                 fill: Some(Paint::Solid(color)),
                 fill_rule: FillRule::NonZero,
@@ -552,7 +552,7 @@ pub(crate) fn backdrop(
     let fade = |color: Color| apply_opacity(color, opacity);
     let mut out = Vec::with_capacity(3);
     out.push(Primitive::Path {
-        path: translated_path(&world.land, -origin.0, -origin.1),
+        path: translated_path(&world.land, -origin.0, -origin.1).into(),
         transform: Affine::IDENTITY,
         fill: Some(Paint::Solid(fade(palette.land))),
         fill_rule: FillRule::EvenOdd,
@@ -621,7 +621,7 @@ pub(crate) fn marker(
     path.line_to((rect.x0, rect.y1));
     path.close_path();
     let fill = Primitive::Path {
-        path: translated_path(&path, -origin.0, -origin.1),
+        path: translated_path(&path, -origin.0, -origin.1).into(),
         transform: Affine::IDENTITY,
         fill: Some(Paint::Solid(fade(palette.marker_fill))),
         fill_rule: FillRule::NonZero,

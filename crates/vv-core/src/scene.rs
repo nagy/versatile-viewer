@@ -237,8 +237,8 @@ pub enum Primitive {
     },
     /// A filled and stroked path.
     Path {
-        /// The path, in its own units.
-        path: BezPath,
+        /// The path, in its own units, shared with every list that places it.
+        path: Arc<BezPath>,
         /// Where the path lands in surface units.
         transform: Affine,
         /// The fill, or `None` for an outline alone.
@@ -309,7 +309,7 @@ impl Primitive {
     pub fn placed(&self, at: Affine) -> Self {
         match self {
             Self::Rect { rect, paint } => Self::Path {
-                path: kurbo::Shape::to_path(rect, 0.1),
+                path: Arc::new(kurbo::Shape::to_path(rect, 0.1)),
                 transform: at,
                 fill: Some(paint.placed(at)),
                 fill_rule: FillRule::NonZero,
@@ -322,7 +322,7 @@ impl Primitive {
                 fill_rule,
                 stroke,
             } => Self::Path {
-                path: path.clone(),
+                path: Arc::clone(path),
                 transform: at * *transform,
                 fill: fill.as_ref().map(|paint| paint.placed(at)),
                 fill_rule: *fill_rule,
@@ -410,7 +410,7 @@ mod tests {
         let own = Affine::translate((5.0, 0.0));
 
         let path = Primitive::Path {
-            path: BezPath::new(),
+            path: Arc::new(BezPath::new()),
             transform: own,
             fill: Some(paint.clone()),
             fill_rule: FillRule::EvenOdd,
@@ -442,7 +442,7 @@ mod tests {
         };
         assert_eq!(transform, at);
         assert_eq!(fill, Some(paint));
-        let bounds = at.transform_rect_bbox(kurbo::Shape::bounding_box(&path));
+        let bounds = at.transform_rect_bbox(kurbo::Shape::bounding_box(path.as_ref()));
         assert_eq!(bounds, Rect::new(20.0, 40.0, 28.0, 44.0));
 
         let clip = Primitive::PushClip {

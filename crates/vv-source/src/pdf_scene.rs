@@ -285,7 +285,7 @@ impl PdfScene {
         }
         let opened = self.open_clip(clip.as_ref());
         self.out.push(Primitive::Path {
-            path: merged,
+            path: merged.into(),
             transform: Affine::IDENTITY,
             fill: Some(paint),
             fill_rule: fill_rule(rule),
@@ -324,7 +324,7 @@ impl PdfScene {
         let style = outline_style(stroke);
         for placed in outlines {
             self.out.push(Primitive::Path {
-                path: placed,
+                path: placed.into(),
                 transform: props.transform,
                 fill: None,
                 fill_rule: scene::FillRule::NonZero,
@@ -390,7 +390,7 @@ impl<'a> Device<'a> for PdfScene {
         };
         let opened = self.open_clip(clip.as_ref());
         self.out.push(Primitive::Path {
-            path: path.clone(),
+            path: path.clone().into(),
             transform: props.transform,
             fill: fill.as_ref().map(|(paint, _)| paint.clone()),
             fill_rule: fill.map_or(scene::FillRule::NonZero, |(_, rule)| rule),
@@ -966,7 +966,7 @@ trailer<</Root 1 0 R/Size 6>>";
         );
         // The fixture draws at 72 by 700 points on a page of 612 by 792, with
         // the y axis of the render space pointing down.
-        let bounds = kurbo::Shape::bounding_box(path);
+        let bounds = kurbo::Shape::bounding_box(path.as_ref());
         assert!(
             bounds.x0 > 60.0 && bounds.max_x() < 200.0,
             "the run sits at the left margin: {bounds:?}"

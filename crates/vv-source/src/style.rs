@@ -525,35 +525,10 @@ impl Style {
         let Some(source_layer) = tile.layer(&style_layer.source) else {
             return;
         };
-        for feature in &source_layer.features {
-            if !style_layer.accepts(source_layer, feature, zoom) {
-                continue;
-            }
-            let ctx = Eval {
-                zoom,
-                layer: Some(source_layer),
-                feature: Some(feature),
-            };
-            match style_layer.kind {
-                Kind::Fill => paint_fill(
-                    style_layer,
-                    source_layer,
-                    feature,
-                    &ctx,
-                    (origin_x, origin_y, tile_span),
-                    scale,
-                    out,
-                ),
-                Kind::Line => paint_line(
-                    style_layer,
-                    source_layer,
-                    feature,
-                    &ctx,
-                    (origin_x, origin_y, tile_span),
-                    scale,
-                    out,
-                ),
-            }
+        let place = (origin_x, origin_y, tile_span);
+        match style_layer.kind {
+            Kind::Fill => paint_fill_layer(style_layer, source_layer, zoom, place, scale, out),
+            Kind::Line => paint_line_layer(style_layer, source_layer, zoom, place, scale, out),
         }
     }
 
@@ -907,132 +882,228 @@ fn point_in_world(point: [f32; 2], extent: f64, place: TilePlacement) -> (f64, f
     )
 }
 
-fn paint_fill(
-    style_layer: &Layer,
-    source: &SourceLayer,
-    feature: &Feature,
-    ctx: &Eval<'_>,
-    place: TilePlacement,
-    scale: f64,
-    out: &mut Vec<Primitive>,
-) {
-    let Geometry::Polygons(rings) = &feature.geometry else {
-        return;
-    };
-    let Some(mut color) = style_layer.color.eval(ctx).as_str().and_then(parse_color) else {
-        return;
-    };
-    let opacity = style_layer.opacity.eval(ctx).as_f64().unwrap_or(1.0);
-    color = apply_opacity(color, opacity);
-    if color.a == 0 {
-        return;
-    }
-    let extent = f64::from(source.extent);
-    let mut path = BezPath::new();
-    for ring in rings {
-        if ring.len() < 3 {
-            continue;
-        }
-        let (x, y) = point_in_world(ring[0], extent, place);
-        path.move_to((x, y));
-        for point in &ring[1..] {
-            let (x, y) = point_in_world(*point, extent, place);
-            path.line_to((x, y));
-        }
-        path.close_path();
-    }
-    if path.is_empty() {
-        return;
-    }
-    let outline = style_layer
-        .outline
-        .as_ref()
-        .and_then(|expr| expr.eval(ctx).as_str().and_then(parse_color))
-        .map(|outline| apply_opacity(outline, opacity))
-        .filter(|outline| outline.a != 0);
-    let mut outline_primitives = Vec::new();
-    if let Some(outline) = outline {
-        let style = kurbo::Stroke::new(1.0 / scale);
-        push_expanded_stroke(&path, &style, outline, scale, &mut outline_primitives);
-    }
-    out.push(Primitive::Path {
-        path,
-        transform: Affine::IDENTITY,
-        fill: Some(Paint::Solid(color)),
-        fill_rule: FillRule::EvenOdd,
-        stroke: None,
-    });
-    out.extend(outline_primitives);
+/// Adjacent features of one fill layer and style, merged into one path so a
+/// dense layer such as buildings costs one primitive per tile instead of one per
+/// footprint, while a style change keeps its paint order.
+struct FillGroup {
+    color: Color,
+    outline: Option<Color>,
+    path: BezPath,
 }
 
-fn paint_line(
+fn paint_fill_layer(
     style_layer: &Layer,
     source: &SourceLayer,
-    feature: &Feature,
-    ctx: &Eval<'_>,
+    zoom: f64,
     place: TilePlacement,
     scale: f64,
     out: &mut Vec<Primitive>,
 ) {
-    let Some(mut color) = style_layer.color.eval(ctx).as_str().and_then(parse_color) else {
-        return;
-    };
-    let opacity = style_layer.opacity.eval(ctx).as_f64().unwrap_or(1.0);
-    color = apply_opacity(color, opacity);
-    let width_px = style_layer.width.eval(ctx).as_f64().unwrap_or(1.0);
-    if color.a == 0 || !width_px.is_finite() || width_px <= 0.0 {
-        return;
-    }
     let extent = f64::from(source.extent);
-    let mut path = BezPath::new();
-    match &feature.geometry {
-        Geometry::Lines(lines) => {
-            for line in lines {
-                if line.len() < 2 {
-                    continue;
-                }
-                let (x, y) = point_in_world(line[0], extent, place);
-                path.move_to((x, y));
-                for point in &line[1..] {
-                    let (x, y) = point_in_world(*point, extent, place);
-                    path.line_to((x, y));
+    let mut groups: Vec<FillGroup> = Vec::new();
+    for feature in &source.features {
+        if !style_layer.accepts(source, feature, zoom) {
+            continue;
+        }
+        let Geometry::Polygons(rings) = &feature.geometry else {
+            continue;
+        };
+        if !rings.iter().any(|ring| ring.len() >= 3) {
+            continue;
+        }
+        let ctx = Eval {
+            zoom,
+            layer: Some(source),
+            feature: Some(feature),
+        };
+        let Some(mut color) = style_layer.color.eval(&ctx).as_str().and_then(parse_color) else {
+            continue;
+        };
+        let opacity = style_layer.opacity.eval(&ctx).as_f64().unwrap_or(1.0);
+        color = apply_opacity(color, opacity);
+        if color.a == 0 {
+            continue;
+        }
+        let outline = style_layer
+            .outline
+            .as_ref()
+            .and_then(|expr| expr.eval(&ctx).as_str().and_then(parse_color))
+            .map(|outline| apply_opacity(outline, opacity))
+            .filter(|outline| outline.a != 0);
+        let same = groups
+            .last()
+            .is_some_and(|group| group.color == color && group.outline == outline);
+        if !same {
+            groups.push(FillGroup {
+                color,
+                outline,
+                path: BezPath::new(),
+            });
+        }
+        let path = &mut groups.last_mut().expect("a group just landed").path;
+        for ring in rings {
+            if ring.len() < 3 {
+                continue;
+            }
+            let (x, y) = point_in_world(ring[0], extent, place);
+            path.move_to((x, y));
+            for point in &ring[1..] {
+                let (x, y) = point_in_world(*point, extent, place);
+                path.line_to((x, y));
+            }
+            path.close_path();
+        }
+    }
+    for group in groups {
+        if group.path.is_empty() {
+            continue;
+        }
+        let mut outline_primitives = Vec::new();
+        if let Some(outline) = group.outline {
+            let style = kurbo::Stroke::new(1.0 / scale);
+            push_expanded_stroke(&group.path, &style, outline, scale, &mut outline_primitives);
+        }
+        out.push(Primitive::Path {
+            path: std::sync::Arc::new(group.path),
+            transform: Affine::IDENTITY,
+            fill: Some(Paint::Solid(group.color)),
+            // MVT exterior rings share a winding and holes reverse it, so the
+            // merged rings union and a hole stays a hole.
+            fill_rule: FillRule::NonZero,
+            stroke: None,
+        });
+        out.extend(outline_primitives);
+    }
+}
+
+/// Adjacent features of one line layer and style, merged into one path before
+/// the stroke is expanded, so a road layer costs one primitive per tile while a
+/// style change keeps its paint order.
+struct LineGroup {
+    color: Color,
+    width_px: f64,
+    dash: Option<Vec<f64>>,
+    path: BezPath,
+}
+
+fn same_dash(left: Option<&[f64]>, right: Option<&[f64]>) -> bool {
+    match (left, right) {
+        (None, None) => true,
+        (Some(left), Some(right)) => {
+            left.len() == right.len()
+                && left
+                    .iter()
+                    .zip(right)
+                    .all(|(left, right)| left.to_bits() == right.to_bits())
+        }
+        _ => false,
+    }
+}
+
+fn paint_line_layer(
+    style_layer: &Layer,
+    source: &SourceLayer,
+    zoom: f64,
+    place: TilePlacement,
+    scale: f64,
+    out: &mut Vec<Primitive>,
+) {
+    let extent = f64::from(source.extent);
+    let mut groups: Vec<LineGroup> = Vec::new();
+    for feature in &source.features {
+        if !style_layer.accepts(source, feature, zoom) {
+            continue;
+        }
+        let ctx = Eval {
+            zoom,
+            layer: Some(source),
+            feature: Some(feature),
+        };
+        let Some(mut color) = style_layer.color.eval(&ctx).as_str().and_then(parse_color) else {
+            continue;
+        };
+        let opacity = style_layer.opacity.eval(&ctx).as_f64().unwrap_or(1.0);
+        color = apply_opacity(color, opacity);
+        let width_px = style_layer.width.eval(&ctx).as_f64().unwrap_or(1.0);
+        if color.a == 0 || !width_px.is_finite() || width_px <= 0.0 {
+            continue;
+        }
+        let dash = style_layer
+            .dash
+            .as_ref()
+            .and_then(|dash| dash.eval(&ctx).as_numbers())
+            .filter(|values| {
+                values.len() >= 2 && values.iter().all(|value| value.is_finite() && *value > 0.0)
+            });
+        let has_geometry = match &feature.geometry {
+            Geometry::Lines(lines) => lines.iter().any(|line| line.len() >= 2),
+            Geometry::Polygons(rings) => rings.iter().any(|ring| ring.len() >= 2),
+            Geometry::Points(_) => false,
+        };
+        if !has_geometry {
+            continue;
+        }
+        let same = groups.last().is_some_and(|group| {
+            group.color == color
+                && group.width_px.to_bits() == width_px.to_bits()
+                && same_dash(group.dash.as_deref(), dash.as_deref())
+        });
+        if !same {
+            groups.push(LineGroup {
+                color,
+                width_px,
+                dash,
+                path: BezPath::new(),
+            });
+        }
+        let path = &mut groups.last_mut().expect("a group just landed").path;
+        match &feature.geometry {
+            Geometry::Lines(lines) => {
+                for line in lines {
+                    if line.len() < 2 {
+                        continue;
+                    }
+                    let (x, y) = point_in_world(line[0], extent, place);
+                    path.move_to((x, y));
+                    for point in &line[1..] {
+                        let (x, y) = point_in_world(*point, extent, place);
+                        path.line_to((x, y));
+                    }
                 }
             }
-        }
-        Geometry::Polygons(rings) => {
-            for ring in rings {
-                if ring.len() < 2 {
-                    continue;
+            Geometry::Polygons(rings) => {
+                for ring in rings {
+                    if ring.len() < 2 {
+                        continue;
+                    }
+                    let (x, y) = point_in_world(ring[0], extent, place);
+                    path.move_to((x, y));
+                    for point in &ring[1..] {
+                        let (x, y) = point_in_world(*point, extent, place);
+                        path.line_to((x, y));
+                    }
+                    path.close_path();
                 }
-                let (x, y) = point_in_world(ring[0], extent, place);
-                path.move_to((x, y));
-                for point in &ring[1..] {
-                    let (x, y) = point_in_world(*point, extent, place);
-                    path.line_to((x, y));
-                }
-                path.close_path();
             }
+            Geometry::Points(_) => {}
         }
-        Geometry::Points(_) => return,
     }
-    if path.is_empty() {
-        return;
-    }
-    let mut style = kurbo::Stroke::new(width_px / scale)
-        .with_caps(style_layer.cap)
-        .with_join(style_layer.join);
-    if let Some(dash) = style_layer.dash.as_ref()
-        && let Some(values) = dash.eval(ctx).as_numbers()
-    {
-        let converted: Vec<f64> = values
-            .iter()
-            .map(|value| value * width_px / scale)
-            .collect();
-        if converted.len() >= 2 && converted.iter().all(|value| *value > 0.0) {
+    for group in groups {
+        if group.path.is_empty() {
+            continue;
+        }
+        let mut style = kurbo::Stroke::new(group.width_px / scale)
+            .with_caps(style_layer.cap)
+            .with_join(style_layer.join);
+        if let Some(values) = group.dash {
+            let converted: Vec<f64> = values
+                .iter()
+                .map(|value| value * group.width_px / scale)
+                .collect();
             style = style.with_dashes(0.0, converted);
         }
+        push_expanded_stroke(&group.path, &style, group.color, scale, out);
     }
-    push_expanded_stroke(&path, &style, color, scale, out);
 }
 
 /// The deviation, in screen pixels, an expanded stroke may show when flattened.
@@ -1073,7 +1144,7 @@ pub(crate) fn push_expanded_stroke(
         return;
     };
     out.push(Primitive::Path {
-        path: flat,
+        path: std::sync::Arc::new(flat),
         transform: Affine::IDENTITY,
         fill: Some(Paint::Solid(color)),
         fill_rule: FillRule::NonZero,
@@ -2175,6 +2246,197 @@ mod tests {
             }
         ));
         assert_eq!(style.background(0.0), Color::new(0x1a, 0x1a, 0x1a, 255));
+    }
+
+    #[test]
+    fn same_style_features_merge_into_one_primitive() {
+        let style = Style::parse(
+            r##"{"layers":[
+                {"id":"land","type":"fill","source-layer":"landuse",
+                 "paint":{"fill-color":"#00ff00","fill-outline-color":"#000000"}},
+                {"id":"roads","type":"line","source-layer":"roads",
+                 "paint":{"line-color":"#ff0000","line-width":2}}
+            ]}"##,
+        )
+        .expect("style");
+        let square = |x: f32| {
+            Geometry::Polygons(vec![vec![
+                [x, 0.0],
+                [x + 10.0, 0.0],
+                [x + 10.0, 10.0],
+                [x, 10.0],
+            ]])
+        };
+        let tile = Tile {
+            layers: vec![
+                SourceLayer {
+                    name: "landuse".into(),
+                    extent: 4096,
+                    keys: vec![],
+                    values: vec![],
+                    features: vec![
+                        Feature {
+                            tags: vec![],
+                            geometry: square(0.0),
+                        },
+                        Feature {
+                            tags: vec![],
+                            geometry: square(20.0),
+                        },
+                    ],
+                },
+                SourceLayer {
+                    name: "roads".into(),
+                    extent: 4096,
+                    keys: vec![],
+                    values: vec![],
+                    features: vec![
+                        Feature {
+                            tags: vec![],
+                            geometry: Geometry::Lines(vec![vec![[0.0, 0.0], [100.0, 0.0]]]),
+                        },
+                        Feature {
+                            tags: vec![],
+                            geometry: Geometry::Lines(vec![vec![[0.0, 10.0], [100.0, 10.0]]]),
+                        },
+                    ],
+                },
+            ],
+        };
+        let mut out = Vec::new();
+        style.paint_tile(&tile, 0, 0, 0, 0.0, 1.0, &mut out);
+        assert_eq!(
+            out.len(),
+            3,
+            "one fill, one outline and one road outline carry every feature"
+        );
+        let Primitive::Path {
+            path, fill_rule, ..
+        } = &out[0]
+        else {
+            panic!("the fill is one path");
+        };
+        assert_eq!(*fill_rule, FillRule::NonZero);
+        let moves = path
+            .elements()
+            .iter()
+            .filter(|element| matches!(element, kurbo::PathEl::MoveTo(_)))
+            .count();
+        assert_eq!(moves, 2, "both polygons share one fill path");
+    }
+
+    #[test]
+    fn a_style_change_keeps_the_feature_paint_order() {
+        let style = Style::parse(
+            r##"{"layers":[
+                {"id":"land","type":"fill","source-layer":"landuse",
+                 "paint":{"fill-color":["match",["get","class"],"a","#ff0000","#0000ff"]}}
+            ]}"##,
+        )
+        .expect("style");
+        let polygon = || {
+            Geometry::Polygons(vec![vec![
+                [0.0, 0.0],
+                [10.0, 0.0],
+                [10.0, 10.0],
+                [0.0, 10.0],
+            ]])
+        };
+        let tile = Tile {
+            layers: vec![SourceLayer {
+                name: "landuse".into(),
+                extent: 4096,
+                keys: vec!["class".into()],
+                values: vec![
+                    SourceValue::String("a".into()),
+                    SourceValue::String("b".into()),
+                ],
+                features: vec![
+                    Feature {
+                        tags: vec![0, 0],
+                        geometry: polygon(),
+                    },
+                    Feature {
+                        tags: vec![0, 1],
+                        geometry: polygon(),
+                    },
+                    Feature {
+                        tags: vec![0, 0],
+                        geometry: polygon(),
+                    },
+                ],
+            }],
+        };
+        let mut out = Vec::new();
+        style.paint_tile(&tile, 0, 0, 0, 0.0, 1.0, &mut out);
+        let colors: Vec<Color> = out
+            .iter()
+            .map(|primitive| match primitive {
+                Primitive::Path {
+                    fill: Some(Paint::Solid(color)),
+                    ..
+                } => *color,
+                Primitive::Rect { .. }
+                | Primitive::Path { .. }
+                | Primitive::Image { .. }
+                | Primitive::Glyphs { .. }
+                | Primitive::PushClip { .. }
+                | Primitive::PopClip
+                | Primitive::PushLayer { .. }
+                | Primitive::PopLayer => panic!("a solid fill lands"),
+            })
+            .collect();
+        assert_eq!(
+            colors,
+            vec![
+                Color::new(255, 0, 0, 255),
+                Color::new(0, 0, 255, 255),
+                Color::new(255, 0, 0, 255),
+            ],
+            "an alternating style keeps each feature in source order"
+        );
+    }
+
+    #[test]
+    fn a_fill_layer_keeps_a_hole_in_the_non_zero_fill() {
+        let style = Style::parse(
+            r##"{"layers":[
+                {"id":"land","type":"fill","source-layer":"landuse",
+                 "paint":{"fill-color":"#00ff00"}}
+            ]}"##,
+        )
+        .expect("style");
+        let tile = Tile {
+            layers: vec![SourceLayer {
+                name: "landuse".into(),
+                extent: 4096,
+                keys: vec![],
+                values: vec![],
+                features: vec![Feature {
+                    tags: vec![],
+                    geometry: Geometry::Polygons(vec![
+                        vec![[0.0, 0.0], [10.0, 0.0], [10.0, 10.0], [0.0, 10.0]],
+                        vec![[2.0, 2.0], [2.0, 4.0], [4.0, 4.0], [4.0, 2.0]],
+                    ]),
+                }],
+            }],
+        };
+        let mut out = Vec::new();
+        style.paint_tile(&tile, 0, 0, 0, 0.0, 1.0, &mut out);
+        assert_eq!(out.len(), 1);
+        let Primitive::Path {
+            path, fill_rule, ..
+        } = &out[0]
+        else {
+            panic!("the fill is one path");
+        };
+        assert_eq!(*fill_rule, FillRule::NonZero);
+        let moves = path
+            .elements()
+            .iter()
+            .filter(|element| matches!(element, kurbo::PathEl::MoveTo(_)))
+            .count();
+        assert_eq!(moves, 2, "the hole stays a separate ring");
     }
 
     #[test]

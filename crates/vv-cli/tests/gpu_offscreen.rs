@@ -5237,7 +5237,7 @@ fn heavy_plane(pages: usize, curves: usize) -> std::sync::Arc<[vv_source::scene:
                 path.curve_to((x + 1.7, mid + up), (x + 3.3, mid - up), (x + 5.0, mid));
             }
             Primitive::Path {
-                path,
+                path: path.into(),
                 transform: kurbo::Affine::IDENTITY,
                 fill: Some(Paint::Solid(Color::new(255, 0, 0, 255))),
                 fill_rule: FillRule::NonZero,
@@ -5429,7 +5429,7 @@ fn vello_shot(
                     let Paint::Solid(color) = fill else {
                         panic!("the heavy fixtures paint one color");
                     };
-                    scene.fill(rule, at, vello_color(*color), None, path);
+                    scene.fill(rule, at, vello_color(*color), None, path.as_ref());
                 }
                 if let Some(stroke) = stroke {
                     let Paint::Solid(color) = &stroke.paint else {
@@ -5437,7 +5437,7 @@ fn vello_shot(
                     };
                     // The dashes are laid along the path exactly as the pass
                     // lays them, so the two renders flatten the same outline.
-                    scene.stroke(&stroke.style, at, vello_color(*color), None, path);
+                    scene.stroke(&stroke.style, at, vello_color(*color), None, path.as_ref());
                 }
             }
             Primitive::Image { .. }

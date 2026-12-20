@@ -61,8 +61,9 @@ pub enum Geometry {
     Points(Vec<[f32; 2]>),
     /// Lines and multilines.
     Lines(Vec<Vec<[f32; 2]>>),
-    /// Polygon rings. Outer and hole rings share the list; even-odd filling
-    /// draws the holes without needing a ring-grouping pass.
+    /// Polygon rings. Exterior and hole rings share the list; exterior rings
+    /// keep the MVT winding and holes reverse it, so merged fills use the
+    /// non-zero rule without a ring-grouping pass.
     Polygons(Vec<Vec<[f32; 2]>>),
 }
 

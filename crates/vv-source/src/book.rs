@@ -891,7 +891,7 @@ mod tests {
             };
             // The paper covers the page, so the ink of the placed primitive is
             // the box the page has to fill.
-            let ink = transform.transform_rect_bbox(kurbo::Shape::bounding_box(path));
+            let ink = transform.transform_rect_bbox(kurbo::Shape::bounding_box(path.as_ref()));
             let near = |a: f64, b: f32| (a - f64::from(b)).abs() < 1e-3;
             assert!(
                 near(ink.x0, slot.min_x())

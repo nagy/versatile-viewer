@@ -569,7 +569,7 @@ impl Encoder {
                             *transform,
                             paint,
                             paint_at,
-                            path,
+                            path.as_ref(),
                         );
                     }
                     if let Some(outline) = stroke {
@@ -2631,7 +2631,7 @@ mod tests {
         );
 
         let path = |at: Affine, stroke: Option<Stroke>, fill: bool| Primitive::Path {
-            path: rect_path(kurbo::Rect::new(0.0, 0.0, 10.0, 10.0)),
+            path: rect_path(kurbo::Rect::new(0.0, 0.0, 10.0, 10.0)).into(),
             transform: at,
             fill: fill.then(solid),
             fill_rule: FillRule::NonZero,
@@ -2721,7 +2721,7 @@ mod tests {
             );
         }
         Primitive::Path {
-            path,
+            path: path.into(),
             transform: Affine::IDENTITY,
             fill: Some(solid()),
             fill_rule: FillRule::NonZero,
@@ -2863,7 +2863,7 @@ mod tests {
         count(
             &mut straight,
             &Primitive::Path {
-                path: rect_path(kurbo::Rect::new(0.0, 0.0, 10.0, 10.0)),
+                path: rect_path(kurbo::Rect::new(0.0, 0.0, 10.0, 10.0)).into(),
                 transform: Affine::IDENTITY,
                 fill: Some(solid()),
                 fill_rule: FillRule::NonZero,

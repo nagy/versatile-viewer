@@ -1350,7 +1350,7 @@ fn outline(placed: &Placed) -> Option<Primitive> {
     }
     let width = outline_for(placed);
     Some(Primitive::Path {
-        path: kurbo::Shape::into_path(scene::rect_of(rect), 1e-3),
+        path: kurbo::Shape::into_path(scene::rect_of(rect), 1e-3).into(),
         transform: kurbo::Affine::IDENTITY,
         fill: None,
         fill_rule: scene::FillRule::NonZero,

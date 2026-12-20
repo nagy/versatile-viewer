@@ -2,8 +2,9 @@
 //! cache.
 //!
 //! One archive holds every tile; no tile server, network worker or disk cache
-//! sits behind it. Tile parsing runs on the shared Rayon pool and the frame
-//! thread only drains ready tiles and asks for styled primitives.
+//! sits behind it. Tile parsing and styling newly landed tiles run on the shared
+//! Rayon pool, and the frame thread only drains ready tiles and asks for styled
+//! primitives.
 //!
 //! The map's plane is the Web-Mercator world at zoom zero: 256 units per side,
 //! in `f64`. Map zoom follows the `MapLibre` convention, where one tile spans 512
@@ -101,7 +102,7 @@ struct Cache {
     pending: HashSet<TileKey>,
     failed: HashSet<TileKey>,
     missing: HashSet<TileKey>,
-    styled_key: Option<(u64, u64, u64)>,
+    styled_key: Option<StyledKey>,
     styled: HashMap<TileKey, Arc<Styled>>,
 }
 
@@ -474,9 +475,11 @@ impl Map {
             clip.line_to((x0, y0 + span));
             clip.close_path();
         }
+        let sources: Vec<TileKey> = groups.iter().map(|(source, _)| *source).collect();
+        self.prefetch_styled(&sources, zoom, pixel_ratio, origin);
         let mut tiles = Vec::new();
         for (source, clip) in groups {
-            if let Some(styled) = self.styled_layers(source, zoom, pixel_ratio) {
+            if let Some(styled) = self.styled_layers(source, zoom, pixel_ratio, origin) {
                 tiles.push((clip, styled));
             }
         }
@@ -503,9 +506,7 @@ impl Map {
                     transform: Affine::IDENTITY,
                     fill_rule: FillRule::NonZero,
                 });
-                for primitive in primitives.iter() {
-                    out.push(local_primitive(primitive, origin));
-                }
+                out.extend(primitives.iter().cloned());
                 out.push(Primitive::PopClip);
             }
         }
@@ -562,7 +563,7 @@ impl Map {
         }
         let mut sources = Vec::new();
         for (source, extents) in groups {
-            if let Some(styled) = self.styled_layers(source, zoom, pixel_ratio) {
+            if let Some(styled) = self.styled_layers(source, zoom, pixel_ratio, origin) {
                 sources.push((styled, extents));
             }
         }
@@ -674,12 +675,76 @@ impl Map {
         None
     }
 
-    fn styled_layers(&self, key: TileKey, zoom: f64, pixel_ratio: f64) -> Option<Arc<Styled>> {
+    fn prefetch_styled(&self, keys: &[TileKey], zoom: f64, pixel_ratio: f64, origin: (f64, f64)) {
+        let Ok(styles) = self.inner.styles.lock() else {
+            return;
+        };
+        let revision = styles.revision;
+        let style = styles.active();
+        drop(styles);
+        let styled_key = styled_key(revision, zoom, pixel_ratio, origin);
+        let mut missing = Vec::new();
+        {
+            let Ok(mut cache) = self.inner.cache.lock() else {
+                return;
+            };
+            if cache.styled_key != Some(styled_key) {
+                cache.styled_key = Some(styled_key);
+                cache.styled.clear();
+            }
+            for key in keys {
+                if cache.styled.contains_key(key) {
+                    continue;
+                }
+                if let Some(tile) = cache.tiles.get(key) {
+                    missing.push((*key, Arc::clone(tile)));
+                }
+            }
+        }
+        if missing.is_empty() {
+            return;
+        }
+        let scale = 2_f64.powf(zoom + 1.0);
+        // One tile stays here; a pan usually lands a handful at once, and those
+        // paint across the pool instead of serially on the scene worker.
+        let painted: Vec<(TileKey, Arc<Styled>)> = if missing.len() == 1 {
+            let (key, tile) = missing.pop().expect("one missing tile");
+            let styled = style_tile(&style, &tile, key, zoom, scale, pixel_ratio, origin);
+            vec![(key, Arc::new(styled))]
+        } else {
+            use rayon::prelude::*;
+            missing
+                .into_par_iter()
+                .map(|(key, tile)| {
+                    let styled = style_tile(&style, &tile, key, zoom, scale, pixel_ratio, origin);
+                    (key, Arc::new(styled))
+                })
+                .collect()
+        };
+        if let Ok(mut cache) = self.inner.cache.lock()
+            && cache.styled_key == Some(styled_key)
+        {
+            for (key, styled) in painted {
+                // A tile evicted while it styled drops its styled entry with it.
+                if cache.tiles.contains_key(&key) {
+                    cache.styled.insert(key, styled);
+                }
+            }
+        }
+    }
+
+    fn styled_layers(
+        &self,
+        key: TileKey,
+        zoom: f64,
+        pixel_ratio: f64,
+        origin: (f64, f64),
+    ) -> Option<Arc<Styled>> {
         let (revision, style) = {
             let styles = self.inner.styles.lock().ok()?;
             (styles.revision, styles.active())
         };
-        let styled_key = (revision, zoom.to_bits(), pixel_ratio.to_bits());
+        let styled_key = styled_key(revision, zoom, pixel_ratio, origin);
         {
             let cache = self.inner.cache.lock().ok()?;
             if cache.styled_key == Some(styled_key)
@@ -693,38 +758,15 @@ impl Map {
             Arc::clone(cache.tiles.get(&key)?)
         };
         let scale = 2_f64.powf(zoom + 1.0);
-        let mut layers = Vec::new();
-        for index in 0..style.layer_count() {
-            let mut primitives = Vec::new();
-            style.paint_tile_layer(
-                index,
-                &tile,
-                key.z,
-                key.x,
-                key.y,
-                zoom,
-                scale,
-                &mut primitives,
-            );
-            if !primitives.is_empty() {
-                layers.push((index, Arc::from(primitives)));
-            }
-        }
-        let mut labels = Vec::new();
-        style.paint_symbols(
+        let styled = Arc::new(style_tile(
+            &style,
             &tile,
-            key.z,
-            key.x,
-            key.y,
+            key,
             zoom,
             scale,
             pixel_ratio,
-            &mut labels,
-        );
-        let styled = Arc::new(Styled {
-            layers,
-            labels: Arc::from(labels),
-        });
+            origin,
+        ));
         let mut cache = self.inner.cache.lock().ok()?;
         if cache.styled_key != Some(styled_key) {
             cache.styled_key = Some(styled_key);
@@ -732,6 +774,65 @@ impl Map {
         }
         cache.styled.insert(key, Arc::clone(&styled));
         Some(styled)
+    }
+}
+
+type StyledKey = (u64, u64, u64, u64, u64);
+
+fn styled_key(revision: u64, zoom: f64, pixel_ratio: f64, origin: (f64, f64)) -> StyledKey {
+    (
+        revision,
+        zoom.to_bits(),
+        pixel_ratio.to_bits(),
+        origin.0.to_bits(),
+        origin.1.to_bits(),
+    )
+}
+
+fn style_tile(
+    style: &Style,
+    tile: &Tile,
+    key: TileKey,
+    zoom: f64,
+    scale: f64,
+    pixel_ratio: f64,
+    origin: (f64, f64),
+) -> Styled {
+    let mut layers = Vec::new();
+    for index in 0..style.layer_count() {
+        let mut primitives = Vec::new();
+        style.paint_tile_layer(
+            index,
+            tile,
+            key.z,
+            key.x,
+            key.y,
+            zoom,
+            scale,
+            &mut primitives,
+        );
+        if !primitives.is_empty() {
+            let local: Vec<Primitive> = primitives
+                .iter()
+                .map(|primitive| local_primitive(primitive, origin))
+                .collect();
+            layers.push((index, Arc::from(local)));
+        }
+    }
+    let mut labels = Vec::new();
+    style.paint_symbols(
+        tile,
+        key.z,
+        key.x,
+        key.y,
+        zoom,
+        scale,
+        pixel_ratio,
+        &mut labels,
+    );
+    Styled {
+        layers,
+        labels: Arc::from(labels),
     }
 }
 
@@ -925,7 +1026,7 @@ pub(crate) fn local_primitive(primitive: &Primitive, origin: (f64, f64)) -> Prim
             fill_rule,
             stroke,
         } if *transform == Affine::IDENTITY => Primitive::Path {
-            path: translated_path(path, -origin.0, -origin.1),
+            path: Arc::new(translated_path(path, -origin.0, -origin.1)),
             transform: *transform,
             fill: fill.as_ref().map(|paint| paint.placed(translate)),
             fill_rule: *fill_rule,
@@ -944,7 +1045,11 @@ pub(crate) fn local_primitive(primitive: &Primitive, origin: (f64, f64)) -> Prim
             fill_rule: *fill_rule,
         },
         Primitive::Rect { rect, paint } => Primitive::Path {
-            path: translated_path(&kurbo::Shape::to_path(rect, 0.1), -origin.0, -origin.1),
+            path: Arc::new(translated_path(
+                &kurbo::Shape::to_path(rect, 0.1),
+                -origin.0,
+                -origin.1,
+            )),
             transform: Affine::IDENTITY,
             fill: Some(paint.placed(translate)),
             fill_rule: FillRule::NonZero,
@@ -1273,6 +1378,55 @@ mod tests {
     }
 
     #[test]
+    fn a_scene_rebases_styled_primitives_when_the_origin_changes() {
+        let (_dir, map) = test_map();
+        let key = TileKey { z: 0, x: 0, y: 0 };
+        let tile = Tile {
+            layers: vec![MvtLayer {
+                name: "land".to_owned(),
+                extent: 4096,
+                keys: Vec::new(),
+                values: Vec::new(),
+                features: vec![Feature {
+                    tags: Vec::new(),
+                    geometry: Geometry::Polygons(vec![vec![
+                        [0.0, 0.0],
+                        [4096.0, 0.0],
+                        [4096.0, 4096.0],
+                    ]]),
+                }],
+            }],
+        };
+        {
+            let mut cache = map.inner.cache.lock().expect("cache");
+            cache.tiles.insert(key, Arc::new(tile));
+        }
+        let first = |origin: (f64, f64)| {
+            let list = map.scene(&[key], 0.0, origin, 1.0);
+            list.iter()
+                .find_map(|primitive| match primitive {
+                    Primitive::Path { path, .. } => path.elements().first().copied(),
+                    Primitive::Rect { .. }
+                    | Primitive::Image { .. }
+                    | Primitive::Glyphs { .. }
+                    | Primitive::PushClip { .. }
+                    | Primitive::PopClip
+                    | Primitive::PushLayer { .. }
+                    | Primitive::PopLayer => None,
+                })
+                .expect("a fill path")
+        };
+        let PathEl::MoveTo(at_zero) = first((0.0, 0.0)) else {
+            panic!("the path starts with a line");
+        };
+        let PathEl::MoveTo(at_five) = first((5.0, 0.0)) else {
+            panic!("the path starts with a line");
+        };
+        assert_close(at_zero, (0.0, 0.0));
+        assert_close(at_five, (-5.0, 0.0));
+    }
+
+    #[test]
     fn an_absent_tile_is_not_requested_again() {
         let (_dir, map) = test_map();
         let key = TileKey { z: 1, x: 1, y: 1 };
@@ -1381,7 +1535,7 @@ mod tests {
         path.line_to(to);
         path.close_path();
         let primitive = Primitive::Path {
-            path,
+            path: Arc::new(path),
             transform: Affine::IDENTITY,
             fill: Some(gradient(point, to)),
             fill_rule: FillRule::NonZero,

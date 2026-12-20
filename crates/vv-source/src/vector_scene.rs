@@ -185,7 +185,7 @@ fn path_of(
         return Ok(());
     }
     out.push(Primitive::Path {
-        path: bez_path(path.data()),
+        path: bez_path(path.data()).into(),
         transform,
         fill,
         fill_rule,
