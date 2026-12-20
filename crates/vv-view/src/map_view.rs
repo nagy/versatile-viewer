@@ -633,8 +633,9 @@ impl MapView {
         self.rotation_anchor = None;
     }
 
-    /// `f` tap: fill the window at `cursor`, or fit the archive when it covers
-    /// the window.
+    /// `f` tap: fill the window at `cursor` when the archive does not cover it.
+    ///
+    /// A covered archive stays put, so a tap never zooms out.
     pub(super) fn toggle_fill(&mut self, cursor: Vec2, size: Vec2) {
         let (x0, y0, x1, y1) = self.map.bounds();
         let (bounds_w, bounds_h) = ((x1 - x0).max(1e-9), (y1 - y0).max(1e-9));
@@ -642,22 +643,14 @@ impl MapView {
         let (sin, cos) = f64::from(self.angle).to_radians().sin_cos();
         let map_w = bounds_w * cos.abs() + bounds_h * sin.abs();
         let map_h = bounds_w * sin.abs() + bounds_h * cos.abs();
-        let fit_scale = (win_w / map_w).min(win_h / map_h);
-        let fill_scale = (win_w / map_w).max(win_h / map_h);
         let covered = map_w * self.camera.scale >= win_w && map_h * self.camera.scale >= win_h;
-        let (min_zoom, max_zoom) = self.map.zoom_range();
         if covered {
-            let zoom = (fit_scale.log2() - 1.0).clamp(min_zoom, max_zoom);
-            let scale = 2_f64.powf(zoom + 1.0);
-            self.zoom_anchor = None;
-            self.camera.target_center = (f64::midpoint(x0, x1), f64::midpoint(y0, y1));
-            self.camera.target_scale = scale;
-            self.ease_bounds = Some(self.frozen_bounds(self.last_size));
-            self.dirty = true;
-        } else {
-            let zoom = (fill_scale.log2() - 1.0).clamp(min_zoom, max_zoom);
-            self.zoom_aim(2_f64.powf(zoom + 1.0), cursor);
+            return;
         }
+        let fill_scale = (win_w / map_w).max(win_h / map_h);
+        let (min_zoom, max_zoom) = self.map.zoom_range();
+        let zoom = (fill_scale.log2() - 1.0).clamp(min_zoom, max_zoom);
+        self.zoom_aim(2_f64.powf(zoom + 1.0), cursor);
     }
 
     /// Read the keys and wheel of one frame.
@@ -1554,22 +1547,39 @@ mod tests {
         let mut view = MapView::new(map);
         view.set_window_size((800, 600));
         view.rotate_by(90.0);
+        view.camera.scale = 1.0;
+        view.camera.target_scale = 1.0;
         view.toggle_fill(Vec2::new(400.0, 300.0), Vec2::new(800.0, 600.0));
         let (x0, y0, x1, y1) = view.map.bounds();
         let (bounds_w, bounds_h) = (x1 - x0, y1 - y0);
         let (win_w, win_h) = (800.0, 600.0);
         let map_w = bounds_h;
         let map_h = bounds_w;
-        let fit = (win_w / map_w).min(win_h / map_h);
         let fill = (win_w / map_w).max(win_h / map_h);
-        let covered = map_w * view.camera.scale >= win_w && map_h * view.camera.scale >= win_h;
-        let wanted = if covered { fit } else { fill };
         let (min_zoom, max_zoom) = view.map.zoom_range();
-        let expected = 2_f64.powf((wanted.log2() - 1.0).clamp(min_zoom, max_zoom) + 1.0);
+        let expected = 2_f64.powf((fill.log2() - 1.0).clamp(min_zoom, max_zoom) + 1.0);
         assert!(
             (view.camera.target_scale - expected).abs() < 1e-6,
             "target scale {} against rotated extents {expected}",
             view.camera.target_scale
         );
+    }
+
+    #[test]
+    fn a_fill_tap_does_not_zoom_out_a_covered_archive() {
+        let (_dir, map) = test_map();
+        let mut view = MapView::new(map);
+        view.set_window_size((800, 600));
+        let center = view.camera.center;
+        let scale = view.camera.scale;
+        let target_center = view.camera.target_center;
+        let target_scale = view.camera.target_scale;
+        view.toggle_fill(Vec2::new(400.0, 300.0), Vec2::new(800.0, 600.0));
+        assert_eq!(view.camera.center, center);
+        assert_eq!(view.camera.scale, scale);
+        assert_eq!(view.camera.target_center, target_center);
+        assert_eq!(view.camera.target_scale, target_scale);
+        assert!(view.ease_bounds.is_none());
+        assert!(view.zoom_anchor.is_none());
     }
 }

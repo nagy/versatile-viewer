@@ -193,8 +193,9 @@ tiles decode. The geometry and the labels travel as two display lists, so the
 label list can counter-rotate the glyphs while the map geometry turns. The map
 paints through that pass, so zooming past the archive's deepest tile level stays
 sharp and no texture is kept per tile. `h j k l` or the arrows pan, a left drag
-or a held `f` pans with the captured pointer, an `f` tap toggles fill at the
-cursor, `Shift+f` and the right button free-zoom, `r` held turns the map around
+or a held `f` pans with the captured pointer, an `f` tap fills the window at
+the cursor when the archive does not cover it and does nothing when it does,
+`Shift+f` and the right button free-zoom, `r` held turns the map around
 the view center with a quarter-turn snap on release, `Shift+r` holds the point
 under the pointer, the wheel, `+`, `-`, `Space` and `Shift+Space` zoom, `g`
 returns to the archive home and clears the turn, and `q` quits. A discrete zoom
