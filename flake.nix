@@ -93,6 +93,45 @@
           defaultStyle = "${openmaptilesStyle}/style.json";
           darkStyle = "${openmaptilesStyle}/naysayer-dark.style.json";
 
+          # The low-zoom world backdrop is Natural Earth 1:110m, public domain.
+          # A sparse checkout pulls only the three GeoJSON layers the packer
+          # reads; the derivation turns them into one small blob so the runtime
+          # closure carries neither the source tree nor Python. The build bakes
+          # the blob path in through `option_env!`, so a direct source build
+          # reads the same variable when the devshell or caller sets it.
+          naturalEarth = pkgs.fetchFromGitHub {
+            owner = "nvkelso";
+            repo = "natural-earth-vector";
+            tag = "v5.1.2";
+            hash = "sha256-t5EdOk1rQ0euu96DaWpc4fYN1Cr0ooDAsF3aQ9q+vDI=";
+            sparseCheckout = [
+              "/geojson/ne_110m_land.geojson"
+              "/geojson/ne_110m_admin_0_boundary_lines_land.geojson"
+              "/geojson/ne_110m_admin_0_countries.geojson"
+            ];
+            nonConeMode = true;
+          };
+          worldData = pkgs.stdenvNoCC.mkDerivation (finalAttrs: {
+            pname = "vv-world-data";
+            version = "5.1.2";
+            dontUnpack = true;
+            nativeBuildInputs = [ pkgs.python3 ];
+            buildPhase = ''
+              runHook preBuild
+              python3 ${./nix/vv-world-data.py} \
+                ${naturalEarth}/geojson/ne_110m_land.geojson \
+                ${naturalEarth}/geojson/ne_110m_admin_0_boundary_lines_land.geojson \
+                ${naturalEarth}/geojson/ne_110m_admin_0_countries.geojson \
+                ${finalAttrs.pname}.bin
+              runHook postBuild
+            '';
+            installPhase = ''
+              runHook preInstall
+              install -Dm644 ${finalAttrs.pname}.bin $out/world.bin
+              runHook postInstall
+            '';
+          });
+
           # The environment every derivation and the devshell reads.
           #
           # No CMake, no clang and no pkg-config: nothing here compiles C. mold
@@ -113,6 +152,7 @@
             VV_GPU_REQUIRED = "1";
             VV_DEFAULT_STYLE = "${defaultStyle}";
             VV_DEFAULT_DARK_STYLE = "${darkStyle}";
+            VV_WORLD_DATA = "${worldData}/world.bin";
             FONTCONFIG_FILE = "${pkgs.makeFontsConf {
               fontDirectories = [ pkgs.dejavu_fonts ];
             }}";

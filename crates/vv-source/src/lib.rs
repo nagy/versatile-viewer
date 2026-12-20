@@ -27,7 +27,8 @@
 //! [`open_book_surface`](surface::open_book_surface) wraps a plane set of two
 //! or more into [`book::BookSurface`], so a document shows as a book.
 //! [`map`], [`pmtiles`], [`mvt`] and [`style`] are the file-backed vector map:
-//! a local `PMTiles` archive, its MVT tiles and its sidecar style JSON.
+//! a local `PMTiles` archive, its MVT tiles and its sidecar style JSON. The
+//! low-zoom world backdrop and locator box live in the private `world` module.
 //!
 //! No layer of this crate touches a GPU handle or a window, so the whole
 //! surface API runs headless.
@@ -56,6 +57,7 @@ pub mod surface;
 pub mod svg;
 pub mod treemap;
 mod vector_scene;
+mod world;
 
 // The layers below, named through this crate as well, so one `crate::dim` path
 // serves a module of this crate and a caller of it.

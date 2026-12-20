@@ -176,6 +176,17 @@ readable. Label text has the style's logical pixel size multiplied by the host
 window's scale factor, so a HiDPI display keeps that logical size, and scales
 with the map during a zoom glide.
 
+At low zoom a public-domain Natural Earth 1:110m backdrop paints faint land,
+coastlines and country borders under the map, with a locator box around the
+archive bounds. It fades out between zoom 7.5 and 8.5 and stays off for an
+archive that already spans the world. `VV_MAP_WORLD=0` turns the whole
+backdrop, locator box and coarse country names off; it stays on by default.
+Nix fetches Natural Earth at tag `v5.1.2` with a sparse checkout of the three
+GeoJSON layers and packs them into one small blob baked as `VV_WORLD_DATA`; a
+source build bakes the same variable at compile time when set. Coarse country
+names are off by default; `VV_MAP_WORLD_LABELS=1` enables them at low zoom, and
+the default is one constant in `crates/vv-source/src/world.rs`.
+
 Tile decoding, scene-list styling and assembly, and the display-list encode all
 stay off the main thread, so the frame keeps moving the old list while newer
 tiles decode. The geometry and the labels travel as two display lists, so the
@@ -653,6 +664,9 @@ container, pane).
 |`VV_CACHE=0`|do not read or write the thumbnail cache under `$XDG_CACHE_HOME`|
 |`VV_MAP_ATTRIBUTION=0`|hide the map's OpenMapTiles and OpenStreetMap credit label|
 |`VV_MAP_LABEL_SCALE=`|multiplier on map label text and its pixel metrics on top of the window scale factor (default 1.0, range 0.25..=8)|
+|`VV_MAP_WORLD=0`|turn off the low-zoom Natural Earth backdrop, locator box and coarse country names (default on)|
+|`VV_MAP_WORLD_LABELS=1`|show coarse country names over the low-zoom world backdrop (default off; needs `VV_MAP_WORLD` on)|
+|`VV_WORLD_DATA=`|compile-time path to the packed Natural Earth blob; the Nix build and devshell set it|
 |`VV_CONVERTERS=`|path to one rule table; when set, skip the user and system files|
 |`VV_PRESENT=`|swapchain present mode: `mailbox` (default), `fifo`, `relaxed`, `immediate`; unsupported modes fall back to `fifo`|
 |`VV_PAN_DRAG_SPEED=`|picture pixels per unit of drag travel (default 1.0, range 0.05..=16)|
@@ -723,6 +737,13 @@ BSD-3-Clause and its cartography and design are
 the upstream style header and layer snippets by `order` and strips `center` and
 `zoom`; the upstream license text ships beside the generated style as
 `vv-default-style/OPENMAPTILES-LICENSE.md`.
+
+The low-zoom world backdrop derives from
+[Natural Earth](https://github.com/nvkelso/natural-earth-vector) at tag
+`v5.1.2` (`ne_110m_land`, `ne_110m_admin_0_boundary_lines_land` and
+`ne_110m_admin_0_countries`). Natural Earth data is in the public domain. The
+Nix build reads the three GeoJSON layers through a sparse checkout and packs
+them into a small store blob; the runtime closure carries no source tree.
 
 [jxl-oxide]: https://crates.io/crates/jxl-oxide
 [image]: https://crates.io/crates/image

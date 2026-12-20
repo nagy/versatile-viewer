@@ -1042,7 +1042,7 @@ fn paint_line(
 /// the ink `vello` flattens. Expanding and flattening at the current scale turns
 /// the stroke into the polygon it paints, so the estimate follows the real
 /// geometry and the map stays under the line buffer.
-fn push_expanded_stroke(
+pub(crate) fn push_expanded_stroke(
     path: &BezPath,
     style: &kurbo::Stroke,
     color: Color,
@@ -1070,7 +1070,7 @@ fn push_expanded_stroke(
     });
 }
 
-fn apply_opacity(color: Color, opacity: f64) -> Color {
+pub(crate) fn apply_opacity(color: Color, opacity: f64) -> Color {
     let opacity = if opacity.is_finite() {
         opacity.clamp(0.0, 1.0)
     } else {

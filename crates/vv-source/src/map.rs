@@ -482,7 +482,10 @@ impl Map {
             .styles
             .lock()
             .map_or(0, |styles| styles.active_ref().layer_count());
-        let mut out = Vec::new();
+        let background = crate::world::enabled().then(|| self.background(zoom));
+        let mut out = background.map_or_else(Vec::new, |background| {
+            crate::world::backdrop(self.inner.bounds, zoom, origin, background)
+        });
         for layer_index in 0..layer_count {
             for (clip, styled) in &tiles {
                 let Some((_, primitives)) = styled
@@ -503,6 +506,14 @@ impl Map {
                 out.push(Primitive::PopClip);
             }
         }
+        if let Some(background) = background {
+            out.extend(crate::world::marker(
+                self.inner.bounds,
+                zoom,
+                origin,
+                background,
+            ));
+        }
         Arc::from(out)
     }
 
@@ -517,7 +528,7 @@ impl Map {
     /// glyphs get an inverse map rotation around their own anchor so the map
     /// turns under upright text.
     #[must_use]
-    #[allow(clippy::too_many_arguments)]
+    #[allow(clippy::too_many_arguments, clippy::too_many_lines)]
     pub fn labels(
         &self,
         keys: &[TileKey],
@@ -558,6 +569,11 @@ impl Map {
         }
         let angle_rad = f64::from(angle_deg).to_radians();
         let visible = world_rect_to_screen(visible, origin, scale, angle_rad);
+        let world_labels = if crate::world::labels_enabled(self.inner.bounds) {
+            crate::world::labels(self.inner.bounds, zoom, self.background(zoom), pixel_ratio)
+        } else {
+            Vec::new()
+        };
         let mut candidates: Vec<(&Label, TileRect)> = Vec::new();
         for (styled, extents) in &sources {
             for label in styled.labels.iter() {
@@ -578,6 +594,16 @@ impl Map {
                 {
                     candidates.push((label, rect));
                 }
+            }
+        }
+        for label in &world_labels {
+            let rect = label_screen_rect(label, origin, scale, angle_rad);
+            if rect.0 <= visible.2
+                && visible.0 <= rect.2
+                && rect.1 <= visible.3
+                && visible.1 <= rect.3
+            {
+                candidates.push((label, rect));
             }
         }
         if candidates.is_empty() {
@@ -845,7 +871,7 @@ fn emit_label(
 /// The style painter answers identity-transformed paths in world coordinates.
 /// Translating their points directly keeps the shape coordinates small, so the
 /// renderer's `f32` path conversion has sub-pixel precision at a deep zoom.
-fn local_primitive(primitive: &Primitive, origin: (f64, f64)) -> Primitive {
+pub(crate) fn local_primitive(primitive: &Primitive, origin: (f64, f64)) -> Primitive {
     let translate = Affine::translate((-origin.0, -origin.1));
     match primitive {
         Primitive::Path {
