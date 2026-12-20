@@ -141,7 +141,12 @@ impl Schedule {
             let interval = conditions
                 .monitor_interval
                 .unwrap_or(FALLBACK_FRAME_INTERVAL);
-            let tick = now + interval;
+            let tick = self.last_frame + interval;
+            if tick <= now {
+                self.idle = false;
+                self.next_frame = None;
+                return NextFrame::RedrawNow;
+            }
             deadline = Some(deadline.map_or(tick, |due| due.min(tick)));
         }
         if let Some(deadline) = deadline {
@@ -227,6 +232,36 @@ mod tests {
             NextFrame::WaitUntil(expected)
         );
         assert_eq!(schedule.next_frame(), Some(expected));
+    }
+
+    #[test]
+    fn a_slow_frame_does_not_push_the_next_tick_past_the_interval() {
+        let now = Instant::now();
+        let mut schedule = Schedule::new(now);
+        let _ = schedule.begin_frame(now, false);
+        let expected = now + Duration::from_millis(8);
+        assert_eq!(
+            schedule.after_frame(
+                now + Duration::from_millis(4),
+                continuous_at(PresentMode::Mailbox),
+            ),
+            NextFrame::WaitUntil(expected)
+        );
+    }
+
+    #[test]
+    fn a_frame_longer_than_the_interval_redraws_at_once() {
+        let now = Instant::now();
+        let mut schedule = Schedule::new(now);
+        let _ = schedule.begin_frame(now, false);
+        assert_eq!(
+            schedule.after_frame(
+                now + Duration::from_millis(12),
+                continuous_at(PresentMode::Mailbox),
+            ),
+            NextFrame::RedrawNow
+        );
+        assert_eq!(schedule.next_frame(), None);
     }
 
     #[test]
