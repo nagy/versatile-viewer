@@ -40,7 +40,7 @@ ADR 0004 records the layer split and ADR 0005 the cache split.
   ```
 - Every member ships its own rustdoc: `nix build .#vv-cli-doc`, or `.#<member>-doc` for a layer.
 - `flake.nix` carries a why-comment for every knob it sets. Read that comment before you change a derivation.
-- Keys, formats, converters, scene documents, MCP, embedding and every environment variable live in `README.md`. Read it before you change one, and do not copy it here.
+- Keys, formats, converters, scene documents, MCP, embedding and every environment variable live in `README.org`. Read it before you change one, and do not copy it here.
 
 ## Architecture
 
