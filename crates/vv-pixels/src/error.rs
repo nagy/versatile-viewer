@@ -19,6 +19,10 @@ pub enum DecodeError {
         #[error(source)]
         Box<dyn std::error::Error + Send + Sync + 'static>,
     ),
+    /// The JPEG decoder rejected the bytes.
+    #[display("jpeg: {_0}")]
+    #[from(skip)]
+    Jpeg(#[error(source)] Box<dyn std::error::Error + Send + Sync + 'static>),
     /// The `image` crate could not decode the bytes.
     #[display("image decode failed")]
     Image(image::ImageError),

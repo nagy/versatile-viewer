@@ -727,8 +727,15 @@ impl ImageSurface {
 
     /// The decoded raster, capped to the uploadable
     /// [`crate::MAX_TEXTURE_SIDE`].
-    fn decode(&self) -> Result<DecodedImage, SurfaceError> {
-        Ok(crate::decode_raster(&self.path, self.format)?)
+    ///
+    /// `target` asks a JPEG for native reduced-IDCT output that still covers
+    /// the pixels the render will show.
+    fn decode(&self, target: Option<(ImgW, ImgH)>) -> Result<DecodedImage, SurfaceError> {
+        Ok(crate::decode::decode_raster_at(
+            &self.path,
+            self.format,
+            target,
+        )?)
     }
 }
 
@@ -758,7 +765,23 @@ impl Surface for ImageSurface {
         if !valid_scale(scale) {
             return Err(SurfaceError::Scale(scale));
         }
-        let decoded = self.decode()?;
+        if self.format == sign::Format::Jpeg {
+            let bounds = self.bounds(0)?;
+            let target = if is_native(scale) {
+                let width = bounds.w.round() as u32;
+                let height = bounds.h.round() as u32;
+                (ImgW::new(width), ImgH::new(height))
+            } else {
+                scaled_size(bounds, scale)
+            };
+            // A reduced-IDCT decode lands on a ratio that still covers
+            // `target`: a smaller render picks its ratio from the target, and
+            // a huge JPEG capped by `bounds` picks the ratio that covers the
+            // capped plane instead of decoding the full frame first.
+            let decoded = self.decode(Some(target))?;
+            return Ok(resample_to(&decoded, target.0, target.1));
+        }
+        let decoded = self.decode(None)?;
         // A native-size request returns the decode as is; any other scale
         // resamples here, because the view scales textures on the GPU instead.
         if is_native(scale) {
@@ -772,28 +795,24 @@ impl Surface for ImageSurface {
     }
 
     fn render(&self, view: View) -> Result<DecodedImage, SurfaceError> {
-        // Decode once at native size, then crop (cheap) and resample only the
-        // requested region: the whole-plane default would resample the whole
-        // image to reach a small region.
+        // A whole-plane render is the common path, including the grid
+        // thumbnail that asks a JPEG for reduced-IDCT output.
         if view.plane != 0 {
             return Err(SurfaceError::Plane(view.plane));
         }
         if !valid_scale(view.scale) {
             return Err(SurfaceError::Scale(view.scale));
         }
-        let decoded = self.decode()?;
-        let whole = Size {
-            w: decoded.width().as_f32(),
-            h: decoded.height().as_f32(),
+        let Some(region) = view.region else {
+            return self.render_whole(view.plane, view.scale);
         };
-        match view.region {
-            // A native-size request returns the decode as is.
-            None if is_native(view.scale) => Ok(decoded),
-            None => resample(&decoded, whole.whole(), view.scale),
-            // The decoded plane is at native size (scale 1.0), so its pixel
-            // space equals its surface-unit space.
-            Some(region) => crop_and_resample(&decoded, region, 1.0, view.scale),
-        }
+        // Decode once at native size, then crop (cheap) and resample only the
+        // requested region: the whole-plane default would resample the whole
+        // image to reach a small region.
+        let decoded = self.decode(None)?;
+        // The decoded plane is at native size (scale 1.0), so its pixel space
+        // equals its surface-unit space.
+        crop_and_resample(&decoded, region, 1.0, view.scale)
     }
 
     fn progressive(&self) -> Result<Option<Box<dyn ChunkSource>>, SurfaceError> {
@@ -1040,6 +1059,24 @@ fn resample(img: &DecodedImage, region: Crop, scale: f32) -> Result<DecodedImage
     crop_and_resample(img, region, 1.0, scale)
 }
 
+/// The output pixel size of `plane` at `scale`, with both sides at least one.
+fn scaled_size(plane: Size, scale: f32) -> (ImgW, ImgH) {
+    let w = (plane.w * scale).round().max(1.0) as u32;
+    let h = (plane.h * scale).round().max(1.0) as u32;
+    (ImgW::new(w), ImgH::new(h))
+}
+
+/// Resize `img` to `tw` x `th`, or share it when it already measures that.
+fn resample_to(img: &DecodedImage, tw: ImgW, th: ImgH) -> DecodedImage {
+    let (iw, ih) = (img.width().raw(), img.height().raw());
+    if (iw, ih) == (tw.raw(), th.raw()) {
+        // The buffer is shared, so a matching-size render is a handle clone.
+        return img.clone();
+    }
+    let data = crate::resample_rgba(img.as_rgba(), iw, ih, tw.raw(), th.raw());
+    DecodedImage::from_exact(tw, th, data)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1112,6 +1149,13 @@ mod tests {
         assert_eq!(
             (route.backend, route.format),
             ("raster", Some(sign::Format::Common))
+        );
+        let jpeg = dir.path().join("img.jpg");
+        image::DynamicImage::new_rgb8(4, 4).save(&jpeg).unwrap();
+        let (_, route) = routed_open(&jpeg).expect("a jpeg opens");
+        assert_eq!(
+            (route.backend, route.format),
+            ("raster", Some(sign::Format::Jpeg))
         );
         let svg = write_svg(dir.path(), "drawing.svg", SQUARE);
         let (_, route) = routed_open(&svg).expect("a document opens");
@@ -1208,6 +1252,34 @@ mod tests {
             (ImgW::new(3), ImgH::new(2))
         );
         assert_eq!(decoded.as_rgba().len(), 3 * 2 * 4);
+    }
+
+    #[test]
+    fn image_surface_reads_jpeg_at_full_and_reduced_scale() {
+        let dir = temp_dir();
+        let path = dir.path().join("photo.jpg");
+        let img = image::RgbImage::from_fn(400, 200, |x, _| {
+            if x < 200 {
+                image::Rgb([220, 20, 20])
+            } else {
+                image::Rgb([20, 20, 220])
+            }
+        });
+        image::DynamicImage::ImageRgb8(img).save(&path).unwrap();
+        let surface = open_surface(&path).unwrap();
+        assert_eq!(surface.bounds(0).unwrap(), Size { w: 400.0, h: 200.0 });
+        let full = surface.render(View::whole(0, 1.0)).unwrap();
+        assert_eq!(
+            (full.width(), full.height()),
+            (ImgW::new(400), ImgH::new(200))
+        );
+        let thumb = surface.render(View::whole(0, 0.25)).unwrap();
+        assert_eq!(
+            (thumb.width(), thumb.height()),
+            (ImgW::new(100), ImgH::new(50))
+        );
+        assert!(thumb.as_rgba()[0] > 160 && thumb.as_rgba()[2] < 80);
+        assert!(thumb.as_rgba()[thumb.as_rgba().len() - 2] > 160);
     }
 
     #[test]

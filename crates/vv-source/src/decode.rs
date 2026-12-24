@@ -2,8 +2,8 @@
 //!
 //! Dispatch reads the magic, never the file name: [`sign::detect`] names the
 //! decoder, and this module runs it.
-//! JPEG XL decodes with jxl-oxide, and every common format decodes with the
-//! `image` crate.
+//! JPEG XL decodes with jxl-oxide, JPEG with zune-jpeg, and every other common
+//! format with the `image` crate.
 //! [`measure_vector`] reads the declared size of a vector file without
 //! painting it, so a cold grid cell knows the shape of a picture before its
 //! decode lands.
@@ -68,7 +68,7 @@ pub fn fb_to_rgba(fb: &jxl_oxide::FrameBuffer) -> Result<DecodedImage, DecodeErr
     )
 }
 
-/// Decode common formats (PNG, JPEG, ...) with the `image` crate.
+/// Decode non-JPEG common formats (PNG, WebP, ...) with the `image` crate.
 ///
 /// # Errors
 ///
@@ -108,9 +108,27 @@ fn capped_rgba(rgba: image::RgbaImage) -> DecodedImage {
 ///
 /// The function errors when the decoder of the named format rejects the file.
 pub fn decode_raster(path: &Path, format: sign::Format) -> Result<DecodedImage, DecodeError> {
+    decode_raster_at(path, format, None)
+}
+
+/// Decode a raster file, asking a JPEG for reduced-IDCT output that still
+/// covers `target`.
+///
+/// The target is the pixel size the caller will show; every other decoder
+/// ignores it and decodes in full.
+///
+/// # Errors
+///
+/// The function errors when the decoder of the named format rejects the file.
+pub(crate) fn decode_raster_at(
+    path: &Path,
+    format: sign::Format,
+    target: Option<(ImgW, ImgH)>,
+) -> Result<DecodedImage, DecodeError> {
     match format {
-        crate::sign::Format::Jxl => decode_jxl(path),
-        crate::sign::Format::Common => decode_common(path),
+        sign::Format::Jxl => decode_jxl(path),
+        sign::Format::Jpeg => crate::jpeg::decode_file(path, target),
+        sign::Format::Common => decode_common(path),
     }
 }
 
@@ -121,8 +139,9 @@ pub fn decode_raster(path: &Path, format: sign::Format) -> Result<DecodedImage, 
 /// The function errors when the decoder of the named format rejects the bytes.
 pub fn decode_raster_bytes(data: &[u8], format: sign::Format) -> Result<DecodedImage, DecodeError> {
     match format {
-        crate::sign::Format::Jxl => decode_jxl_bytes(data),
-        crate::sign::Format::Common => decode_common_bytes(data),
+        sign::Format::Jxl => decode_jxl_bytes(data),
+        sign::Format::Jpeg => crate::jpeg::decode_bytes(data),
+        sign::Format::Common => decode_common_bytes(data),
     }
 }
 
@@ -173,6 +192,37 @@ mod tests {
         let decoded = decode_raster(&path, sign::Format::Common).unwrap();
         assert_eq!(decoded.width(), ImgW::new(3));
         assert_eq!(decoded.height(), ImgH::new(2));
+        assert_eq!(decoded.as_rgba().len(), 3 * 2 * 4);
+    }
+
+    #[test]
+    fn decode_raster_reads_a_jpeg() {
+        let dir = TempDir::new().unwrap();
+        let dir = dir.path();
+        let path = dir.join("img.jpg");
+        image::DynamicImage::new_rgb8(5, 4).save(&path).unwrap();
+        let format = sign::detect(&path).unwrap().raster().unwrap();
+        assert_eq!(format, sign::Format::Jpeg);
+        let decoded = decode_raster(&path, format).unwrap();
+        assert_eq!(decoded.width(), ImgW::new(5));
+        assert_eq!(decoded.height(), ImgH::new(4));
+        assert_eq!(decoded.as_rgba().len(), 5 * 4 * 4);
+        assert_eq!(decoded.as_rgba()[3], 255, "JPEG pixels are opaque");
+    }
+
+    #[test]
+    fn decode_raster_bytes_reads_a_jpeg() {
+        let dir = TempDir::new().unwrap();
+        let path = dir.path().join("img.jpg");
+        image::DynamicImage::new_rgb8(3, 2).save(&path).unwrap();
+        let bytes = std::fs::read(&path).unwrap();
+        let format = sign::detect_bytes(&bytes).unwrap().raster().unwrap();
+        assert_eq!(format, sign::Format::Jpeg);
+        let decoded = decode_raster_bytes(&bytes, format).unwrap();
+        assert_eq!(
+            (decoded.width(), decoded.height()),
+            (ImgW::new(3), ImgH::new(2))
+        );
         assert_eq!(decoded.as_rgba().len(), 3 * 2 * 4);
     }
 

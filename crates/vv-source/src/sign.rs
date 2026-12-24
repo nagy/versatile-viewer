@@ -28,6 +28,12 @@ pub enum SignError {
         #[error(source)]
         Box<dyn std::error::Error + Send + Sync + 'static>,
     ),
+    #[display("{_0}")]
+    Jpeg(
+        #[from]
+        #[error(source)]
+        crate::DecodeError,
+    ),
 }
 
 /// What the content of a file calls for.
@@ -54,12 +60,17 @@ impl Kind {
 pub enum Format {
     /// A JPEG XL codestream, which jxl-oxide decodes.
     Jxl,
-    /// A format of the `image` crate (PNG, JPEG, WebP, ...).
+    /// A JPEG file, which zune-jpeg reads for a header sniff and decodes.
+    Jpeg,
+    /// Any other format of the `image` crate (PNG, WebP, ...).
     Common,
 }
 
 /// The two-byte magic of a raw JPEG XL codestream.
 const JXL_MAGIC: [u8; 2] = [0xff, 0x0a];
+
+/// The two-byte magic of a JPEG codestream.
+const JPEG_MAGIC: [u8; 2] = [0xff, 0xd8];
 
 /// The twelve-byte signature that opens a JPEG XL container.
 ///
@@ -115,6 +126,10 @@ pub(crate) fn detect_with_dimensions(
     if jxl_magic || (!common && has_jxl_extension(path)) {
         return Ok((Kind::Raster(Format::Jxl), None));
     }
+    if magic == JPEG_MAGIC {
+        let (width, height) = crate::jpeg::dimensions(path).map_err(|_| SignError::Unknown)?;
+        return Ok((Kind::Raster(Format::Jpeg), Some((width, height))));
+    }
     let (width, height) = image::ImageReader::open(path)?
         .with_guessed_format()?
         .into_dimensions()
@@ -145,6 +160,10 @@ pub fn detect_bytes(data: &[u8]) -> Result<Kind, SignError> {
     if magic == JXL_MAGIC || data.starts_with(&JXL_CONTAINER) {
         return Ok(Kind::Raster(Format::Jxl));
     }
+    if magic == JPEG_MAGIC {
+        crate::jpeg::dimensions_bytes(data).map_err(|_| SignError::Unknown)?;
+        return Ok(Kind::Raster(Format::Jpeg));
+    }
     image::ImageReader::new(std::io::Cursor::new(data))
         .with_guessed_format()?
         .into_dimensions()
@@ -174,9 +193,9 @@ pub(crate) fn file_magic(path: &Path) -> Option<[u8; 2]> {
         .map(|()| magic)
 }
 
-/// The magics the image crate can decode.
-/// `with_guessed_format` sniffs the full header, so this function only steers
-/// files away from the JXL decoder.
+/// The magics of the common raster decoders (JPEG and the `image` crate).
+/// `with_guessed_format` sniffs the full header for the `image` crate, so this
+/// function only steers files away from the SVG and JXL decoders.
 // The magic table stays flat and grouped by format on purpose.
 // The clippy nested suggestion reorders it into a byte soup.
 #[allow(clippy::unnested_or_patterns)]
@@ -208,6 +227,7 @@ pub fn dimensions(path: &Path, format: Format) -> Result<(ImgW, ImgH), SignError
             let image = jxl_oxide::JxlImage::builder().open(path)?;
             Ok((ImgW::new(image.width()), ImgH::new(image.height())))
         }
+        Format::Jpeg => Ok(crate::jpeg::dimensions(path)?),
         Format::Common => {
             let (width, height) = image::ImageReader::open(path)?
                 .with_guessed_format()?
@@ -252,6 +272,22 @@ mod tests {
             dimensions(&path, Format::Common).unwrap(),
             (ImgW::new(7), ImgH::new(5))
         );
+    }
+
+    #[test]
+    fn detect_names_a_jpeg_and_reads_its_dimensions() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let path = tmp.path().join("photo.jpg");
+        image::DynamicImage::new_rgb8(7, 5).save(&path).unwrap();
+        let (kind, dims) = detect_with_dimensions(&path).unwrap();
+        assert_eq!(kind, Kind::Raster(Format::Jpeg));
+        assert_eq!(dims, Some((ImgW::new(7), ImgH::new(5))));
+        assert_eq!(
+            dimensions(&path, Format::Jpeg).unwrap(),
+            (ImgW::new(7), ImgH::new(5))
+        );
+        let bytes = std::fs::read(&path).unwrap();
+        assert_eq!(detect_bytes(&bytes).unwrap(), Kind::Raster(Format::Jpeg));
     }
 
     #[test]

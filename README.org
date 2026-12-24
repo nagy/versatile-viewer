@@ -90,7 +90,8 @@ A converter rule and a ~.treemap~ path are the two exceptions.
 JPEG XL decodes through [[https://crates.io/crates/jxl-oxide][jxl-oxide]], which is pure Rust and needs no libjxl C library.
 The decoder streams: a blurry preview at full size appears long before all bytes arrive.
 The stream reads from a memory map, so a large file needs no extra copy.
-Common formats (PNG, JPEG, WebP, GIF, BMP, TIFF, TGA) decode through the [[https://crates.io/crates/image][image]] crate.
+Common formats (PNG, WebP, GIF, BMP, TIFF, TGA) decode through the [[https://crates.io/crates/image][image]] crate.
+JPEG decodes through [[https://crates.io/crates/zune-jpeg][zune-jpeg]], the pure-Rust decoder that crate also wraps: the header sniff maps the file without buffering it, the decode writes RGBA8 directly, and grid thumbnails use reduced-IDCT output that covers the 256 px cell.
 
 ** SVG and SVGZ
 

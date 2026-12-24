@@ -11,6 +11,12 @@ publish.workspace = true
 [dependencies]
 # JPEG XL decode, pure Rust (no libjxl C dependency).
 jxl-oxide = "0.12.6"
+# JPEG decode with reduced-IDCT output for thumbnails and a header sniff that
+# maps the file instead of copying it. `image` wraps the same crate, but its
+# decoder buffers the whole file twice and converts every JPEG through RGB8.
+# Pure Rust; keep the version the `image` dependency resolves to, so the lock
+# carries one copy.
+zune-jpeg = "0.5.17"
 # Common-format decode. Keep in sync with grid.rs is_image_path(): every
 # extension it accepts must have a feature here, except "pdf", which the hayro
 # backend in pdf.rs routes on its magic.
