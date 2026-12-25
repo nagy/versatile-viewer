@@ -87,7 +87,7 @@ A converter rule and a ~.treemap~ path are the two exceptions.
 
 ** JPEG XL and raster images
 
-JPEG XL decodes through [[https://crates.io/crates/jxl-oxide][jxl-oxide]], which is pure Rust and needs no libjxl C library.
+JPEG XL decodes through [[https://crates.io/crates/jxl][jxl-rs]], which is pure Rust and needs no libjxl C library.
 The decoder streams: a blurry preview at full size appears long before all bytes arrive.
 The stream reads from a memory map, so a large file needs no extra copy.
 Common formats (PNG, WebP, GIF, BMP, TIFF, TGA) decode through the [[https://crates.io/crates/image][image]] crate.

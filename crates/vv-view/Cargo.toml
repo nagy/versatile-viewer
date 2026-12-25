@@ -22,7 +22,7 @@ winit = { version = "0.30.13", default-features = false, features = [
 # The default feature set is empty, so no `libxcb` and no `libc` shim arrives.
 x11rb = "0.14.0"
 # The progressive decode of the streaming loader.
-jxl-oxide = "0.12.6"
+jxl = "0.8.0"
 # Natural-order file name sort (img2 before img10).
 natord = "1.0.9"
 # The wgpu handles a host passes into `Viewer::new`, and the device and queue

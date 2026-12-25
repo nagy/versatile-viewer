@@ -32,9 +32,9 @@
 //!
 //! No layer of this crate touches a GPU handle or a window, so the whole
 //! surface API runs headless.
-//! The decoder crates stay behind this seam: jxl-oxide, zune-jpeg for JPEG,
-//! the `image` crate for the other common formats, resvg for SVG, and hayro
-//! for PDF.
+//! The decoder crates stay behind this seam: jxl-rs for JPEG XL, zune-jpeg for
+//! JPEG, the `image` crate for the other common formats, resvg for SVG, and
+//! hayro for PDF.
 //! A scene document (`scene_file`) is the one source that carries no decoder: a
 //! producer outside this process wrote the display list, so this crate reads a
 //! version, a plane and the primitives and paints them.
@@ -57,6 +57,8 @@ pub mod sign;
 pub mod style;
 pub mod surface;
 pub mod svg;
+#[cfg(test)]
+mod test_jxl;
 pub mod treemap;
 mod vector_scene;
 mod world;
@@ -72,5 +74,5 @@ pub use vv_pixels::{
 
 pub use crate::decode::{
     decode_common, decode_common_bytes, decode_jxl, decode_jxl_bytes, decode_raster,
-    decode_raster_bytes, fb_to_rgba, measure_vector,
+    decode_raster_bytes, measure_vector,
 };

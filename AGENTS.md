@@ -98,7 +98,7 @@ A format this viewer does not parse arrives only as a converter's answer, which 
 
 ## Rules
 
-- Every decoder stays pure Rust: jxl-oxide for JPEG XL, zune-jpeg for JPEG (header-only sniff, direct RGBA8 decode, reduced-IDCT thumbnails and previews), the `image` crate for the other common formats, resvg for SVG and SVGZ, hayro for PDF. The flake carries no CMake, no clang and no bindgen.
+- Every decoder stays pure Rust: jxl-rs (`jxl`) for JPEG XL, zune-jpeg for JPEG (header-only sniff, direct RGBA8 decode, reduced-IDCT thumbnails and previews), the `image` crate for the other common formats, resvg for SVG and SVGZ, hayro for PDF. The flake carries no CMake, no clang and no bindgen.
 - Decode and every pixel resize stay off the main thread, and never move a pixel copy back to it. A main-thread resize freezes the window for seconds on a large image.
 - All pixel resize goes through `resample_rgba`, the `fast_image_resize` SIMD path with Lanczos3. Do not call `image::imageops::resize` for a downscale, and keep the `rayon` feature of `fast_image_resize` off, so a resize never spawns nested workers inside a decode job.
 - Dispatch decode on sniffed content, never on the file name. A path a converter rule claims and a `.treemap` path are the two exceptions: neither carries content this viewer reads.

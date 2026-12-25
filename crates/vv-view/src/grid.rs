@@ -150,7 +150,7 @@ const GRID_ZOOM_STEP: f32 = 1.25;
 const GRID_MIN_SIDE: f32 = 32.0;
 /// The maximum number of whole-plane decodes in flight at once: one per logical
 /// core, at least 2.
-/// jxl-oxide parallelizes each decode further inside, and the `image` crate uses
+/// jxl-rs parallelizes each decode further inside, and the `image` crate uses
 /// one thread per file, so this cap decides how many cores work on a large
 /// directory.
 fn max_inflight() -> usize {

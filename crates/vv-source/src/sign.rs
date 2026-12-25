@@ -22,7 +22,7 @@ pub enum SignError {
     Unknown,
     #[display("image header rejected")]
     Image(#[from] image::ImageError),
-    #[display("jxl-oxide: {_0}")]
+    #[display("jxl-rs: {_0}")]
     Jxl(
         #[from]
         #[error(source)]
@@ -58,7 +58,7 @@ impl Kind {
 /// The decoder that reads a raster file.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Format {
-    /// A JPEG XL codestream, which jxl-oxide decodes.
+    /// A JPEG XL codestream, which jxl-rs decodes.
     Jxl,
     /// A JPEG file, which zune-jpeg reads for a header sniff and decodes.
     Jpeg,
@@ -224,8 +224,38 @@ pub(crate) const fn is_common_magic(m: [u8; 2]) -> bool {
 pub fn dimensions(path: &Path, format: Format) -> Result<(ImgW, ImgH), SignError> {
     match format {
         Format::Jxl => {
-            let image = jxl_oxide::JxlImage::builder().open(path)?;
-            Ok((ImgW::new(image.width()), ImgH::new(image.height())))
+            use jxl::api::{Event, JxlDecoder};
+
+            let file = std::fs::File::open(path)?;
+            // SAFETY: the probe only reads the map, and the file stays open
+            // while the map is alive.
+            let map = unsafe { memmap2::Mmap::map(&file)? };
+            let mut input: &[u8] = &map[..];
+            let mut decoder = JxlDecoder::new(crate::decode::jxl_options());
+            loop {
+                match decoder
+                    .process(&mut input, None, None)
+                    .map_err(|e| SignError::Jxl(Box::new(e)))?
+                {
+                    Event::BasicInfo => break,
+                    Event::NeedMoreInput { .. } => {
+                        if input.is_empty() {
+                            return Err(SignError::Jxl(Box::new(std::io::Error::new(
+                                std::io::ErrorKind::UnexpectedEof,
+                                "JPEG XL header ended before it was complete",
+                            ))));
+                        }
+                    }
+                    Event::FrameHeader | Event::FrameComplete { .. } | Event::Complete => {}
+                }
+            }
+            let Some(info) = decoder.basic_info() else {
+                return Err(SignError::Jxl(Box::new(std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    "JPEG XL header is incomplete",
+                ))));
+            };
+            Ok((ImgW::new(info.size.0 as u32), ImgH::new(info.size.1 as u32)))
         }
         Format::Jpeg => Ok(crate::jpeg::dimensions(path)?),
         Format::Common => {
@@ -261,6 +291,17 @@ mod tests {
         let path = tmp.path().join("container.jxl");
         std::fs::write(&path, [0x00u8, 0x00, 0x00, 0x0c, b'J', b'X', b'L', b' ']).unwrap();
         assert_eq!(detect(&path).unwrap(), Kind::Raster(Format::Jxl));
+    }
+
+    #[test]
+    fn dimensions_reads_jxl_header() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let path = tmp.path().join("img.jxl");
+        std::fs::write(&path, crate::test_jxl::RGB_JXL).unwrap();
+        assert_eq!(
+            dimensions(&path, Format::Jxl).unwrap(),
+            (ImgW::new(8), ImgH::new(6))
+        );
     }
 
     #[test]

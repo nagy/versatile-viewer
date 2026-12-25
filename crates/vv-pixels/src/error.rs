@@ -13,7 +13,7 @@ pub enum DecodeError {
     #[display("failed to open file")]
     Open(std::io::Error),
     /// The JPEG XL decoder rejected the bytes.
-    #[display("jxl-oxide: {_0}")]
+    #[display("jxl-rs: {_0}")]
     Jxl(
         #[from]
         #[error(source)]
@@ -26,9 +26,9 @@ pub enum DecodeError {
     /// The `image` crate could not decode the bytes.
     #[display("image decode failed")]
     Image(image::ImageError),
-    /// The decoded framebuffer had an unexpected channel count.
-    #[display("unexpected channel count from jxl-oxide: {_0}")]
-    Channels(#[error(ignore)] u32),
+    /// The decoded image is too large to allocate.
+    #[display("decoded image too large")]
+    TooLarge,
     /// The SVG parser or painter rejected the file.
     ///
     /// The variant is built by hand: a `From` impl would collide with [`Self::Jxl`].

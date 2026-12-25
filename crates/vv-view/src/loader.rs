@@ -4,7 +4,7 @@
 //! results back over a channel.
 //! JPEG XL decodes progressively: the worker reads fixed-size chunks from the
 //! surface's byte stream ([`crate::surface::ChunkSource`]) and feeds them into
-//! jxl-oxide, which renders a blurry full-size preview long before all bytes
+//! jxl-rs, which renders a blurry full-size preview long before all bytes
 //! arrive.
 //! Every other content renders in one step, and it announces the plane size from
 //! [`Surface::bounds`] first, so the window fits the picture at once.
@@ -33,15 +33,20 @@ use std::{
 };
 
 use derive_more::{Display, Error, From};
-use jxl_oxide::{InitializeResult, JxlImage};
+use jxl::api::{
+    AlphaMode, Event, JxlDecoder, JxlDecoderOptions, JxlOutputBuffer, JxlParallelRunner,
+    JxlParallelRunnerFun, JxlPixelFormat, ProfileLevel,
+};
+use rayon::iter::{IntoParallelIterator, ParallelIterator};
 use vv_core::wake::Wake;
+use vv_pixels::MAX_TEXTURE_SIDE;
 
 use crate::{
     DecodedImage, blurbg, cap_texture_side,
     dim::{ImgH, ImgW, LongSide, PreviewPx},
-    downscale_rgba,
+    downscale_rgba_ref,
     error::DecodeError,
-    fb_to_rgba, ms_since, region,
+    ms_since, region,
     surface::{ChunkSource, Surface, SurfaceError, View},
     texture::{Ready, Uploader},
 };
@@ -53,7 +58,7 @@ pub enum LoadError {
     #[display("file i/o failed")]
     Io(std::io::Error),
     /// The JPEG XL decoder rejected the bytes.
-    #[display("jxl-oxide: {_0}")]
+    #[display("jxl-rs: {_0}")]
     Jxl(
         #[from]
         #[error(source)]
@@ -62,6 +67,9 @@ pub enum LoadError {
     /// The decode failed before the header completed.
     #[display("file ended before the image header was complete")]
     Incomplete,
+    /// The decoded image is too large to allocate.
+    #[display("decoded image too large")]
+    TooLarge,
     /// The surface could not describe or render its plane.
     #[display("{_0}")]
     Surface(
@@ -74,9 +82,47 @@ pub enum LoadError {
     Decode(#[from] DecodeError),
 }
 
-/// Convert a jxl-oxide error into a [`LoadError`].
-fn jxl_err(e: Box<dyn std::error::Error + Send + Sync + 'static>) -> LoadError {
-    LoadError::from(e)
+/// Convert a jxl-rs error into a [`LoadError`].
+fn jxl_err(e: jxl::error::Error) -> LoadError {
+    LoadError::Jxl(Box::new(e))
+}
+
+/// The error of a codestream that ends before its first frame completes.
+fn jxl_truncated() -> LoadError {
+    LoadError::Jxl(Box::new(std::io::Error::new(
+        std::io::ErrorKind::UnexpectedEof,
+        "JPEG XL file ended before the frame was complete",
+    )))
+}
+
+/// The error of a stream that ended before its first frame completed.
+fn jxl_ended(has_frame: bool) -> LoadError {
+    if has_frame {
+        jxl_truncated()
+    } else {
+        LoadError::Incomplete
+    }
+}
+
+/// The decoder options of a JPEG XL decode.
+fn jxl_options() -> JxlDecoderOptions {
+    let mut options = JxlDecoderOptions::default();
+    options.max_profile_level = ProfileLevel::Main10;
+    options.alpha_mode = AlphaMode::Unpremultiplied;
+    options
+}
+
+/// The Rayon pool jxl-rs runs its parallel section decodes on.
+struct RayonRunner;
+
+impl JxlParallelRunner for RayonRunner {
+    fn run(&mut self, num: usize, fun: &JxlParallelRunnerFun<'_>) -> jxl::error::Result<()> {
+        (0..num).into_par_iter().try_for_each(fun)
+    }
+
+    fn num_threads(&self) -> usize {
+        rayon::current_num_threads()
+    }
 }
 
 /// A feed chunk large enough that the streaming decoder never waits on the
@@ -370,8 +416,157 @@ fn stream_book(
     }))
 }
 
+/// One decoded RGBA8 frame buffer, kept across progressive flushes.
+struct JxlFrame {
+    width: usize,
+    height: usize,
+    pixels: Vec<u8>,
+}
+
+/// Turn the frame buffer into the capped RGBA8 picture the view uploads.
+fn jxl_image(width: usize, height: usize, pixels: Vec<u8>) -> DecodedImage {
+    cap_texture_side(DecodedImage::from_exact(
+        ImgW::new(width as u32),
+        ImgH::new(height as u32),
+        pixels,
+    ))
+}
+
+/// The input buffer of a streaming JPEG XL decode.
+struct JxlInput {
+    read_buf: Vec<u8>,
+    pending: Vec<u8>,
+    eof: bool,
+    dribbled: usize,
+    slow: bool,
+}
+
+impl JxlInput {
+    fn new(slow: bool) -> Self {
+        Self {
+            read_buf: vec![0u8; CHUNK],
+            pending: Vec::new(),
+            eof: false,
+            dribbled: 0,
+            slow,
+        }
+    }
+
+    /// Read the next chunk into the pending bytes, and report a slow dribble.
+    ///
+    /// Slow mode keeps dribbling small chunks until the first preview renders,
+    /// because one dribble usually carries only the header.
+    fn read(
+        &mut self,
+        source: &mut dyn ChunkSource,
+        first_preview_pending: bool,
+        force: bool,
+    ) -> Result<bool, LoadError> {
+        if self.eof || (!force && !self.pending.is_empty()) {
+            return Ok(false);
+        }
+        let dribbling = self.slow && first_preview_pending && self.dribbled < SLOW_DRIBBLE_MAX;
+        let chunk_size = if dribbling { SLOW_CHUNK } else { CHUNK };
+        let n = read_chunk(source, &mut self.read_buf[..chunk_size])?;
+        if n == 0 {
+            self.eof = true;
+            return Ok(false);
+        }
+        self.pending.extend_from_slice(&self.read_buf[..n]);
+        if dribbling {
+            self.dribbled += n;
+        }
+        Ok(dribbling)
+    }
+}
+
+/// A cancel-aware slow pause; false when the load was cancelled.
+fn pause_jxl_slow(cancel: &AtomicBool) -> bool {
+    for _ in 0..(SLOW_PAUSE.as_millis() / 50) {
+        if cancel.load(Ordering::Relaxed) {
+            return false;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    true
+}
+
+/// Flush the partial pixels into a preview, and report whether it sent one.
+fn jxl_preview(
+    decoder: &mut JxlDecoder,
+    runner: &mut RayonRunner,
+    frame: &mut JxlFrame,
+    sink: &Sink<'_>,
+    blur: Option<blurbg::Config>,
+    preview_px: PreviewPx,
+    uploader: Option<&Uploader>,
+) -> Result<bool, LoadError> {
+    let changed = {
+        let mut bufs = [JxlOutputBuffer::new(
+            &mut frame.pixels,
+            frame.height,
+            frame.width * 4,
+        )];
+        decoder
+            .flush_pixels(&mut bufs, Some(runner))
+            .map_err(jxl_err)?
+    };
+    if !changed {
+        return Ok(false);
+    }
+    // A preview never needs full resolution: the long side is capped so a 50 MP
+    // image does not allocate ~200 MB of RGBA per preview.
+    let image = downscale_rgba_ref(
+        &frame.pixels,
+        ImgW::new(frame.width as u32),
+        ImgH::new(frame.height as u32),
+        LongSide::new(preview_px.raw().min(MAX_TEXTURE_SIDE)),
+    );
+    let blur = blur.map(|config| config.blur(&image));
+    sink.send(Ok(DecodeMsg::Preview {
+        frame: ready(image, uploader),
+        blur,
+        patch: None,
+    }));
+    Ok(true)
+}
+
+/// Allocate an RGBA8 frame buffer for `width` x `height`, or fail cleanly.
+fn jxl_pixels(width: usize, height: usize) -> Result<Vec<u8>, LoadError> {
+    let len = width
+        .checked_mul(height)
+        .and_then(|n| n.checked_mul(4))
+        .ok_or(LoadError::TooLarge)?;
+    let mut pixels = Vec::new();
+    pixels
+        .try_reserve_exact(len)
+        .map_err(|_| LoadError::TooLarge)?;
+    pixels.resize(len, 0);
+    Ok(pixels)
+}
+
+/// Announce the header and allocate the frame buffer after jxl-rs basic info.
+fn jxl_start_frame(decoder: &mut JxlDecoder, sink: &Sink<'_>) -> Result<JxlFrame, LoadError> {
+    let (width, height, extra_channels) = {
+        let info = decoder.basic_info().expect("BasicInfo sets basic_info");
+        (info.size.0, info.size.1, info.extra_channels.len())
+    };
+    sink.send(Ok(DecodeMsg::Header {
+        width: ImgW::new(width as u32),
+        height: ImgH::new(height as u32),
+    }));
+    decoder
+        .set_pixel_format(JxlPixelFormat::rgba8(extra_channels))
+        .map_err(jxl_err)?;
+    Ok(JxlFrame {
+        width,
+        height,
+        pixels: jxl_pixels(width, height)?,
+    })
+}
+
 /// JPEG XL progressive decode: the function reads chunks from the source's byte
-/// stream, feeds them into jxl-oxide, and sends the previews it renders while
+/// stream, feeds them into jxl-rs, and sends the previews it renders while
 /// the first frame still loads.
 fn stream_jxl(
     source: &mut dyn ChunkSource,
@@ -382,73 +577,70 @@ fn stream_jxl(
     uploader: Option<&Uploader>,
 ) -> Result<Option<DecodeMsg>, LoadError> {
     let start = Instant::now();
-    let slow = std::env::var_os("VV_SLOW_STREAM").is_some();
-    // An Option, because `try_init` consumes the uninit image and the
-    // NeedMoreData branch puts it back.
-    let mut uninit = Some(JxlImage::builder().build_uninit());
-    let mut image: Option<JxlImage> = None;
+    let mut decoder = JxlDecoder::new(jxl_options());
+    let mut frame: Option<JxlFrame> = None;
+    let mut runner = RayonRunner;
     let mut last_preview: Option<Instant> = None;
     let mut previews = 0u32;
-    let mut dribbled = 0usize;
-    let mut buf = vec![0u8; CHUNK];
+    let mut input = JxlInput::new(std::env::var_os("VV_SLOW_STREAM").is_some());
 
     loop {
         if cancel.load(Ordering::Relaxed) {
             return Ok(None);
         }
-        // Slow mode: keep dribbling small chunks, with pauses, until the first
-        // preview renders: a single dribble usually carries only the header.
-        let dribbling = slow && last_preview.is_none() && dribbled < SLOW_DRIBBLE_MAX;
-        let chunk_size = if dribbling { SLOW_CHUNK } else { CHUNK };
-        let n = read_chunk(source, &mut buf[..chunk_size])?;
-        if n == 0 {
-            break; // EOF
-        }
-        let chunk = &buf[..n];
-        match &mut image {
-            None => {
-                let mut u = uninit.take().expect("header state");
-                u.feed_bytes(chunk).map_err(jxl_err)?;
-                match u.try_init().map_err(jxl_err)? {
-                    InitializeResult::NeedMoreData(u) => uninit = Some(u),
-                    InitializeResult::Initialized(img) => {
-                        let msg = DecodeMsg::Header {
-                            width: ImgW::new(img.width()),
-                            height: ImgH::new(img.height()),
-                        };
-                        sink.send(Ok(msg));
-                        image = Some(img);
-                    }
-                }
-            }
-            Some(img) => {
-                img.feed_bytes(chunk).map_err(jxl_err)?;
-            }
-        }
+        let mut dribble_read = input.read(source, last_preview.is_none(), false)?;
 
-        // Progressive preview while the first frame still loads, and none once
-        // any frame finishes (the only frame, for stills): this also stops
-        // animations from overwriting frame 0 with a half-loaded frame 1.
-        if let Some(img) = &mut image
-            && img.num_loaded_keyframes() == 0
-            && !img.is_loading_done()
-        {
-            let due = last_preview.is_none_or(|t| t.elapsed() >= PREVIEW_INTERVAL);
-            if due {
-                // Render errors are normal while groups or passes are missing,
-                // so the code ignores them and retries after the next chunk.
-                if let Ok(render) = img.render_loading_frame() {
-                    let image = fb_to_rgba(&render.image_all_channels())?;
-                    // A preview never needs full resolution: the long side is
-                    // capped so a 50 MP image does not allocate ~200 MB of RGBA
-                    // per preview.
-                    let image = downscale_rgba(image, LongSide::new(preview_px.raw()));
-                    let blur = blur.map(|config| config.blur(&image));
-                    sink.send(Ok(DecodeMsg::Preview {
-                        frame: ready(image, uploader),
+        let prev_len = input.pending.len();
+        let (consumed, result) = {
+            let mut slice: &[u8] = &input.pending;
+            let result = match frame.as_mut() {
+                Some(frame) => {
+                    let mut bufs = [JxlOutputBuffer::new(
+                        &mut frame.pixels,
+                        frame.height,
+                        frame.width * 4,
+                    )];
+                    decoder.process(&mut slice, Some(&mut bufs), Some(&mut runner))
+                }
+                None => decoder.process(&mut slice, None, None),
+            };
+            (prev_len - slice.len(), result)
+        };
+        input.pending.drain(..consumed);
+
+        match result.map_err(jxl_err)? {
+            Event::BasicInfo => frame = Some(jxl_start_frame(&mut decoder, sink)?),
+            Event::FrameHeader => {}
+            Event::FrameComplete { .. } => {
+                let Some(frame) = frame.take() else {
+                    return Err(jxl_truncated());
+                };
+                // Cap here, on the worker, before the upload, so a buffer past
+                // the texture side never reaches a texture.
+                let image = jxl_image(frame.width, frame.height, frame.pixels);
+                let blur = blur.map(|config| config.blur(&image));
+                return Ok(Some(DecodeMsg::Done {
+                    frame: ready(image, uploader),
+                    blur,
+                    ms: ms_since(start),
+                    previews,
+                }));
+            }
+            Event::Complete => return Err(jxl_ended(frame.is_some())),
+            Event::NeedMoreInput { .. } => {
+                let due = last_preview.is_none_or(|t| t.elapsed() >= PREVIEW_INTERVAL);
+                if due
+                    && let Some(frame) = frame.as_mut()
+                    && jxl_preview(
+                        &mut decoder,
+                        &mut runner,
+                        frame,
+                        sink,
                         blur,
-                        patch: None,
-                    }));
+                        preview_px,
+                        uploader,
+                    )?
+                {
                     if previews == 0 {
                         // The picture first appears here, blurry: the moment a
                         // reader waits for, and the one no answer carries,
@@ -458,35 +650,25 @@ fn stream_jxl(
                     previews += 1;
                     last_preview = Some(Instant::now());
                 }
+                if input.eof && input.pending.is_empty() {
+                    return Err(jxl_ended(frame.is_some()));
+                }
+                if consumed == 0 && !input.pending.is_empty() {
+                    if input.eof {
+                        return Err(jxl_ended(frame.is_some()));
+                    }
+                    // Defensive: no progress on buffered bytes, read more.
+                    if input.read(source, last_preview.is_none(), true)? {
+                        dribble_read = true;
+                    }
+                }
             }
         }
 
-        if dribbling {
-            dribbled += n;
-            // A cancel-aware pause, so ESC never sticks for a full pause.
-            for _ in 0..(SLOW_PAUSE.as_millis() / 50) {
-                if cancel.load(Ordering::Relaxed) {
-                    return Ok(None);
-                }
-                std::thread::sleep(Duration::from_millis(50));
-            }
+        if dribble_read && !pause_jxl_slow(cancel) {
+            return Ok(None);
         }
     }
-
-    let mut img = image.ok_or(LoadError::Incomplete)?;
-    img.finalize().map_err(jxl_err)?;
-    let render = img.render_frame(0).map_err(jxl_err)?;
-    let image = fb_to_rgba(&render.image_all_channels())?;
-    // Cap here, on the worker, before the upload, so a buffer past the texture
-    // side never reaches a texture.
-    let image = cap_texture_side(image);
-    let blur = blur.map(|config| config.blur(&image));
-    Ok(Some(DecodeMsg::Done {
-        frame: ready(image, uploader),
-        blur,
-        ms: ms_since(start),
-        previews,
-    }))
 }
 
 /// Upload a rendered frame when the worker holds a device, so the main thread
@@ -519,6 +701,7 @@ mod tests {
     use std::time::Instant;
 
     use super::*;
+    use crate::downscale_rgba;
 
     fn temp_dir() -> tempfile::TempDir {
         tempfile::TempDir::new().unwrap()
@@ -533,6 +716,39 @@ mod tests {
             std::thread::sleep(Duration::from_millis(10));
         }
         None
+    }
+
+    struct Trickle {
+        data: &'static [u8],
+        pos: usize,
+    }
+
+    impl ChunkSource for Trickle {
+        fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+            let n = buf.len().min(64).min(self.data.len() - self.pos);
+            buf[..n].copy_from_slice(&self.data[self.pos..self.pos + n]);
+            self.pos += n;
+            Ok(n)
+        }
+    }
+
+    type JxlMessages = Receiver<Result<DecodeMsg, LoadError>>;
+
+    fn stream_jxl_trickle(
+        data: &'static [u8],
+        preview_px: PreviewPx,
+    ) -> (Result<Option<DecodeMsg>, LoadError>, JxlMessages) {
+        let (tx, rx) = channel();
+        let wake = Wake::default();
+        let sink = Sink {
+            tx: &tx,
+            wake: &wake,
+        };
+        let cancel = AtomicBool::new(false);
+        let mut source = Trickle { data, pos: 0 };
+        let result = stream_jxl(&mut source, &cancel, &sink, None, preview_px, None);
+        drop(tx);
+        (result, rx)
     }
 
     #[test]
@@ -812,6 +1028,74 @@ mod tests {
         let (width, height) = done.dims();
         assert!(width.max(height) <= 512, "the fallback stays coarse");
         assert!(f32::from(u16::try_from(height).unwrap()) < plane.h);
+    }
+
+    #[test]
+    fn a_jxl_file_loads_header_then_done() {
+        let tmp = temp_dir();
+        let path = tmp.path().join("img.jxl");
+        std::fs::write(&path, crate::jxl_fixture::PROGRESSIVE_JXL).unwrap();
+        let surface = crate::surface::open_surface(&path).unwrap();
+        let loader = Loader::start(surface, PreviewPx::new(512), &None);
+        let mut header = None;
+        let done;
+        loop {
+            match wait(&loader, Duration::from_secs(10))
+                .expect("loader timed out")
+                .expect("decode failed")
+            {
+                DecodeMsg::Done { frame, .. } => {
+                    done = frame;
+                    break;
+                }
+                DecodeMsg::Header { width, height } => header = Some((width, height)),
+                DecodeMsg::Preview { .. } => {}
+            }
+        }
+        assert_eq!(header, Some((ImgW::new(64), ImgH::new(48))));
+        assert_eq!(done.dims(), (64, 48));
+        let direct = vv_source::decode_jxl_bytes(crate::jxl_fixture::PROGRESSIVE_JXL).unwrap();
+        assert_eq!(done.pixels().unwrap().as_rgba(), direct.as_rgba());
+    }
+
+    #[test]
+    fn jxl_progressive_stream_sends_a_preview() {
+        let (done, rx) =
+            stream_jxl_trickle(crate::jxl_fixture::PROGRESSIVE_JXL, PreviewPx::new(32));
+        let done = done.unwrap().expect("a complete frame finishes");
+
+        let mut header = None;
+        let mut preview = None;
+        while let Ok(msg) = rx.try_recv() {
+            match msg.unwrap() {
+                DecodeMsg::Header { width, height } => header = Some((width, height)),
+                DecodeMsg::Preview { frame, .. } => {
+                    preview = Some((frame.dims(), frame.pixels().unwrap().as_rgba().to_vec()));
+                }
+                DecodeMsg::Done { .. } => panic!("stream_jxl returns Done directly"),
+            }
+        }
+        assert_eq!(header, Some((ImgW::new(64), ImgH::new(48))));
+        let ((pw, ph), preview_pixels) =
+            preview.expect("the loading frame previews before it finishes");
+        assert_eq!((pw, ph), (32, 24), "preview capped to the window");
+        assert!(preview_pixels.iter().any(|&b| b != 0));
+        let DecodeMsg::Done {
+            frame, previews, ..
+        } = done
+        else {
+            unreachable!()
+        };
+        assert_eq!(frame.dims(), (64, 48));
+        assert!(previews >= 1);
+    }
+
+    #[test]
+    fn truncated_jxl_stream_fails_cleanly() {
+        let full = crate::jxl_fixture::PROGRESSIVE_JXL;
+        let truncated: &'static [u8] = &full[..full.len() / 2];
+        let (result, _rx) = stream_jxl_trickle(truncated, PreviewPx::new(128));
+        assert!(result.is_err());
     }
 
     #[test]

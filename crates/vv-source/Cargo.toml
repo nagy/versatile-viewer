@@ -9,8 +9,9 @@ repository.workspace = true
 publish.workspace = true
 
 [dependencies]
-# JPEG XL decode, pure Rust (no libjxl C dependency).
-jxl-oxide = "0.12.6"
+# JPEG XL decode, pure Rust (no libjxl C dependency). The official libjxl
+# Rust decoder, used by Chromium and Firefox.
+jxl = "0.8.0"
 # JPEG decode with reduced-IDCT output for thumbnails and a header sniff that
 # maps the file instead of copying it. `image` wraps the same crate, but its
 # decoder buffers the whole file twice and converts every JPEG through RGB8.
