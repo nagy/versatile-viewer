@@ -17,7 +17,7 @@ jxl = "0.8.0"
 # decoder buffers the whole file twice and converts every JPEG through RGB8.
 # Pure Rust; keep the version the `image` dependency resolves to, so the lock
 # carries one copy.
-zune-jpeg = "0.5.17"
+zune-jpeg = "0.5.19"
 # Common-format decode. Keep in sync with grid.rs is_image_path(): every
 # extension it accepts must have a feature here, except "pdf", which the hayro
 # backend in pdf.rs routes on its magic.
@@ -103,7 +103,7 @@ serde = { version = "1.0.230", features = ["derive"] }
 serde_json = "1.0.157"
 # The kill of a timed-out converter, which names its whole process group by the
 # negative pid. Only the one syscall wrapper.
-libc = "0.2.191"
+libc = "0.2.192"
 # The cache key of one conversion: SHA-256 of the argv and the source bytes.
 # The key format belongs to the converter seam, so this crate hashes it and
 # hands `vv-cache` an opaque string.

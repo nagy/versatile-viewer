@@ -22,7 +22,7 @@ derive_more = { version = "2.1.1", default-features = false, features = [
 # is a re-export).
 # Pure Rust with no dependency of its own, and the scalar and SIMD paths pick
 # one code path per build, so the geometry stays a plain value.
-glam = "0.34.3"
+glam = "0.34.4"
 # The rectangle of a window and of a plane (`dim::Rect` and `region::Crop`).
 # The space tag of each one refuses a mix at compile time, so a window rect
 # never lands where a rectangle of a surface belongs.
