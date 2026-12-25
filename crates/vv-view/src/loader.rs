@@ -8,6 +8,9 @@
 //! arrive.
 //! Every other content renders in one step, and it announces the plane size from
 //! [`Surface::bounds`] first, so the window fits the picture at once.
+//! A source that asks to preview (a slow rasterizer, or a JPEG whose
+//! reduced-IDCT preview costs less than the full decode) sends a coarse frame
+//! before the full one.
 //! A book is the exception: one plane holds every page, so `stream_book` paints
 //! the spread the fit frames first and sends it as a [`DecodeMsg::Preview`] that
 //! carries its [`region::Patch`], and the coarse whole book follows as the
@@ -287,7 +290,11 @@ fn stream(
     if surface.previews() {
         let long = info.w.max(info.h).max(1.0);
         let scale = (preview_px.raw() as f32 / long).min(1.0);
+        // Above the JPEG decoder's largest reduced-IDCT step a plain raster
+        // preview would decode the whole plane and the final pass would repeat
+        // it; a refinable source still paints at the preview scale cheaply.
         if scale < 1.0
+            && (scale <= 7.0 / 8.0 || surface.can_refine())
             && let Ok(preview) = surface.render(View::whole(plane, scale))
         {
             let blur = blur.map(|config| config.blur(&preview));
@@ -589,6 +596,86 @@ mod tests {
         assert_eq!(done.pixels().unwrap().as_rgba().len(), 4 * 3 * 4);
         assert_eq!(previews, 0, "an image sends no preview");
         assert!((0.0..10_000.0).contains(&ms), "a 4x3 png is not slow: {ms}");
+    }
+
+    #[test]
+    fn a_plain_jpeg_previews_before_the_full_frame() {
+        // A baseline JPEG carries no progressive scans and no embedded EXIF
+        // thumbnail; the preview comes from the reduced-IDCT decode of the
+        // file itself.
+        let tmp = temp_dir();
+        let path = tmp.path().join("photo.jpg");
+        let img = image::RgbImage::from_fn(400, 200, |x, _| {
+            if x < 200 {
+                image::Rgb([220, 20, 20])
+            } else {
+                image::Rgb([20, 20, 220])
+            }
+        });
+        image::DynamicImage::ImageRgb8(img).save(&path).unwrap();
+        let surface = crate::surface::open_surface(&path).unwrap();
+        let loader = Loader::start(surface, PreviewPx::new(200), &None);
+        let mut header = None;
+        let mut preview_dims = None;
+        let (done, previews);
+        loop {
+            match wait(&loader, Duration::from_secs(10))
+                .expect("loader timed out")
+                .expect("decode failed")
+            {
+                DecodeMsg::Done {
+                    frame,
+                    previews: sent,
+                    ..
+                } => {
+                    done = frame;
+                    previews = sent;
+                    break;
+                }
+                DecodeMsg::Header { width, height } => header = Some((width, height)),
+                DecodeMsg::Preview { frame, patch, .. } => {
+                    assert!(patch.is_none(), "a JPEG previews the whole plane");
+                    preview_dims = Some(frame.dims());
+                }
+            }
+        }
+        assert_eq!(header, Some((ImgW::new(400), ImgH::new(200))));
+        assert_eq!(preview_dims, Some((200, 100)));
+        assert_eq!(done.dims(), (400, 200), "the full frame still lands");
+        assert_eq!(previews, 1);
+    }
+
+    #[test]
+    fn a_near_native_jpeg_skips_the_preview() {
+        // The preview would be above the decoder's largest reduced-IDCT step,
+        // so it would decode the whole plane and the final pass would repeat
+        // it.
+        let tmp = temp_dir();
+        let path = tmp.path().join("photo.jpg");
+        image::DynamicImage::new_rgb8(400, 200).save(&path).unwrap();
+        let surface = crate::surface::open_surface(&path).unwrap();
+        let loader = Loader::start(surface, PreviewPx::new(390), &None);
+        let (done, previews);
+        loop {
+            match wait(&loader, Duration::from_secs(10))
+                .expect("loader timed out")
+                .expect("decode failed")
+            {
+                DecodeMsg::Done {
+                    frame,
+                    previews: sent,
+                    ..
+                } => {
+                    done = frame;
+                    previews = sent;
+                    break;
+                }
+                DecodeMsg::Header { .. } => {}
+                DecodeMsg::Preview { .. } => panic!("a near-native JPEG does not preview"),
+            }
+        }
+        assert_eq!(done.dims(), (400, 200));
+        assert_eq!(previews, 0);
     }
 
     #[test]

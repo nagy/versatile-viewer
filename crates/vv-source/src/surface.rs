@@ -290,8 +290,9 @@ pub trait Surface: Send + Sync {
     /// Whether the loader sends a fast low-resolution preview before the
     /// full-quality render.
     ///
-    /// True for slow rasterizers, false for images (already fast, and JXL has
-    /// its own progressive path).
+    /// True for slow rasterizers and JPEGs (a reduced-IDCT preview of the
+    /// file itself), false for other images (already fast, and JXL has its
+    /// own progressive path).
     fn previews(&self) -> bool {
         false
     }
@@ -815,6 +816,10 @@ impl Surface for ImageSurface {
         crop_and_resample(&decoded, region, 1.0, view.scale)
     }
 
+    fn previews(&self) -> bool {
+        self.format == sign::Format::Jpeg
+    }
+
     fn progressive(&self) -> Result<Option<Box<dyn ChunkSource>>, SurfaceError> {
         // Only a JPEG XL source decodes progressively.
         if self.format != sign::Format::Jxl {
@@ -1267,6 +1272,7 @@ mod tests {
         });
         image::DynamicImage::ImageRgb8(img).save(&path).unwrap();
         let surface = open_surface(&path).unwrap();
+        assert!(surface.previews(), "a JPEG previews before the full frame");
         assert_eq!(surface.bounds(0).unwrap(), Size { w: 400.0, h: 200.0 });
         let full = surface.render(View::whole(0, 1.0)).unwrap();
         assert_eq!(

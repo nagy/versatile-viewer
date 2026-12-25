@@ -91,7 +91,7 @@ JPEG XL decodes through [[https://crates.io/crates/jxl-oxide][jxl-oxide]], which
 The decoder streams: a blurry preview at full size appears long before all bytes arrive.
 The stream reads from a memory map, so a large file needs no extra copy.
 Common formats (PNG, WebP, GIF, BMP, TIFF, TGA) decode through the [[https://crates.io/crates/image][image]] crate.
-JPEG decodes through [[https://crates.io/crates/zune-jpeg][zune-jpeg]], the pure-Rust decoder that crate also wraps: the header sniff maps the file without buffering it, the decode writes RGBA8 directly, and grid thumbnails use reduced-IDCT output that covers the 256 px cell.
+JPEG decodes through [[https://crates.io/crates/zune-jpeg][zune-jpeg]], the pure-Rust decoder that crate also wraps: the header sniff maps the file without buffering it, the decode writes RGBA8 directly, grid thumbnails use reduced-IDCT output that covers the 256 px cell, and the image view previews a large file at window scale before the full decode lands.
 
 ** SVG and SVGZ
 
