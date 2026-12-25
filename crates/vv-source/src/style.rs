@@ -401,14 +401,13 @@ impl Style {
         let font_names = layout
             .get("text-font")
             .and_then(Json::as_array)
-            .map(|values| {
+            .map_or_default(|values| {
                 values
                     .iter()
                     .filter_map(Json::as_str)
                     .map(str::to_owned)
                     .collect::<Vec<_>>()
-            })
-            .unwrap_or_default();
+            });
         let font = map_label::resolve_font_stack(&font_names);
         let order = layer
             .get("order")

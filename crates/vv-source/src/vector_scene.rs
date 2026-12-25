@@ -264,8 +264,7 @@ fn stroke_of(stroke: &usvg::Stroke, transform: kurbo::Affine) -> Result<Stroke, 
         end_cap: cap(stroke.linecap()),
         dash_pattern: stroke
             .dasharray()
-            .map(|dashes| dashes.iter().map(|dash| f64::from(*dash)).collect())
-            .unwrap_or_default(),
+            .map_or_default(|dashes| dashes.iter().map(|dash| f64::from(*dash)).collect()),
         dash_offset: f64::from(stroke.dashoffset()),
     };
     Ok(Stroke {
