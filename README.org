@@ -1,17 +1,17 @@
-#+title:   versatile-viewer (~vv~)
+#+title:   versatile-viewer (vv)
 #+options: toc:2 num:nil
 #+startup: shrink
 
-A fast, keyboard-driven image and document viewer for X11, inspired by nsxiv and mpv.
-Open one file or a directory grid, pan and zoom with the keyboard or mouse, and read PDF or converted documents as a continuous book.
-JPEG XL is a first-class format.
-Video comes later.
+~vv~ is a fast, keyboard-driven viewer for X11, inspired by [[https://codeberg.org/nsxiv/nsxiv][nsxiv]] and [[https://mpv.io][mpv]].
+Open a picture, browse a directory as a thumbnail grid, or read a PDF as a continuous book.
+JPEG XL has first-class support, and local vector maps open from PMTiles archives.
 
-*Choose your path*
+* Contents
 
-- *Use the viewer:* [[#quick-start][quick start]], [[#everyday-controls][everyday controls]], [[#formats-and-viewing][formats]], and the [[#keys][full key reference]].
-- *Integrate it:* [[#converters][converters]], [[#scene-documents][scene documents]], [[#mcp][MCP]], and [[#embedding][embedding]].
-- *Contribute:* [[#development][development]] and [[#architecture][architecture]].
+- *Use it:* [[#quick-start][quick start]], [[#everyday-controls][everyday controls]], [[#formats-and-viewing][formats and maps]], [[#grid][directory grid]], [[#keys][key reference]].
+- *Configure it:* [[#converters][converters]], [[#nixos-module][NixOS module]], [[#environment][environment variables]].
+- *Connect to it:* [[#scene-documents][scene documents]], [[#mcp][MCP]], [[#embedding][embedding and library use]].
+- *Contribute:* [[#development][development]], [[#architecture][architecture]].
 
 * Quick start
 :PROPERTIES:
@@ -20,305 +20,353 @@ Video comes later.
 
 ** Requirements
 
-The viewer needs X11 and a Vulkan driver.
-The Nix build bakes in the loader and the X11 libraries through rpath, and the driver comes from the host (~/run/opengl-driver~ on NixOS).
+~vv~ needs X11 and a Vulkan driver.
+The Nix package supplies the Vulkan loader and X11 library paths; the host supplies the driver (=/run/opengl-driver= on NixOS).
 
-Outside Nix, ~cargo build --release~ and a ~libvulkan.so.1~ with the X11 libraries are enough.
-Every decoder and the renderer are pure Rust, so no C toolchain is necessary.
+Without Nix, install Rust 1.99, ~libvulkan.so.1~ and the X11 libraries, then build with ~cargo build --release~.
+Every decoder and the renderer are pure Rust, so the build compiles no C code.
+
+Source builds outside Nix have no bundled map style or world backdrop unless compile-time variables bake them in; see [[#map][Map]].
 
 ** Run
 
-From a checkout with Nix:
+With Nix, run straight from a checkout:
 
 #+begin_src sh
 nix run . -- <image-path-or-directory>
 #+end_src
 
-A file opens in the image view.
-A directory opens a grid of its images, where ~Enter~ opens the selection, and a directory that lists one image opens that image directly: one cell is no grid, so there is no grid mode to return to.
-
-Without Nix, build once and run the binary:
+Or build and run without Nix:
 
 #+begin_src sh
 cargo build --release
 ./target/release/vv <image-path-or-directory>
 #+end_src
 
-~vv --help~ lists every flag, and ~vv --version~ prints ~vv 0.1.0~.
-The [[#mcp][MCP]], [[#scene-documents][scene]], [[#map][map]], and [[#embedding][embedding]] sections show the other launch modes.
+A file opens in the image view, a directory opens a thumbnail grid and a directory with one image opens that image directly with no grid behind it.
+Run ~vv --help~ for flag syntax and ~vv --version~ for the version.
 
-** Everyday controls
+| Flag           | Effect                                                                |
+|----------------+-----------------------------------------------------------------------|
+| ~<path>~       | image, directory or PMTiles archive to open                           |
+| ~--style FILE~ | style JSON for a PMTiles map instead of a sidecar style               |
+| ~--scene FILE~ | draw a scene document instead of a path; cannot combine with ~<path>~ |
+| ~--mcp~        | serve MCP on stdio; path is optional                                  |
+| ~--wid ID~     | draw inside an X11 window                                             |
+
+~--scene~ combines with ~--mcp~ and ~--wid~, and ~--mcp~ and ~--wid~ combine with ~<path>~.
+
+* Everyday controls
 :PROPERTIES:
 :CUSTOM_ID: everyday-controls
 :END:
 
-| Key                 | Action                                                                        |
-|---------------------+-------------------------------------------------------------------------------|
-| ~Enter~ / ~Ctrl+M~      | open the selected grid entry / return to the grid                             |
-| ~Esc~                 | return from the image view to the grid; never quits, and inert with one image |
-| ~h j k l~ / arrows    | move the grid selection / pan the image                                       |
-| ~+~ / ~-~ / mouse wheel | zoom                                                                          |
-| ~n~ / ~p~               | next / previous image                                                         |
-| ~g~ / ~G~               | first / last image                                                            |
-| ~f~                   | open the cell under the cursor / fill-zoom at the cursor                      |
-| ~Shift+T~             | toggle the dark recoloring theme and bundled dark map style                   |
-| ~q~                   | quit                                                                          |
+Press ~Enter~ (or ~Ctrl+M~) to open a grid entry and return to the grid from an image.
+Move and pan with the arrow keys or ~h~, ~j~, ~k~, ~l~; zoom with ~+~ and ~-~ or the mouse wheel; switch images with ~n~ and ~p~.
+Press ~q~ to quit: ~Esc~ clears a selection or returns to the grid, and never quits.
 
-The [[#keys][full key reference]] covers fitting, books, visual selection, region selection, rotation, mouse gestures, and the source's own zoom.
+** Books
+:PROPERTIES:
+:CUSTOM_ID: books
+:END:
+
+A PDF, or a converter answer that is a PDF, opens as one continuous vertical strip of pages.
+The cover sits alone at the top, and later pages pair into side-by-side spreads below it.
+Scroll, pan and zoom freely across the whole document, or turn one spread at a time with the [[#book-keys][book page keys]].
+
+A page turn glides the next spread to the top of the window and stops at the first or last spread.
+Spreads draw sharp vector content during and after the glide instead of stretching a coarse whole-document raster.
+Set ~VV_PAGE_GLIDE=0~ to land immediately without the glide (default 50 ms, see [[#environment][Environment variables]]).
+
+** Region selection
+:PROPERTIES:
+:CUSTOM_ID: region-selection
+:END:
+
+Hold ~v~ and drag to mark a rectangular region: the area outside dims and a bright border frames the selection.
+The region belongs to the picture, so panning, zooming and rotating move it with the image.
+Use ~Shift+v~ while starting a drag to keep the rectangle square.
+
+Hold ~v~ inside an existing region and drag to move it without resizing; its edges stop at the picture border.
+Tapping ~v~ without dragging leaves the region unchanged.
+Press ~Esc~ to remove the region, or press ~Esc~ again to return to the grid when one is behind the picture.
+
+Region selection is a visual marker only; it does not crop, copy or modify the file.
+
+** Dark recoloring
+:PROPERTIES:
+:CUSTOM_ID: recoloring
+:END:
+
+~Shift+T~ recolors grid thumbnails, blurred backgrounds and the image view.
+White becomes dark blue-green (~#062329~) and black becomes tan (~#d1b897~), matching Zathura's dark palette (the naysayer theme in [[file:crates/vv-core/src/theme.rs][theme.rs]]).
+Intermediate colors keep their hue, so colored lines in charts remain readable.
+
+Recoloring happens on the GPU during drawing, so toggling it needs no decode, upload or cache change, and cached thumbnails keep their original colors.
+Each grid cell draws a slightly different plate shade around its thumbnail so page edges stay visible.
+
+With recoloring off, the window and grid background is white unless ~GTK_THEME~ ends in ~:dark~ (such as ~Adwaita:dark~), in which case it uses the dark paper color.
+Recoloring always uses the dark paper background so pages have no visible seam.
+
+On a map, ~Shift+T~ switches a map using the bundled OpenMapTiles style between light and dark; explicit ~--style~ and sidecar styles are left unchanged.
 
 * Formats and viewing
 :PROPERTIES:
 :CUSTOM_ID: formats-and-viewing
 :END:
 
-~vv~ decides the decoder from the file content, not the file name.
-A converter rule and a ~.treemap~ path are the two exceptions.
+~vv~ sniffs content to choose a decoder.
+Three exceptions exist: PMTiles archives are recognized by their ~PMTiles~ magic for the map view, ~.treemap~ paths route by extension to the built-in treemap, and a [[#converters][converter rule]] runs only when content sniffing finds nothing ~vv~ reads itself.
 
-| Input                                | What opens                                                                      |
-|--------------------------------------+---------------------------------------------------------------------------------|
-| JPEG XL                              | a progressively decoded image, with a full-size preview before all bytes arrive |
-| PNG, JPEG, WebP, GIF, BMP, TIFF, TGA | a raster image                                                                  |
-| SVG, SVGZ                            | a vector picture that repaints sharply at the current zoom                      |
-| PDF                                  | a book whose spreads stack into one tall plane                                  |
-| DOT (~.dot~, ~.gv~)                      | the graph ~oxidot~ lays out, painted as an SVG picture                            |
-| a format claimed by a [[#converters][converter rule]] | the converter's SVG picture or PDF book                                         |
-| any ~.treemap~ path                    | the sample treemap; the file itself carries no data                             |
-| PMTiles (~.pmtiles~)                   | a local vector map styled by its sidecar style JSON                             |
+Directory grids list common image extensions, SVG/SVGZ, PDF, ~.treemap~ and converter-claimed extensions.
+Pass other files, such as ~.pmtiles~ archives, on the command line.
+
+| Input                                | What opens                                                  |
+|--------------------------------------+-------------------------------------------------------------|
+| JPEG XL                              | progressive image with full-size preview before full decode |
+| PNG, JPEG, WebP, GIF, BMP, TIFF, TGA | raster image                                                |
+| SVG, SVGZ                            | vector picture that repaints sharply at zoom                |
+| PDF                                  | continuous book                                             |
+| DOT (~.dot~, ~.gv~)                  | graph laid out as an SVG picture                            |
+| converter extension                  | converter's SVG picture or PDF book                         |
+| ~.treemap~                           | built-in sample treemap                                     |
+| PMTiles                              | local vector map (command line only)                        |
+
+Video playback is not supported.
 
 ** JPEG XL and raster images
 
-JPEG XL decodes through [[https://crates.io/crates/jxl][jxl-rs]], which is pure Rust and needs no libjxl C library.
-The decoder streams: a blurry preview at full size appears long before all bytes arrive.
-The stream reads from a memory map, so a large file needs no extra copy.
-Common formats (PNG, WebP, GIF, BMP, TIFF, TGA) decode through the [[https://crates.io/crates/image][image]] crate.
-JPEG decodes through [[https://crates.io/crates/zune-jpeg][zune-jpeg]], the pure-Rust decoder that crate also wraps: the header sniff maps the file without buffering it, the decode writes RGBA8 directly, grid thumbnails use reduced-IDCT output that covers the 256 px cell, and the image view previews a large file at window scale before the full decode lands.
+JPEG XL decodes through [[https://crates.io/crates/jxl][jxl-rs]] (pure Rust, no libjxl), reading a memory map and showing a full-size blurry preview before all bytes arrive.
+
+PNG, WebP, GIF, BMP, TIFF and TGA use the [[https://crates.io/crates/image][image]] crate.
+JPEG uses [[https://crates.io/crates/zune-jpeg][zune-jpeg]]: it writes RGBA8 pixels directly, decodes thumbnails through reduced IDCT at a size covering the cell, and previews large files at window scale before the full decode lands.
 
 ** SVG and SVGZ
 
-SVG and SVGZ rasterize through [[https://crates.io/crates/resvg][resvg]], which is pure Rust and needs no cairo.
-The viewer sniffs the file head, parses the document with usvg, and paints it with tiny-skia.
-A vector file has no pixel size of its own, so the long side bakes at the declared size clamped into 1024..=8192 px.
-An icon then zooms without turning to mush, and a huge viewBox lands on the texture limit.
-Text renders with the host fonts, an embedded PNG image renders, and SVGZ decompresses under a size cap.
+SVG and SVGZ render through [[https://crates.io/crates/resvg][resvg]] (usvg and tiny-skia), with no Cairo.
+Text uses host fonts, embedded PNG images render and SVGZ decompression is size-capped.
+The base raster's long side is clamped to 1024–8192 px.
 
-The grid paints a vector cell straight at 256 px, so a cell never paints a full-size pixmap and then shrinks it.
-The image view keeps the parsed tree and repaints the region its window shows, at the scale it shows it.
-A deep zoom then never stretches the base raster, because the paint area follows the window and not the document.
-One paint runs at a time, and a repaint runs once the view holds still.
-A cold vector cell measures its shape from a parse of the size alone.
-The grid and the image fit then never wait for the decode.
+Once the view rests after a pan or zoom, ~vv~ repaints the visible region at the scale on screen, so deep zoom never stretches a fixed bitmap; during motion the last paint stays up.
+Grid cells render directly at 256 px, and layout reads cell size from the SVG without waiting for a full raster.
 
 ** PDF and Typst
 
-PDF rasterizes through [[https://crates.io/crates/hayro][hayro]], also pure Rust with no C dependency.
-A document shows as a book.
-The cover page sits alone in the first spread, and the pages then pair up.
-Every spread stacks in one tall figure, so the whole document is visible at once.
+PDF rasterizes through [[https://crates.io/crates/hayro][hayro]].
+A coarse preview lands first, the grid thumbnail is the cover page and region repaints after a zoom keeps pages sharp in [[#books][book view]].
 
-A page counts PostScript points.
-A region render rasterizes only the rect the window shows.
-The image view repaints the visible region after a zoom rests, so a deep zoom of a page never stretches a raster.
-A coarse preview lands first, because rasterizing a page takes a moment.
-The grid thumbnail stays the cover page, so a cell never holds a second page.
-
-A Typst source converts through the [[https://typst.app][typst]] CLI to a PDF when a [[#converters][converter rule]] names it.
-It then renders through that same path, so it shows as the same book and zooms sharply for the same reasons.
+Typst files open through a [[#converters][converter rule]] running the [[https://typst.app][typst]] CLI to PDF, and then use the same book view.
 
 ** Treemaps
+:PROPERTIES:
+:CUSTOM_ID: treemaps
+:END:
 
-A ~.treemap~ file shows a treemap.
-The file carries no data: any ~.treemap~ path draws the sample tree of ~crates/vv-source/src/treemap.rs~, so the extension asks for a map rather than for a document to read.
-The layout is the squarified one of Bruls, Huizing and van Wijk, so a weight reads as an area.
-The plane takes the shape of the window, so the map covers every edge and no background shows between two rectangles.
+Every ~.treemap~ path draws the built-in sample hierarchy in [[file:crates/vv-source/src/treemap.rs][treemap.rs]]; the file's bytes are ignored.
+The squarified layout (Bruls, Huizing and van Wijk) fills the window edge to edge, and each label takes the largest size its rectangle fits under a group header band.
 
-A label takes the largest size its own rectangle leaves room for, so a wide group carries a big header and a small tile a small caption that a zoom makes readable.
-~Ctrl++~ and ~Ctrl+-~ (or ~Ctrl~ with the wheel) move the size the map allows its labels, between half and four times what it allows at rest: a group's band grows with its header, so the tiles below it lay themselves out again in what is left, and a caption grows only where its own rectangle leaves the room.
-A wheel notch names a level and the map glides to it, so a scroll reads as the tiles rearranging and never as a jump of the whole map.
+Press ~Ctrl++~ or ~Ctrl+-~ (or hold ~Ctrl~ and use the wheel) to change label scale between 0.5 and 4 with an eased transition.
+Growing label bands reshapes the tiles below them rather than magnifying pixels; see [[file:docs/adr/0010-a-source-states-its-own-zoom.md][ADR 0010]].
 
 ** Map
 :PROPERTIES:
 :CUSTOM_ID: map
 :END:
 
-A ~.pmtiles~ file opens as a local vector map: one PMTiles v3 archive holds every tile, and no server, network worker or on-disk tile cache sits behind it.
-The archive carries no style, so ~--style~ wins when given; otherwise the viewer reads ~<archive-stem>.style.json~, then ~style.json~, beside the archive, and the packaged build falls back to the bundled OSM OpenMapTiles style when neither exists: Nix builds it from the pinned upstream style snippets, merging them by ~order~ and keeping the archive's own opening center and zoom, and a dark naysayer variant from the same merged document through ~nix/vv-dark-style.jq~.
-A source build bakes ~VV_DEFAULT_STYLE~ and ~VV_DEFAULT_DARK_STYLE~ at compile time when set, and otherwise has no bundled fallback.
-A ~.pmtiles~ launch starts the bundled style in its dark variant when ~GTK_THEME~ ends in ~:dark~ (for example ~Adwaita:dark~); an explicit ~--style~ or sidecar style stays untouched.
-~Shift+T~ switches the bundled style between light and dark and recolors pictures with the same palette; its first press on a dark-start map returns the map to light.
-A fixed lower-left label credits OpenMapTiles and OpenStreetMap contributors, taking the naysayer tan and paper with the dark style; ~VV_MAP_ATTRIBUTION=0~ hides it for local browsing and tests.
-A style gives the opening center and zoom, background, fill and line layers, and symbol text layers.
-Glyph PBFs, sprites and fill patterns are skipped; icons are not drawn in this cut.
-Text labels take the host font stack through the system font database, fall back to the host sans-serif, and warn once on stderr when Noto Sans is missing.
-Point and line labels get halo and collision placement.
-Point labels stay screen-upright while the map rotates; line labels follow their line and flip upright to stay readable.
-Label text has the style's logical pixel size multiplied by the host window's scale factor, so a HiDPI display keeps that logical size, and scales with the map during a zoom glide.
+~vv map.pmtiles~ opens a local vector map from one PMTiles v3 archive, with no server, network fetcher or on-disk tile cache.
+Pass the archive on the command line; grids do not list ~.pmtiles~ entries.
 
-At low zoom a public-domain Natural Earth 1:110m backdrop paints faint land, coastlines and country borders under the map, with a locator box around the archive bounds.
-It fades out between zoom 7.5 and 8.5 and stays off for an archive that already spans the world.
-~VV_MAP_WORLD=0~ turns the whole backdrop, locator box and coarse country names off; it stays on by default.
-Nix fetches Natural Earth at tag ~v5.1.2~ with a sparse checkout of the three GeoJSON layers and packs them into one small blob baked as ~VV_WORLD_DATA~; a source build bakes the same variable at compile time when set.
-Coarse country names are off by default; ~VV_MAP_WORLD_LABELS=1~ enables them at low zoom, and the default is one constant in ~crates/vv-source/src/world.rs~.
+The archive carries no style, so the first match wins:
 
-Tile decoding, scene-list styling and assembly, and the display-list encode all stay off the main thread, so the frame keeps moving the old list while newer tiles decode.
-The geometry and the labels travel as two display lists, so the label list can counter-rotate the glyphs while the map geometry turns.
-The map paints through that pass, so zooming past the archive's deepest tile level stays sharp and no texture is kept per tile.
-~h j k l~ or the arrows pan, a left drag or a held ~f~ pans with the captured pointer, an ~f~ tap fills the window at the cursor when the archive does not cover it and does nothing when it does, ~Shift+f~ and the right button free-zoom, ~r~ held turns the map around the view center with a quarter-turn snap on release, ~Shift+r~ holds the point under the pointer, the wheel, ~+~, ~-~, ~Space~ and ~Shift+Space~ zoom, ~g~ returns to the archive home and clears the turn, and ~q~ quits.
-A discrete zoom eases toward its target like the image wheel zoom, and a tile that has not decoded yet draws covering cached descendants when they cover it whole, else its cached ancestor, or the cached descendants for the part they cover when no ancestor is cached, so the last map stays on screen while new tiles land.
-The map preloads and pins its low zoom levels within a bounded tile budget, so zooming out to them finds a decoded level already on screen.
-The map pans freely past its archive bounds like a picture.
-The window title shows the zoom and the geographic center.
-There is no tilt; the ~r~ turn is the only rotation.
+1. ~--style PATH~ on the command line.
+2. ~<archive-stem>.style.json~ beside the archive.
+3. ~style.json~ beside the archive.
+4. The bundled OpenMapTiles style in the Nix package.
+
+A source build outside Nix bundles a style only when compiled with ~VV_DEFAULT_STYLE~ and ~VV_DEFAULT_DARK_STYLE~ set; otherwise give ~--style~ or a sidecar file.
+When the bundled style is selected and ~GTK_THEME~ ends in ~:dark~, the map starts dark.
+
+Styles may use background, fill, line and symbol text layers.
+Sprites, fill patterns and glyph PBFs are skipped, and icons are not drawn.
+Labels render from host fonts via the style's ~text-font~ stack with host sans-serif fallback, warning once on stderr if Noto Sans is missing; a stack with no host face draws no glyphs.
+Labels have halo and collision placement: point labels stay screen-upright when the map turns, while line labels follow their line and flip upright.
+Label size is the style's logical pixels times window scale at rest, scaling with the map during a zoom glide.
+
+Below zoom 8.5, a [[https://www.naturalearthdata.com/][Natural Earth]] 1:110m backdrop draws faint land, coastlines, country borders and a locator box around the archive bounds, fading out between zoom 7.5 and 8.5 (skipped for world-spanning archives).
+~VV_MAP_WORLD=0~ disables backdrop, locator and country names; ~VV_MAP_WORLD_LABELS=1~ enables coarse country names (off by default).
+
+Maps render geometry and labels as vector display lists, keeping deep overzoom sharp without per-tile textures.
+While new tiles load, the previous level and covering cached parent or child tiles bridge gaps, and low zoom levels are preloaded at startup.
+Use [[#map-keys][Map keys]] to pan (also past archive bounds) and rotate in 2D; there is no tilt, and the title shows zoom and geographic center.
+
+A lower-left credit names the [[https://openmaptiles.org/][OpenMapTiles]] and [[https://www.openstreetmap.org/copyright][OpenStreetMap]] contributors, colored for the active bundled style; ~VV_MAP_ATTRIBUTION=0~ hides it.
 
 * Directory grid and thumbnails
+:PROPERTIES:
+:CUSTOM_ID: grid
+:END:
 
-Thumbnails render in a directory grid that fills the window.
-They decode in parallel on a background pool and sort in natural order (~img2~ before ~img10~).
-Every downscale runs through [[https://crates.io/crates/fast_image_resize][~fast_image_resize~]] (SIMD, Lanczos3).
-That covers the grid thumbnail, the texture cap, the progressive preview and the blurred background.
+Files sort naturally (~img2~ before ~img10~) and decode in parallel on a background pool.
+Every downscale goes through [[https://crates.io/crates/fast_image_resize][fast_image_resize]] (SIMD, Lanczos3), including thumbnails, texture caps, previews and blurred backgrounds.
 
-The grid thumbnails cache in ~$XDG_CACHE_HOME/vv/thumbnails/~, so a second launch of a directory reads its thumbnails from the disk instead of decoding the files.
+Only cells in the window plus one row above and below keep decoded thumbnails.
+Cells outside that span fall back to a [[https://evanw.github.io/thumbhash/][ThumbHash]] placeholder, and zooming cells past compact-thumbnail detail decodes the 256 px preview once.
+Opening a cell shows its current thumbnail while the full decode loads.
 
-A file keeps two entries, both plain pixels: the preview at 256 px, which the image view draws as a full-frame placeholder while the real decode catches up, and the sidecar at 128 px, the same thumbnail at a quarter of the bytes.
-An entry carries RGB8 when no pixel is transparent and RGBA8 when one is, so a read costs the file read and nothing else: no decoder runs, and a warm launch is bounded by the bytes it reads and not by a codestream per cell.
-The pixels take their size on disk, so the two sizes are what keeps a directory inside a 256 MB write budget per run.
+Thumbnails cache under ~$XDG_CACHE_HOME/vv/thumbnails/~ (default ~$HOME/.cache/vv/thumbnails/~).
+Each entry stores a 256 px preview and a 128 px thumbnail as uncompressed RGB8 or RGBA8 pixels, so warm reads run no image decoder, and a header with size/mtime stamp, dimensions and a ThumbHash of at most 32 bytes lets cells paint before pixel data loads.
+Cache files persist between runs, a changed source file (size or mtime) re-decodes, and cache files of deleted images stay on disk.
+Writes stop for the rest of a run after 256 MiB to bound cache growth.
 
-The grid decodes and keeps only the cells the window shows, one row above and below included, and a cell that scrolls away drops its texture back to its ThumbHash.
-A cell the window later draws past what the sidecar covers decodes the preview once, so a zoomed-in grid keeps its detail.
-
-Opening a cell shows the thumbnail that cell holds while the source decodes, so a small cell starts a little soft until the decode lands and leaves the preview in the cell.
-
-An entry's header carries a [[https://evanw.github.io/thumbhash/][ThumbHash]] of the thumbnail (at most 32 bytes), so a warm launch paints every cell from a header read of about 200 bytes, before any entry loads.
-
-The cache keeps its entries after the viewer exits, so the next launch starts warm.
-A stale entry re-decodes, and a deleted image leaves its thumbnail to the user.
-
-The cache always compiles.
-~VV_CACHE=0~ turns it off for one run, so every launch decodes every file.
+The cache always compiles in; ~VV_CACHE=0~ disables it for a run, and caching is also off when neither an XDG cache home nor ~HOME~ exists.
 
 * Keys
 :PROPERTIES:
 :CUSTOM_ID: keys
 :END:
 
-| Key                  | Grid view                                         | Image view                                                                             |
-|----------------------+---------------------------------------------------+----------------------------------------------------------------------------------------|
-| ~q~                    | quit                                              | quit                                                                                   |
-| ~Enter~ / ~Ctrl+M~ / ~Esc~ | open selection / clear visual selection           | return to grid / inert alone, and on a one-cell grid                                   |
-| ~h j k l~ / arrows     | move selection (auto-repeat)                      | pan (hold: eased ramp)                                                                 |
-| ~Shift+h/l~            | move selection, double step                       | pan and free zoom, double speed                                                        |
-| ~Shift+j~ / ~Shift+k~    | move selection, double step                       | pan, double speed; book: next / previous spread                                        |
-| ~Page-down~ / ~Page-up~  | —                                                 | book: next / previous spread                                                           |
-| ~Space~ / ~Shift+Space~  | —                                                 | next / previous image                                                                  |
-| ~Backspace~            | —                                                 | previous image                                                                         |
-| ~n~ / ~p~                | —                                                 | next / previous image                                                                  |
-| ~g~ / ~G~                | first / last entry                                | first / last image                                                                     |
-| ~W~ / ~Shift+W~          | —                                                 | fit-down / fit-all                                                                     |
-| ~e~ / ~Shift+E~          | —                                                 | fit width / fit height                                                                 |
-| ~t~                    | —                                                 | toggle fit-all / fill                                                                  |
-| ~Shift+T~              | recolor thumbnails                                | recolor picture                                                                        |
-| ~a~                    | —                                                 | toggle smooth / pixelated filter                                                       |
-| ~f~                    | open cell under cursor                            | fill-zoom at cursor / zoom out / grid (hold: pan)                                      |
-| ~Shift+f~ (hold)       | —                                                 | free zoom by mouse travel (up in, down out)                                            |
-| ~f~ then ~Shift~         | —                                                 | while ~f~ held, switch pan drag to free zoom at view center                              |
-| right-drag (hold)    | —                                                 | free zoom by mouse travel, as ~Shift+f~; with left also down, pan while scaling          |
-| ~r~ (hold)             | —                                                 | rotate by mouse travel (down clockwise, up counter-clockwise); near quarter turn snaps |
-| ~Shift+r~ (hold)       | —                                                 | rotate around mouse point, not image center                                            |
-| ~v~ / ~V~ / ~Ctrl+v~       | visual selection: charwise / linewise / blockwise | region selection (hold ~v~ and drag; hold inside to move)                                |
-| ~Shift+v~ (hold)       | —                                                 | square region selection                                                                |
-| ~o~                    | swap visual anchor and cursor                     | —                                                                                      |
-| ~+~ / ~-~                | zoom thumbnails                                   | free zoom (hold: eased ramp)                                                           |
-| ~Ctrl++~ / ~Ctrl+-~      | —                                                 | source zoom (hold: eased ramp): treemap label scale, else free zoom                    |
-| ~Ctrl+j~ / ~Ctrl+k~      | move selection                                    | free zoom in / out (hold: eased ramp)                                                  |
-| mouse wheel          | scroll (when zoomed in)                           | free zoom (25% steps, anchored)                                                        |
-| ~Ctrl+wheel~           | —                                                 | source zoom eased per notch (treemap label scale), else free zoom                      |
-| mouse side buttons   | —                                                 | next / previous image                                                                  |
-| left-drag            | blockwise visual selection (~Ctrl+v~ style)         | pan                                                                                    |
-| click / click again  | select / open                                     | —                                                                                      |
+Where a key cell pairs two keys with ~/~, the action cell pairs their effects in the same order.
+Holding ~Shift~ doubles key pan and zoom speed unless a row says otherwise.
 
-~Esc~ never quits the program.
+** Grid keys
+:PROPERTIES:
+:CUSTOM_ID: grid-keys
+:END:
 
-A motion starts only at a key press this window saw go down.
-A window manager that binds ~l~ for a workspace switch still holds that key when ~vv~ arrives, and X replays it as a synthetic press.
-~vv~ ignores that replay and the auto-repeat after it, so a pan never starts from a key another window owns.
+| Key or gesture            | Action                                          |
+|---------------------------+-------------------------------------------------|
+| ~Enter~ / ~Ctrl+M~        | open selected cell                              |
+| ~Esc~                     | clear visual selection (inert when none)        |
+| ~h~ ~j~ ~k~ ~l~ or arrows | move selection (auto-repeats)                   |
+| ~g~ / ~G~                 | first / last entry                              |
+| ~f~                       | open cell under pointer                         |
+| ~+~ / ~-~                 | zoom thumbnails in / out                        |
+| ~Shift+T~                 | toggle dark recoloring                          |
+| ~v~                       | character-range visual selection                |
+| ~V~                       | linewise visual selection                       |
+| ~Ctrl+v~                  | blockwise (rectangular) visual selection        |
+| ~o~                       | swap visual anchor and cursor                   |
+| Left click                | select cell (click selected cell again to open) |
+| Left-drag                 | blockwise visual selection                      |
+| Wheel                     | scroll when zoomed past exact fill              |
+| ~q~                       | quit                                            |
 
-A right-drag zooms by vertical mouse travel, and a left-drag pans.
-Hold both and the two run in one gesture: the picture follows the pointer and scales with it as the drag travels.
-A zoom hold anchors the picture point under the pointer, and that anchor drifts toward the window center as the scale runs, so a long zoom recenters.
-Releasing one button leaves the other's motion going, and the pointer comes back where the gesture grabbed it only once both let go.
+Visual selection only highlights a span and dims the rest; ~Enter~ still opens the cell under the cursor.
 
-** Region selection
+** Image keys
+:PROPERTIES:
+:CUSTOM_ID: image-keys
+:END:
 
-~v~ in the image view selects a region.
-Hold ~v~, drag the rectangle, and release.
-The rest of the picture dims by the same amount as the grid cells outside a visual selection, and a bright border marks the region.
-The region stays while the view pans, zooms and turns, because it belongs to the picture and not to the screen.
+| Key or gesture                       | Action                                                             |
+|--------------------------------------+--------------------------------------------------------------------|
+| ~Enter~ / ~Ctrl+M~                   | return to grid (when one exists)                                   |
+| ~Esc~                                | drop region selection, otherwise return to grid                    |
+| ~h~ ~j~ ~k~ ~l~ or arrows            | pan (hold for continuous motion)                                   |
+| ~+~ / ~-~                            | free zoom in / out (hold for continuous zoom)                      |
+| ~g~ / ~G~                            | first / last image                                                 |
+| ~n~ / ~p~                            | next / previous image (repeat on hold)                             |
+| ~Space~ / ~Shift+Space~              | next / previous image (repeat on hold)                             |
+| ~Backspace~                          | previous image                                                     |
+| ~w~ / ~Shift+W~                      | fit down (no upscale) / fit all (whole image visible)              |
+| ~e~ / ~Shift+E~                      | fit width / fit height                                             |
+| ~t~                                  | toggle fit-all and fill (fill crops overflow)                      |
+| ~f~ tap inside unfilled picture      | fill at pointer                                                    |
+| ~f~ tap on filled picture            | fit-all                                                            |
+| ~f~ tap outside picture              | return to grid (when one exists)                                   |
+| Hold ~f~ and drag                    | pan                                                                |
+| ~Shift+f~ (hold)                     | free zoom by vertical travel: up in, down out                      |
+| ~Shift~ during ~f~ hold              | switch ~f~ drag between pan and free zoom (zoom anchors at center) |
+| ~a~                                  | toggle between smooth and pixelated filtering                      |
+| ~Shift+T~                            | toggle dark recoloring                                             |
+| ~Ctrl++~ / ~Ctrl+-~                  | source zoom (free zoom if source has none)                         |
+| ~Ctrl+J~ / ~Ctrl+K~                  | free zoom in / out                                                 |
+| ~Ctrl+wheel~                         | source zoom per notch (free zoom if source has none)               |
+| Left-drag                            | pan                                                                |
+| Right-drag                           | free zoom by vertical travel (up in, down out)                     |
+| Left and right buttons held together | pan while scaling                                                  |
+| Wheel                                | zoom around pointer in 25% steps                                   |
+| Mouse Back / Forward                 | previous / next image                                              |
+| ~q~                                  | quit                                                               |
 
-~Shift+v~ keeps both sides equal.
-Hold ~v~ inside a kept region and drag to move it: the rect keeps its size and its edges stop at the picture border.
+~Esc~ and ~Enter~ stay in the image view when no grid is behind it (single image or ~--wid~ pane).
+Free zoom (picture magnification relative to the fit scale) spans 0.01 to 100 times the current fit scale, and during a zoom drag its anchor drifts gently toward the window center.
+Source zoom means a source's own scale control (such as treemap label size); a source without one treats those ~Ctrl~ bindings as free zoom ([[file:docs/adr/0010-a-source-states-its-own-zoom.md][ADR 0010]]).
 
-A ~v~ press and release without travel drops the region, unless the press landed inside it, which commits nothing.
-~Esc~ drops the region too, and stays in the image view until the second press, which returns to the grid only when that grid holds more than one cell.
+~vv~ starts a motion only for a key it saw pressed after arriving.
+If a window manager holds a shortcut key (such as ~l~) while switching to ~vv~, X11 replays a synthetic press that ~vv~ ignores along with its auto-repeat, so the window switch never starts a stuck pan.
 
-** Recoloring theme
+** Book keys
+:PROPERTIES:
+:CUSTOM_ID: book-keys
+:END:
 
-~Shift+T~ recolors every picture: the grid thumbnails, the blurred background and the image view alike.
-A page drawn on white paper with black ink becomes tan ink on a dark blue-green page, and a color between the two keeps its hue as its lightness travels, so a chart's red line and its legend stay readable.
-The same key turns it back.
-Nothing decodes or uploads again either way: the map runs in the fragment stage as each picture is composited, so the toggle is one uniform write and the next frame, and the thumbnail cache keeps plain pixels.
-On a map the same key also switches the bundled OpenMapTiles fallback to its dark naysayer style; an explicit or sidecar style stays untouched.
+| Key                    | Action          |
+|------------------------+-----------------|
+| ~Shift+J~ / ~PageDown~ | next spread     |
+| ~Shift+K~ / ~PageUp~   | previous spread |
 
-When recolor is off, the window and grid background is white in a light desktop session and the naysayer paper in a dark one, as ~theme::system_prefers_dark()~ reports it.
-Recolor always keeps the naysayer paper so its pages have no seam.
+Spread steps fire once per press (no auto-repeat chain) and stop at the ends of the book.
+Outside a book, ~Shift+J~ and ~Shift+K~ pan down and up at double speed.
 
-The two colors are ~THEME~ in ~crates/vv-core/src/theme.rs~: ~paper~ is what white becomes and ~ink~ what black becomes, and the paper is the window background itself, so a recolored page fills the window with no shade of another color at its edge.
-In the grid each cell draws a plate a shade off the page (~theme::PLATE~), because a page that ends in the background would otherwise leave no cell boundary to see.
-The map is the reference one Zathura runs, so a page reads the same in both.
+** Map keys
+:PROPERTIES:
+:CUSTOM_ID: map-keys
+:END:
 
-** Books
+| Key or gesture            | Action                                                                      |
+|---------------------------+-----------------------------------------------------------------------------|
+| ~h~ ~j~ ~k~ ~l~ or arrows | pan (hold continuously; ~Shift~ doubles speed)                              |
+| ~+~ / ~-~                 | zoom in / out by one level around pointer                                   |
+| ~Space~ / ~Shift+Space~   | zoom in / out by one level around pointer                                   |
+| Wheel                     | zoom around pointer                                                         |
+| Left-drag or hold ~f~     | pan                                                                         |
+| ~f~ (tap)                 | fill window to archive bounds if not already covered                        |
+| ~Shift+f~ or right-drag   | free zoom by vertical travel (direct, not eased)                            |
+| Hold ~r~ and drag         | rotate (down clockwise, up counter-clockwise; quarter-turn snap on release) |
+| ~Shift+r~ (hold and drag) | rotate around pointer position                                              |
+| ~g~                       | return to archive home and clear rotation                                   |
+| ~Shift+T~                 | switch bundled map style between light and dark                             |
+| ~q~                       | quit                                                                        |
+| ~Esc~                     | no action                                                                   |
 
-A PDF opens as a book, and so does any source a converter answers with a PDF.
-The cover page sits alone, the pages then pair up, and every spread stacks in one figure.
-A zoom past a settled ease repaints the region the window shows, at the scale it shows it.
-A page then stays sharp at any zoom.
-
-~Shift+J~ and ~Shift+K~ step one spread down or up on a book.
-The view glides the next spread to the top of the window, and the frame keeps still between presses: the display pass encodes the bands of the spreads beside the window while nothing moves, so every frame of the glide, and the spread it lands on, is drawn from a display list at the window's own sharpness.
-The step never waits for a walk, and no frame shows the coarse whole-book picture.
-One press moves one spread, and the step ends on the first and the last spread.
-~Page-down~ and ~Page-up~ do the same step.
-~VV_PAGE_GLIDE=0~ lands a step in the frame of the press instead of gliding.
+Discrete zooms (wheel, ~+~, ~-~, Space) ease to their target, while pointer-hold zooms follow the pointer directly.
 
 * Converters
 :PROPERTIES:
 :CUSTOM_ID: converters
 :END:
 
-A file format this viewer does not parse becomes showable through a program.
-The program reads the source bytes on stdin and writes an SVG document or a PDF on stdout.
-No format engine then links into the binary.
-Rules merge from ~$XDG_CONFIG_HOME/vv/converters.toml~ (falling back to ~$HOME/.config/vv/converters.toml~), from every directory in ~XDG_CONFIG_DIRS~ (default ~/etc/xdg~), and from the built-in DOT rule.
-~VV_CONVERTERS~ names one file and skips the user and system files.
-A missing file is skipped.
-The first rule that claims an extension wins, so a user rule overrides a system rule and a system rule overrides a built-in one.
-Each file's ~[defaults]~ applies to its own rules, and ~slots~ comes from the first file that sets it.
-The viewer ships one rule of its own, for the DOT language; every other format converts only after you name its program.
+A converter is a program that reads source bytes on stdin and writes an SVG picture or a PDF on stdout, letting ~vv~ display formats it does not parse itself without linking their engines.
 
-The built-in rule covers ~.dot~ and ~.gv~.
-The graph lays out through [[https://github.com/balx/oxidot][oxidot]], a dependency-free Rust implementation of the ~dot~ engine, and through the Graphviz ~dot~ binary when the host holds no ~oxidot~.
-Both read the source on stdin and write the SVG document on stdout, so the picture caches like any other conversion, under the default clock and the default output cap.
-The rule claims its two suffixes whatever the host holds, and whatever the file is: a Word template that carries ~.dot~ lists in the grid too, and fails to open with the answer of the layout program.
-A ~[[convert]]~ rule that claims ~dot~ reads first, so you can point the suffix at another tool or give a huge graph a longer clock.
+Commands run without a shell (each ~command~ item is one argv element) in the source file's directory, so relative Typst ~#include~, ~#image~ and ~#read~ paths resolve beside the source.
+Answers cache in ~$XDG_CACHE_HOME/vv/converted/~ keyed by source bytes and argv, so grid and image-view opens share one conversion.
+
+Rules are read in priority order, and the first rule claiming an extension wins:
+
+1. ~VV_CONVERTERS~ (one file only; skips user and system files).
+2. ~$XDG_CONFIG_HOME/vv/converters.toml~ (or ~$HOME/.config/vv/converters.toml~).
+3. ~XDG_CONFIG_DIRS~ entries (default =/etc/xdg=), each joined with ~vv/converters.toml~, in order.
+4. The built-in DOT rule.
+
+Missing files are skipped.
+The built-in DOT rule is appended after file rules even when ~VV_CONVERTERS~ is set, so user rules override system rules and both override built-in rules.
+Each file's ~[defaults]~ applies only to its own rules, except ~slots~, which comes from the first file that sets it.
+~ext~ entries match case-insensitively and may include a leading dot (~"mmd"~ = ~".mmd"~).
+
+Defaults are 2 concurrent conversions (~slots~, extras queue), a 15 s timeout (~timeout_ms = 15000~) and a 64 MiB output cap (~max_output = 67108864~).
+A converter exceeding its timeout or output cap is killed.
 
 #+begin_src toml
 [defaults]
 slots = 2                # conversions that run at one time
-timeout_ms = 15000       # wall clock of one conversion
-max_output = 67108864    # bytes a converter may write to stdout
+timeout_ms = 15000       # timeout of one conversion in milliseconds
+max_output = 67108864    # maximum stdout bytes (64 MiB)
 
 [[convert]]
 ext = ["mmd", "mermaid"]
 command = ["merman-cli", "render", "-"]
-background = "#ffffff"   # paper under the paints, `#rrggbb` or `#rrggbbaa`
+background = "#ffffff"   # paper under SVG paints: #rrggbb or #rrggbbaa
 
 [[convert]]
 ext = ["typ"]
@@ -326,36 +374,25 @@ command = ["typst", "compile", "--format", "pdf", "-", "/dev/stdout"]
 timeout_ms = 30000
 #+end_src
 
-The first rule shows a Mermaid diagram.
-It runs [[https://github.com/Latias94/merman][merman-cli]], a browserless renderer: ~merman-cli render -~ reads the diagram on stdin and writes the SVG document on stdout.
-The command starts no browser, so one conversion costs a few milliseconds and the default limits are enough.
+- *Mermaid:* the first rule uses [[https://github.com/Latias94/merman][merman-cli]], a browserless SVG renderer fast enough for default limits.
+  ~merman-cli~ leaves its canvas transparent unless given a background, so set ~background~ or pass ~"--background"~ and ~"white"~ in ~command~.
+  ~background~ (~#rrggbb~ or ~#rrggbbaa~) applies to SVG answers only; PDF pages paint their own paper.
+- *Typst:* the second rule runs the [[https://typst.app][typst]] CLI with a 30 s timeout for larger documents and opens its PDF output as a book.
+- *Browser-based converters:* tools like ~mmdc~ work too (~command = ["mmdc", "-i", "-", "-o", "-", "-e", "svg"]~); their startup cost is why ~slots~ defaults to 2.
 
-The second rule shows a Typst document.
-The [[https://typst.app][typst]] CLI reads the source on stdin and writes a PDF on stdout.
-A PDF answer keeps one plane per page, so the document shows as the same book a PDF file shows.
-It names twice the clock of a diagram, because a large document takes a while.
-The command runs in the directory of the source, so a relative ~#include~, ~#image~ or ~#read~ resolves beside the file.
+The built-in DOT rule claims ~.dot~ and ~.gv~ and runs [[https://github.com/balx/oxidot][oxidot]] ~-Tsvg~ when ~oxidot~ is on ~PATH~, else [[https://graphviz.org/][Graphviz]] ~dot -Tsvg~.
+Neither program is bundled in the Nix package: install one on ~PATH~ to open graphs.
+The program is chosen once when the rule table is built, so restart ~vv~ after installing one; if neither is found, the open error names ~oxidot~.
 
-The [[https://github.com/Latias94/merman][merman-cli]] SVG leaves its canvas unset, like Mermaid core.
-Either name ~background~ in the rule, as above, or pass ~--background white~ to the command.
-Without either one the page stays transparent and the viewer background shows through.
-
-A format without a rule stays out of the grid, and no program runs.
-A rule adds its extension to the list, so ~diagram.mmd~ appears beside the photos and opens as a picture.
-~notes.typ~ lists once a rule claims it.
-
-A converter that starts a browser, such as ~mmdc~, takes the same shape: ~command = ["mmdc", "-i", "-", "-o", "-", "-e", "svg"]~.
-
-The command runs without a shell, so each array element stays one argument.
-A PDF answer ignores ~background~, because a page paints its own paper.
-
-The converters hold two slots by default, because a browser-backed converter costs a second and hundreds of megabytes.
-The rest of the conversions queue.
-The viewer kills a converter that outlives its wall clock or its output cap, so a stuck program never holds a decode worker.
+Legacy Word ~.dot~ templates also match the built-in suffix and fail graph layout; a user rule with ~ext = ["dot"]~ overrides it.
+Formats with neither a built-in decoder nor a rule stay out of the grid and run no program.
 
 ** NixOS module
+:PROPERTIES:
+:CUSTOM_ID: nixos-module
+:END:
 
-The flake exports ~nixosModules.default~, which installs ~vv~, adds ~pkgs.noto-fonts~ to ~fonts.packages~ for map labels, and writes ~/etc/xdg/vv/converters.toml~ from typed options:
+The flake's ~nixosModules.default~ installs ~vv~, adds ~pkgs.noto-fonts~ for map labels and writes ~programs.vv~ settings to =/etc/xdg/vv/converters.toml=.
 
 #+begin_src nix
 {
@@ -367,12 +404,12 @@ The flake exports ~nixosModules.default~, which installs ~vv~, adds ~pkgs.noto-f
     converters = [
       {
         ext = [ "mmd" "mermaid" ];
-        command = [ "merman-cli", "render", "-" ];
+        command = [ "merman-cli" "render" "-" ];
         background = "#ffffff";
       }
       {
         ext = [ "typ" ];
-        command = [ pkgs.typst, "compile", "--format", "pdf", "-", "/dev/stdout" ];
+        command = [ pkgs.typst "compile" "--format" "pdf" "-" "/dev/stdout" ];
         timeout_ms = 30000;
       }
     ];
@@ -381,21 +418,60 @@ The flake exports ~nixosModules.default~, which installs ~vv~, adds ~pkgs.noto-f
 #+end_src
 
 ~programs.vv.package~ defaults to the flake's package.
-Each ~command~ element may be a string or a package; a package resolves through ~lib.getExe~.
-A rule in ~$XDG_CONFIG_HOME/vv/converters.toml~ still overrides a system rule that claims the same extension.
+Each ~command~ element may be a string or a package (resolved with ~lib.getExe~), and ~defaults~ and rules accept the ~timeout_ms~, ~max_output~ and ~background~ fields from the TOML table above.
+User rules in ~$XDG_CONFIG_HOME/vv/converters.toml~ still override these system rules.
+
+* Environment variables
+:PROPERTIES:
+:CUSTOM_ID: environment
+:END:
+
+** Runtime variables
+
+Numeric values outside the ranges below are clamped, and unparseable numbers fall back to the default.
+
+| Variable              | Default   | Effect                                                                                                                      |
+|-----------------------+-----------+-----------------------------------------------------------------------------------------------------------------------------|
+| ~RUST_LOG~            | ~vv=warn~ | ~tracing~ filter (for example ~vv=debug~); overrides ~VV_DEBUG~ and ~VV_TIMING~                                             |
+| ~VV_DEBUG~            | unset     | any set value (even ~0~) selects ~vv=trace~ when ~RUST_LOG~ is unset                                                        |
+| ~VV_TIMING~           | unset     | any set value selects ~vv=debug~ when ~RUST_LOG~ and ~VV_DEBUG~ are unset                                                   |
+| ~GTK_THEME~           | session   | value ending in ~:dark~ selects dark un-recolored background and dark bundled map start                                     |
+| ~VV_CACHE~            | on        | ~0~ disables thumbnail cache                                                                                                |
+| ~VV_BLUR_BG~          | off       | ~1~ draws a tiny blurred copy of the image behind it                                                                        |
+| ~VV_BLUR_PX~          | ~128~     | blur texture long side in px (8–1024; smaller is blurrier)                                                                  |
+| ~VV_BG_DIM~           | ~0.6~     | blurred background brightness multiplier (0.05–1.0)                                                                         |
+| ~VV_SLOW_STREAM~      | unset     | any set value feeds JPEG XL in 4 KiB chunks with 1 s pauses until first preview or 256 KiB                                  |
+| ~VV_MAP_ATTRIBUTION~  | on        | ~0~ hides map credit                                                                                                        |
+| ~VV_MAP_LABEL_SCALE~  | ~1.0~     | map label size multiplier on top of window scale (0.25–8)                                                                   |
+| ~VV_MAP_WORLD~        | ~1~       | ~0~ disables world backdrop, locator and country names (~1~ forces on)                                                      |
+| ~VV_MAP_WORLD_LABELS~ | ~0~       | ~1~ shows coarse country names (needs world backdrop enabled)                                                               |
+| ~VV_CONVERTERS~       | unset     | path to one converter TOML file, skipping user and system files                                                             |
+| ~VV_PRESENT~          | ~mailbox~ | ~mailbox~, ~fifo~ (~vsync~), ~relaxed~ or ~immediate~; unknown values use default and unsupported modes fall back to ~fifo~ |
+| ~VV_PAN_DRAG_SPEED~   | ~1.0~     | picture pixels per drag unit (0.05–16)                                                                                      |
+| ~VV_PAGE_GLIDE~       | ~50~      | spread-step glide time constant in ms (0–500; ~0~ lands at once)                                                            |
+
+** Build-time variables
+
+These are read at compile time through ~option_env!~, not when ~vv~ runs:
+
+| Variable                | Effect                                                           |
+|-------------------------+------------------------------------------------------------------|
+| ~VV_DEFAULT_STYLE~      | light bundled OpenMapTiles style JSON path baked into the binary |
+| ~VV_DEFAULT_DARK_STYLE~ | dark bundled OpenMapTiles style JSON path baked into the binary  |
+| ~VV_WORLD_DATA~         | packed Natural Earth backdrop blob path baked into the binary    |
+
+The Nix package, checks and dev shell set all three; a plain ~cargo build~ leaves them unset unless you export them before building.
 
 * Scene documents
 :PROPERTIES:
 :CUSTOM_ID: scene-documents
 :END:
 
-~vv --scene <file>~ shows a display list a program outside this process wrote, and decodes nothing:
+~vv --scene <file>~ paints a vector display list written by another program, with no image decode and no raster behind it, so zooming re-renders vector shapes sharply.
 
 #+begin_src sh
 nix run . -- --scene <file>
 #+end_src
-
-The document names a plane, its own units, and the primitives in paint order:
 
 #+begin_src json
 {
@@ -403,204 +479,151 @@ The document names a plane, its own units, and the primitives in paint order:
   "plane": { "width": 800.0, "height": 480.0 },
   "viewport": { "x0": 100.0, "y0": 40.0, "x1": 500.0, "y1": 280.0 },
   "primitives": [
-    { "Rect": { "rect": { "x0": 0.0, "y0": 0.0, "x1": 400.0, "y1": 480.0 },
-                "paint": { "Solid": { "r": 200, "g": 40, "b": 40, "a": 255 } } } }
+    {
+      "Rect": {
+        "rect": { "x0": 0.0, "y0": 0.0, "x1": 400.0, "y1": 480.0 },
+        "paint": { "Solid": { "r": 200, "g": 40, "b": 40, "a": 255 } }
+      }
+    }
   ]
 }
 #+end_src
 
-The vocabulary is ~vv_core::scene~, so every primitive this tree can draw is a primitive a document may state.
-The one leaf it cannot is ~Image~, because a picture is bytes rather than a shape, so a document that names it is refused.
-~version~ guards the shape of the document and is checked before the rest of it is read: an unknown field, a missing field, a picture leaf, a plane of no extent or a version this tree does not read each fail the launch before a window opens.
+JSON field shapes follow ~vv_core::scene~ in [[file:crates/vv-core/src/scene.rs][scene.rs]]:
 
-A glyph run carries the font's own bytes, so the pass checks the face before vello parses it: a run whose bytes or face index name no face is dropped with a ~warn!~ and the rest of the frame paints.
-Coordinates are ~f64~ in the vocabulary, and a plane far outside the range a frame can map paints nothing rather than an error, so a producer that multiplies its units by a stray factor sees a blank window and not a wrong picture.
+- ~version~ (~1~ or ~2~) is checked first; version 2 adds ~viewport~, and older viewers refuse it by version.
+- ~plane~ holds positive ~width~ and ~height~ in your list's own units (not pixels); the window opens at its default size.
+- ~viewport~ (optional) is the ~{x0, y0, x1, y1}~ box that initially fills the window.
+  Each axis scales independently, which suits plots such as time against price; omitting it fits the whole plane like a picture.
+  Resizing recomputes the axis ratios, and pan, wheel and ~+~ / ~-~ still move the view.
+- Entries in ~primitives~ paint in array order with ~f64~ coordinates.
+  Primitives are ~Rect~, ~Path~, ~Glyphs~ (embedded font bytes and placed glyph positions), ~PushClip~ / ~PopClip~ and ~PushLayer~ / ~PopLayer~; paints are ~Solid~, ~Linear~ or ~Radial~.
 
-The extent is in the units the list is written in, not in pixels, so the window keeps its default size.
-There is no raster behind the list: a zoom re-places the one encoded list, and a frame past the device buffer limit keeps the last paint or shows the window background rather than inventing a fallback picture.
+Documents reject unknown or missing fields, and a zero-extent plane, unsupported ~version~ or ~Image~ primitive fails before a window opens ([[file:docs/adr/0008-a-scene-document-a-producer-writes.md][ADR 0008]], [[file:docs/adr/0009-a-producer-states-the-box-its-window-shows.md][ADR 0009]]).
+A ~Glyphs~ run whose embedded font bytes and ~face~ index name no face is skipped with a warning on stderr while the rest paints.
+Coordinates far outside the frame's range draw nothing rather than erroring, so a stray unit multiplier gives a blank window; a frame that overflows renderer buffers after retry keeps the last paint or window background.
 
-~viewport~ names the box of the plane the window shows, and the window shows exactly that box: each axis takes its own ratio of the window to the box, so a producer whose two axes scale differently (a plot with a time axis and a price axis) states the range of each and the picture is right rather than merely whole.
-The box is in the plane's own units, so a resize re-derives both ratios and never needs a new document.
-A document that leaves the field out frames the whole plane on both axes, which is what a picture does.
-Only the scene layer takes the viewport, so the pan, the wheel and the ~+~ / ~-~ keys still work and move off the stated view.
-
-~version~ 2 added the viewport.
-A version 1 document still reads and means the same thing, and a viewer older than the field refuses a version 2 document by version instead of by an unknown field.
-[[file:docs/adr/0008-a-scene-document-a-producer-writes.md][ADR 0008]] records the document, and [[file:docs/adr/0009-a-producer-states-the-box-its-window-shows.md][ADR 0009]] the per-axis viewport.
-
-The file is one entrance and the protocol is the other: the ~vv_show_scene~ MCP tool hands over the same document as the JSON fields it states, and the running viewer installs it, so a program that owns its layout needs no file on disk.
-A document that arrives that way takes the window over from whatever it showed, and a picture pushed later takes it back.
+A running ~vv --mcp~ accepts the same JSON fields through the ~vv_show_scene~ tool's ~document~ argument without a file on disk.
+The scene replaces the current picture, and a later picture push replaces the scene.
 
 * MCP
 :PROPERTIES:
 :CUSTOM_ID: mcp
 :END:
 
-~vv --mcp~ also serves the [[https://modelcontextprotocol.io/specification/2026-07-28][Model Context Protocol]] on stdio, so an agent can drive the viewer.
-The window stays interactive.
+~vv --mcp~ serves the [[https://modelcontextprotocol.io/specification/2026-07-28][Model Context Protocol]] over stdio beside an interactive window.
+Give a path to start with content, or none to open a blank window that only shows pushed content:
+
+#+begin_src sh
+nix run . -- --mcp                            # blank window
+nix run . -- --mcp <image-path-or-directory>  # beside a file or grid
+#+end_src
+
+Client configuration entry:
 
 #+begin_src json
 { "command": "vv", "args": ["--mcp", "/path/to/images"] }
 #+end_src
 
-The path is optional for this run.
-~vv --mcp~ alone opens a blank window that shows only what a tool pushes, so the viewer reads no file at all.
+The server pins stateless spec revision ~2026-07-28~: no ~initialize~ handshake and no session.
+Clients send version and capabilities in ~io.modelcontextprotocol/*~ ~_meta~ fields and call ~server/discover~ in place of the handshake.
+
+| Tool                  | Arguments     | Structured result                                   |
+|-----------------------+---------------+-----------------------------------------------------|
+| ~vv_show_image_bytes~ | ~data_base64~ | ~{planes, width, height}~                           |
+| ~vv_show_image~       | ~path~        | ~{planes, width, height}~ (documents open as books) |
+| ~vv_show_scene~       | ~document~    | ~{planes, width, height}~                           |
+| ~vv_clear~            | none          | status object (clears to the blank view)            |
+| ~vv_get_status~       | none          | status object                                       |
+
+In the show tools' result, ~planes~ counts pages (1 for a picture) and ~width~ and ~height~ measure plane 0 in surface units.
+A status object holds ~mode~ (~grid~ or ~image~), ~planes~, ~source~, ~width~ and ~height~, plus ~scale~ (~{x, y}~ or null before the first fit) and ~visible~ (~{x0, y0, x1, y1}~ of the window box in plane units, or null, not clamped to the plane).
+~vv_show_image_bytes~ sniffs content without a filename (JPEG XL, PNG, SVG, PDF and other supported formats) up to 64 MiB and answers once plane 0 decodes.
+Tool errors carry an object with an ~error~ key holding the failure reason as their structured error payload.
+
+Run ~cargo build~ first, then try the bundled producer:
 
 #+begin_src sh
-nix run . -- --mcp                         # wait for a pushed picture
-nix run . -- --mcp <image-path-or-directory>  # serve MCP beside a file or grid
+cargo run --example scene_client
+cargo run --example scene_client -- --out scene.json
 #+end_src
 
-The server pins spec revision ~2026-07-28~, which is stateless.
-There is no ~initialize~ handshake and no session.
-Each request carries its protocol version and client capabilities in the ~io.modelcontextprotocol/*~ ~_meta~ fields, and ~server/discover~ replaces the handshake.
+It spawns ~vv --mcp~ from ~VV_BIN~ when set, else a binary beside the example's build directory, else ~vv~ on ~PATH~, and leaves the window open.
+~--out scene.json~ writes the JSON instead for use with ~vv --scene scene.json~.
+The wire format is newline-delimited JSON over stdio, so [[file:crates/vv-cli/examples/scene_client.rs][scene_client.rs]] is a template for clients in any language.
 
-| Tool                | Arguments   | Answer                                                                                        |
-|---------------------+-------------+-----------------------------------------------------------------------------------------------|
-| ~vv_show_image_bytes~ | ~data_base64~ | plane count and the size of plane 0                                                           |
-| ~vv_show_image~       | ~path~        | plane count and the size of plane 0                                                           |
-| ~vv_show_scene~       | ~document~    | plane count and the size of plane 0                                                           |
-| ~vv_clear~            | none        | the blank status                                                                              |
-| ~vv_get_status~       | none        | mode, plane count, source label, plane size, scale on each axis, and the box the window shows |
-
-~vv_show_scene~ installs a [[#scene-documents][scene document]] as the fields it states, so a producer hands over shapes instead of a picture: no file is written, nothing decodes, and the list draws at every zoom.
-
-~cargo run --example scene_client~ is a working producer to copy: it builds a document, spawns ~vv --mcp~, calls ~vv_show_scene~ and leaves the window interactive.
-Run ~cargo build~ first, because the example spawns the binary beside itself and falls back to ~vv~ from ~PATH~, which is the one a Nix install put there.
-The example links nothing of this tree, because the document is JSON and the call is one request line, which is the whole of what a program in another language writes.
-~--out scene.json~ writes the same document instead, so ~vv --scene scene.json~ paints it.
-
-~vv_show_image_bytes~ decides the format from the bytes, so the call carries no file name or extension.
-A JPEG XL image, a PNG, an SVG document and a PDF all route on their own content, and the payload may hold up to 64 MiB.
-The call answers once the plane decodes, and a decode failure comes back as a tool error with the decoder's reason.
-
-Every diagnostic goes to stderr, because stdout carries protocol frames only.
+Stdout carries MCP frames only; all diagnostics go to stderr through ~RUST_LOG~.
 
 * Embedding
 :PROPERTIES:
 :CUSTOM_ID: embedding
 :END:
 
-~vv --wid <id> <path>~ shows the picture inside a window of a host application, the way ~mpv --wid=<XID>~ shows a video.
-The id reads as decimal or as ~0x~ hexadecimal, and it may come before or after the path.
-It composes with ~--mcp~.
+~vv --wid <id> <path>~ embeds the image view inside an existing X11 window, like ~mpv --wid=<XID>~.
+~ID~ is decimal or ~0x~ hexadecimal, and the flag may come before or after the path.
 
 #+begin_src sh
-vv --wid 0x3a00007 ~/pictures          # a directory: opens its first entry
-vv --wid 0x3a00007 --mcp ~/pictures    # and serves MCP at the same time
+vv --wid 0x3a00007 ~/pictures          # directory: opens its first entry
+vv --wid 0x3a00007 --mcp ~/pictures    # also serve MCP
 #+end_src
 
-The viewer creates its child window with the id as the parent, so it never becomes a top-level window.
-No window manager frames it, and the host decides where it sits.
-An embedded pane shows the image view only, with no grid and no window title.
-~ESC~ and ~Enter~ stay in the picture, a directory launch opens its first entry, ~n~ / ~p~ still step through it, and ~q~ exits.
-A failed open exits with the decode error, because there is no grid to fall back to.
+~vv~ creates a child window of that ID with no window-manager frame, showing only the image view (no grid, no title).
+A directory opens its first entry and ~n~ / ~p~ still step files, while ~Esc~ and ~Enter~ stay in the image view and ~q~ quits.
+If the first open fails, ~vv~ exits with the decode error rather than falling back to a grid.
 
-The host owes the pane two things.
+The host owes the pane two things:
 
-The host sizes the pane.
-Create a container window as a child of your own window, size the container, and hand its id over.
-The pane reads the container geometry about twenty times a second and resizes itself, so never resize the child window yourself.
+- *Sizing:* pass the ID of a container child window you size yourself.
+  ~vv~ reads that container about 20 times a second and sizes its own child window; never resize ~vv~'s child directly.
+- *Focus:* call ~XSetInputFocus~ on ~vv~'s own window (the child of your container) on click or buffer selection.
+  The pane never focuses itself, so without focus it ignores keys; losing focus drops all held keys, buttons and grabs.
 
-The host focuses the pane.
-Call ~XSetInputFocus~ on the child of the container (the pane's own window) when the user clicks the pane or selects the buffer that holds it.
-Keys follow focus, and the pane never focuses itself.
-Without that call it shows a picture and ignores every key.
-A lost focus already drops every held key, the pointer grab and every drag.
-
-The pane claims no XEmbed support.
-It sets no ~_XEMBED_INFO~ and sends no XEMBED message, so a host that speaks the protocol must focus the pane itself.
+The pane does not implement XEmbed (no ~_XEMBED_INFO~ or XEmbed messages), so an XEmbed host will not focus it for you.
 
 ** As a library
 
-A host that already owns a ~wgpu~ device and a render target builds a ~Viewer~ instead of a process, which is also the Wayland-shaped path:
+A Rust host owning a ~wgpu~ device and target can drive ~vv_view::viewer::Viewer~ directly and paint into a host-supplied ~wgpu::TextureView~, copying or compositing that texture in its own swapchain on any window system.
+
+Given your ~wgpu~ handles, window size ~size~ and a ~viewer::Host~ implementation named ~host~, the sequence is:
 
 #+begin_src rust
-let launch = viewer::Launch::open(path, false)?;         // lists, decodes, sizes
-let window = host.create_window(launch.window_size());   // the host's own window
+use std::path::Path;
+use vv_view::viewer::{Launch, Viewer};
+
+let launch = Launch::open(Path::new("/path/to/pictures"), true)?;
 let mut viewer = Viewer::new(device, queue, format, max_texture_side, launch, size);
-viewer.set_scale_factor(window.scale_factor());             // map labels follow HiDPI
-viewer.handle_event(viewer::Event::Key { .. }, &mut host);
-viewer.render(&mut host, &target_view, size, dt)?;       // paints the host's texture
+viewer.set_scale_factor(scale_factor);
+viewer.set_wake(move || wake_host_event_loop());
+
+// Forward translated toolkit input events:
+viewer.handle_event(event, &mut host);
+
+// Paint on demand; `dt` is seconds since the previous frame:
+viewer.render(&mut host, &target_view, size, dt)?;
 #+end_src
 
-The viewer owns the pipeline, the textures, the view state, the grid and the loaders.
-The host owns the window, the surface, the event loop, the clock and the present, and tells the viewer the window's scale factor so map labels keep their logical size on a HiDPI display.
-Four window actions travel back through ~viewer::Host~ (~set_title~, ~grab_pointer~, ~release_pointer~, ~place_pointer~), so the viewer never holds a window.
-~viewer::Event~ is the input vocabulary.
-A host maps its own toolkit into it, and the held keys, the capture rule and the focus drop stay inside.
-The host owns the frame clock too: ~viewer.set_wake~ wakes its event loop when a worker lands, ~viewer.needs_continuous~ and ~viewer.next_deadline~ tell it when another frame is due, and an idle viewer paints no frame.
+Every other name in that snippet is host state: ~event~ is a ~viewer::Event~ translated from your toolkit, ~target_view~ is this frame's texture view, ~dt~ is seconds since the last frame and ~wake_host_event_loop~ wakes your event loop when a worker finishes.
+The viewer owns its pipeline, textures, view state, grid and loaders; the host owns the window, surface, event loop, clock and present and supplies ~scale_factor~ for HiDPI labels.
 
-~cargo run --example viewer_host -- <path>~ is a working host for the library path.
-It owns the window, the surface and the swapchain, and it gives the viewer a texture.
-It then copies that texture into the swapchain image each frame, which is the shape a Wayland host takes.
+Window operations travel back through ~viewer::Host~ (~set_title~, ~grab_pointer~, ~release_pointer~, ~place_pointer~), and input arrives as ~viewer::Event~ while the viewer keeps held keys, captures and focus-drop handling internally.
+Use ~viewer::Schedule~ with ~set_wake~, ~needs_continuous()~ and ~next_deadline()~ to render only when work or animation requires a frame.
 
-~cargo run --example embed_host -- <path>~ is a working host to try the ~--wid~ path against.
-It creates a frame and a container under a bar and prints both window ids.
-It resizes the container with the frame, and takes or gives the keyboard on a click on the bar.
-~cargo run --example embed_host -- --child-size 640x480 <path>~ scripts a resize.
-~xwininfo -tree -name "vv embed host"~ shows the three levels (frame, container, pane).
+Complete hosts to copy:
 
-* Environment variables
-
-| Variable              | Effect                                                                                                                       |
-|-----------------------+------------------------------------------------------------------------------------------------------------------------------|
-| ~RUST_LOG=~             | diagnostics filter, ~error..trace~, per target (e.g. ~vv=debug~)                                                                 |
-| ~VV_DEBUG=1~            | alias of ~RUST_LOG=vv=trace~: key presses, input events, drag travel, grid open routes                                         |
-| ~VV_TIMING=1~           | alias of ~RUST_LOG=vv=debug~: GPU stack, slow frames, decode cost, cache batch counts, open route per gesture, region paint ms |
-| ~VV_SLOW_STREAM=1~      | dribble 4 KB chunks with 1 s pauses until first preview renders                                                              |
-| ~VV_BLUR_BG=1~          | image-view background is a tiny blurred copy of viewed image                                                                 |
-| ~VV_BG_DIM=0..1~        | blurred background brightness (default 0.6)                                                                                  |
-| ~VV_BLUR_PX=<n>~        | blur texture long side, 8..=1024 (default 128; fewer = blurrier)                                                             |
-| ~VV_CACHE=0~            | disable thumbnail cache under ~$XDG_CACHE_HOME~                                                                                |
-| ~VV_MAP_ATTRIBUTION=0~  | hide OpenMapTiles and OpenStreetMap credit                                                                                   |
-| ~VV_MAP_LABEL_SCALE=~   | map label text and pixel metrics multiplier on top of window scale (default 1.0, range 0.25..=8)                             |
-| ~VV_MAP_WORLD=0~        | disable low-zoom Natural Earth backdrop, locator box and coarse country names (default on)                                   |
-| ~VV_MAP_WORLD_LABELS=1~ | show coarse country names over world backdrop (default off; needs ~VV_MAP_WORLD~)                                              |
-| ~VV_WORLD_DATA=~        | compile-time path to packed Natural Earth blob; Nix build and devshell set it                                                |
-| ~VV_CONVERTERS=~        | path to one rule table; skip user and system files when set                                                                  |
-| ~VV_PRESENT=~           | swapchain present mode: ~mailbox~ (default), ~fifo~, ~relaxed~, ~immediate~; unsupported falls back to ~fifo~                          |
-| ~VV_PAN_DRAG_SPEED=~    | picture pixels per drag travel unit (default 1.0, range 0.05..=16)                                                           |
-| ~VV_PAGE_GLIDE=~        | page step ease in ms (default 50, range 0..=500; ~0~ lands at once)                                                            |
+- ~cargo run --example viewer_host -- <path>~ ([[file:crates/vv-cli/examples/viewer_host.rs][viewer_host.rs]]): owns a winit window and surface and copies the viewer's texture into the swapchain each frame, the pattern for hosts compositing a texture themselves.
+- ~cargo run --example embed_host -- <path>~ ([[file:crates/vv-cli/examples/embed_host.rs][embed_host.rs]]): tests ~--wid~ inside a frame and container under a bar, prints window IDs and toggles keyboard focus on bar clicks.
+  Add ~--child-size 640x480~ for a scripted resize, and run ~xwininfo -tree -name "vv embed host"~ to see the three window levels.
 
 * Architecture
 :PROPERTIES:
 :CUSTOM_ID: architecture
 :END:
 
-Every showable source is a ~Surface~ (~crates/vv-source/src/surface.rs~).
-An image file is a one-plane surface, and a raster file and a vector file differ only in the backend behind the trait.
-A surface renders a ~View~ (a plane index, an optional region and a scale) into an RGBA buffer.
-It reports the natural size of each plane.
+A source is a ~Surface~ rendering a ~View~ (plane, optional region, scale) to RGBA pixels on workers ([[file:docs/adr/0001-surface-one-region-based-render-trait.md][ADR 0001]]), or a display list drawn at window zoom.
+A multi-page document wraps in [[file:crates/vv-source/src/book.rs][book.rs]] as one tall spread plane so image-view code treats it like a picture, while grids open page 0 with ~open_surface~.
 
-A grid cell holds an ~EntrySource~, which is a file to open lazily.
-A multi-page source wraps in ~crates/vv-source/src/book.rs~, which stacks every spread in one plane.
-The image view then shows a whole document with no change to the loader or the grid.
-The grid, the streaming loader and the image view speak surfaces, plane indices and regions, and never a file format.
-
-~crates/vv-source/src/sign.rs~ decides the decoder from the file content, and not from the file name.
-A PDF routes on its ~%PDF-~ magic to the hayro backend in ~crates/vv-source/src/pdf.rs~.
-
-A path that a converter rule claims routes to ~crates/vv-source/src/convert.rs~, which runs the program of the rule and opens its answer.
-The content decides first, so a converter rule never takes a file this viewer can read.
-A format with no magic the viewer knows falls to its rule.
-A ~.typ~ source is plain text with no magic, so it needs a rule of its own.
-
-A ~.treemap~ path routes on its extension alone to ~crates/vv-source/src/treemap.rs~.
-The content decides nothing there, because the file carries none: the backend draws the sample tree of the module.
-
-The ~%PDF-~ head of the answer becomes the PDF backend.
-Any other answer parses into the vector backend in ~crates/vv-source/src/surface.rs~.
-The answer caches under ~$XDG_CACHE_HOME/vv/converted/~, keyed by the source bytes and the argv.
-A grid decode and an image view open of one file then cost one conversion.
-
-The grid holds one cell per file, and a document cell shows its cover page.
-
-The image view shows a document as a book, and a book opens on its first spread.
-The fit frames that spread, so the cover page shows whole, and the view scrolls to the top of the document.
-
-A converted document opens as the same book.
-See [[file:docs/adr/0001-surface-one-region-based-render-trait.md][ADR 0001]] and ~crates/vv-source/src/book.rs~.
+Frames draw either a display list or raster textures per plane, never both ([[file:docs/adr/0007-a-display-list-beside-the-raster-render.md][ADR 0007]]).
+Workspace layer boundaries are recorded in [[file:docs/adr/0004-split-one-crate-into-a-workspace.md][ADR 0004]], and the window-free ~Viewer~ seam with on-demand frame scheduling in [[file:docs/adr/0002-wgpu-renders-the-view.md][ADR 0002]] and [[file:docs/adr/0012-render-on-demand-and-present-mailbox.md][ADR 0012]].
 
 * Development
 :PROPERTIES:
@@ -608,22 +631,30 @@ See [[file:docs/adr/0001-surface-one-region-based-render-trait.md][ADR 0001]] an
 :END:
 
 #+begin_src sh
-nix build                # package
-nix build .#checks.tests # workspace tests, with the headless GPU paints
-nix build .#checks.clippy # workspace lint gate
-nix build .#vv-cli-doc    # one member's rustdoc
-nix fmt                  # treefmt: rustfmt, taplo, nixfmt
-nix develop              # shell with the lavapipe driver and LD_LIBRARY_PATH
+nix build                   # build the package
+nix flake check             # full flake gate
+nix build .#default         # build the shipped binary target
+nix build .#checks.tests    # workspace tests, including headless GPU paints
+nix build .#checks.clippy   # clippy gate
+nix build .#vv-view-doc     # one member's rustdoc (also vv-core-doc, vv-cli-doc, ...)
+nix fmt                     # rustfmt, taplo, nixfmt via treefmt
+nix develop                 # dev shell with lavapipe driver and LD_LIBRARY_PATH
 #+end_src
+
+The dev shell points Vulkan at lavapipe and sets ~VV_GPU_REQUIRED=1~, so ignored headless paints fail rather than skip without an adapter, and also sets bundled map assets and a pinned DejaVu font configuration.
+Run those ignored paints inside it with:
+
+#+begin_src sh
+cargo test -p vv-cli --test gpu_offscreen -- --ignored
+#+end_src
+
+Decision records live in ~docs/adr/~ and budget numbers in ~docs/measurements/~.
 
 * License
 
-AGPL-3.0-or-later.
-See [[file:LICENSE][LICENSE]].
+~vv~ is licensed under AGPL-3.0-or-later; see [[file:LICENSE][LICENSE]].
 
 The bundled map style derives from [[https://github.com/openmaptiles/openmaptiles][OpenMapTiles]] at commit ~2926ede4962a867088218c10f7c00ad1537b259b~: its schema code is BSD-3-Clause and its cartography and design are [[https://creativecommons.org/licenses/by/4.0/][CC-BY 4.0]].
-The Nix build merges the upstream style header and layer snippets by ~order~ and strips ~center~ and ~zoom~; the upstream license text ships beside the generated style as ~vv-default-style/OPENMAPTILES-LICENSE.md~.
+The upstream license ships beside the generated style as ~vv-default-style/OPENMAPTILES-LICENSE.md~.
 
-The low-zoom world backdrop derives from [[https://github.com/nvkelso/natural-earth-vector][Natural Earth]] at tag ~v5.1.2~ (~ne_110m_land~, ~ne_110m_admin_0_boundary_lines_land~ and ~ne_110m_admin_0_countries~).
-Natural Earth data is in the public domain.
-The Nix build reads the three GeoJSON layers through a sparse checkout and packs them into a small store blob; the runtime closure carries no source tree.
+The low-zoom world backdrop uses [[https://github.com/nvkelso/natural-earth-vector][Natural Earth]] tag ~v5.1.2~ (~ne_110m_land~, ~ne_110m_admin_0_boundary_lines_land~ and ~ne_110m_admin_0_countries~), which is in the public domain.
